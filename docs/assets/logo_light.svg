@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 148" width="540" height="148" role="img" aria-label="milo logo">
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@400;500;700&amp;display=swap');
+    .m { font-family: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; font-weight: 500; white-space: pre; }
+    .a { font-family: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; font-weight: 500; white-space: pre; }
+  </style>
+  <rect x="1" y="1" width="538" height="146" rx="20" ry="20" fill="#ffffff" stroke="#e4e4e7" stroke-width="1.5"/>
+  <text x="46" y="65.2" class="a" fill="#9ca3af" text-anchor="middle" xml:space="preserve">╭─╮</text>
+  <text x="46" y="78.0" class="a" fill="#52525b" text-anchor="middle" xml:space="preserve">│▪│</text>
+  <text x="46" y="90.8" class="a" fill="#9ca3af" text-anchor="middle" xml:space="preserve">╰─╯</text>
+  <text x="494" y="65.2" class="a" fill="#9ca3af" text-anchor="middle" xml:space="preserve">╭─╮</text>
+  <text x="494" y="78.0" class="a" fill="#52525b" text-anchor="middle" xml:space="preserve">│▪│</text>
+  <text x="494" y="90.8" class="a" fill="#9ca3af" text-anchor="middle" xml:space="preserve">╰─╯</text>
+  <text x="270.0" y="46.5" class="m" fill="#9ca3af" text-anchor="middle" xml:space="preserve">   ╗      ╗    ╗    ╗             ╗ </text>
+  <text x="270.0" y="46.5" class="m" fill="#09090b" text-anchor="middle" xml:space="preserve">███    ███   ██   ██        ██████  </text>
+  <text x="270.0" y="60.3" class="m" fill="#9ca3af" text-anchor="middle" xml:space="preserve">    ╗     ║    ║    ║        ╔═══  ╗</text>
+  <text x="270.0" y="60.3" class="m" fill="#09090b" text-anchor="middle" xml:space="preserve">████  ████   ██   ██       ██    ██ </text>
+  <text x="270.0" y="74.1" class="m" fill="#9ca3af" text-anchor="middle" xml:space="preserve">  ╔    ╔  ║    ║    ║        ║     ║</text>
+  <text x="270.0" y="74.1" class="m" fill="#09090b" text-anchor="middle" xml:space="preserve">██ ████ ██   ██   ██       ██    ██ </text>
+  <text x="270.0" y="87.9" class="m" fill="#9ca3af" text-anchor="middle" xml:space="preserve">  ║╚  ╔╝  ║    ║    ║        ║     ║</text>
+  <text x="270.0" y="87.9" class="m" fill="#09090b" text-anchor="middle" xml:space="preserve">██  ██  ██   ██   ██       ██    ██ </text>
+  <text x="270.0" y="101.7" class="m" fill="#9ca3af" text-anchor="middle" xml:space="preserve">  ║ ╚═╝   ║    ║         ╗ ╚      ╔╝</text>
+  <text x="270.0" y="101.7" class="m" fill="#09090b" text-anchor="middle" xml:space="preserve">██      ██   ██   ███████   ██████  </text>
+  <text x="270.0" y="115.5" class="m" fill="#9ca3af" text-anchor="middle" xml:space="preserve">╚═╝     ╚═╝  ╚═╝  ╚══════╝  ╚═════╝ </text>
+</svg>

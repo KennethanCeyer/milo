@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 836 426" width="836" height="426" role="img" aria-label="milo">
+<style>
+text { font-family: Roboto Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; white-space: pre; }
+.b { font-weight: 600; } .d { opacity: 0.58; } .i { font-style: italic; } .u { text-decoration: underline; }
+.fr { opacity: 0; }
+@keyframes k0 { 0%, 10.126% { opacity: 1; } 10.127%, 100% { opacity: 0; } }
+#f0 { animation: k0 5.026s linear infinite; }
+@keyframes k1 { 0%, 10.126% { opacity: 0; } 10.127%, 28.113% { opacity: 1; } 28.114%, 100% { opacity: 0; } }
+#f1 { animation: k1 5.026s linear infinite; }
+@keyframes k2 { 0%, 28.113% { opacity: 0; } 28.114%, 38.141% { opacity: 1; } 38.142%, 100% { opacity: 0; } }
+#f2 { animation: k2 5.026s linear infinite; }
+@keyframes k3 { 0%, 38.141% { opacity: 0; } 38.142%, 56.147% { opacity: 1; } 56.148%, 100% { opacity: 0; } }
+#f3 { animation: k3 5.026s linear infinite; }
+@keyframes k4 { 0%, 56.147% { opacity: 0; } 56.148%, 64.185% { opacity: 1; } 64.186%, 100% { opacity: 0; } }
+#f4 { animation: k4 5.026s linear infinite; }
+@keyframes k5 { 0%, 64.185% { opacity: 0; } 64.186%, 100% { opacity: 1; } }
+#f5 { animation: k5 5.026s linear infinite; }
+</style>
+<rect x="0.5" y="0.5" width="835" height="425" rx="10" fill="#ffffff" stroke="#eaeaea" stroke-width="1"/>
+<path d="M 1 10.5 Q 1 1 10.5 1 L 825 1 Q 835 1 835 10.5 L 835 38 L 1 38 Z" fill="#fafafa"/>
+<line x1="1" y1="38" x2="835" y2="38" stroke="#eaeaea" stroke-width="1"/>
+<circle cx="20" cy="19" r="4.5" fill="#101216" opacity="0.22"/>
+<circle cx="35" cy="19" r="4.5" fill="#101216" opacity="0.22"/>
+<circle cx="50" cy="19" r="4.5" fill="#101216" opacity="0.22"/>
+<text x="418" y="23" text-anchor="middle" fill="#101216" opacity="0.62" font-size="12">milo</text>
+<g id="f0" class="fr">
+<text x="22.0" y="70.0" fill="#0891b2">$</text><text x="30.4" y="70.0" fill="#101216"> node daemon/dist/cli/provision.js --out ~/.agy-remote --host 203.0.113.10 --port 8443</text>
+<rect x="22.0" y="78.7" width="8.4" height="16.7" fill="#101216" opacity="0.78"/>
+</g>
+<g id="f1" class="fr">
+<text x="22.0" y="70.0" fill="#0891b2">$</text><text x="30.4" y="70.0" fill="#101216"> node daemon/dist/cli/provision.js --out ~/.agy-remote --host 203.0.113.10 --port 8443</text>
+<text x="22.0" y="90.7" fill="#16a34a">  ok</text><text x="55.7" y="90.7" fill="#101216">  offline Root CA       ~/.agy-remote/ca/ca.crt (4096 bit RSA)</text>
+<text x="22.0" y="111.4" fill="#16a34a">  ok</text><text x="55.7" y="111.4" fill="#101216">  vault.json            AES-256-GCM + HKDF-SHA256 per-client DEK</text>
+<text x="22.0" y="132.2" fill="#16a34a">  ok</text><text x="55.7" y="132.2" fill="#101216">  client certificates   pc-mcp.crt, iphone.crt, milo-iphone.mobileconfig</text>
+<rect x="22.0" y="161.6" width="8.4" height="16.7" fill="#101216" opacity="0.78"/>
+</g>
+<g id="f2" class="fr">
+<text x="22.0" y="70.0" fill="#0891b2">$</text><text x="30.4" y="70.0" fill="#101216"> node daemon/dist/cli/provision.js --out ~/.agy-remote --host 203.0.113.10 --port 8443</text>
+<text x="22.0" y="90.7" fill="#16a34a">  ok</text><text x="55.7" y="90.7" fill="#101216">  offline Root CA       ~/.agy-remote/ca/ca.crt (4096 bit RSA)</text>
+<text x="22.0" y="111.4" fill="#16a34a">  ok</text><text x="55.7" y="111.4" fill="#101216">  vault.json            AES-256-GCM + HKDF-SHA256 per-client DEK</text>
+<text x="22.0" y="132.2" fill="#16a34a">  ok</text><text x="55.7" y="132.2" fill="#101216">  client certificates   pc-mcp.crt, iphone.crt, milo-iphone.mobileconfig</text>
+<text x="22.0" y="173.6" fill="#0891b2">$</text><text x="30.4" y="173.6" fill="#101216"> curl --cacert ~/.agy-remote/ca/ca.crt --cert ~/.agy-remote/clients/pc-mcp.crt \</text>
+<text x="22.0" y="194.3" fill="#101216">       --key ~/.agy-remote/clients/pc-mcp.key -H &quot;X-Client-Unlock-Key: &lt;device-key&gt;&quot; \</text>
+<text x="22.0" y="215.0" fill="#101216">       https://203.0.113.10:8443/api/status</text>
+<rect x="22.0" y="223.8" width="8.4" height="16.7" fill="#101216" opacity="0.78"/>
+</g>
+<g id="f3" class="fr">
+<text x="22.0" y="70.0" fill="#0891b2">$</text><text x="30.4" y="70.0" fill="#101216"> node daemon/dist/cli/provision.js --out ~/.agy-remote --host 203.0.113.10 --port 8443</text>
+<text x="22.0" y="90.7" fill="#16a34a">  ok</text><text x="55.7" y="90.7" fill="#101216">  offline Root CA       ~/.agy-remote/ca/ca.crt (4096 bit RSA)</text>
+<text x="22.0" y="111.4" fill="#16a34a">  ok</text><text x="55.7" y="111.4" fill="#101216">  vault.json            AES-256-GCM + HKDF-SHA256 per-client DEK</text>
+<text x="22.0" y="132.2" fill="#16a34a">  ok</text><text x="55.7" y="132.2" fill="#101216">  client certificates   pc-mcp.crt, iphone.crt, milo-iphone.mobileconfig</text>
+<text x="22.0" y="173.6" fill="#0891b2">$</text><text x="30.4" y="173.6" fill="#101216"> curl --cacert ~/.agy-remote/ca/ca.crt --cert ~/.agy-remote/clients/pc-mcp.crt \</text>
+<text x="22.0" y="194.3" fill="#101216">       --key ~/.agy-remote/clients/pc-mcp.key -H &quot;X-Client-Unlock-Key: &lt;device-key&gt;&quot; \</text>
+<text x="22.0" y="215.0" fill="#101216">       https://203.0.113.10:8443/api/status</text>
+<text x="22.0" y="235.8" fill="#101216">{</text>
+<text x="22.0" y="256.5" fill="#101216">  &quot;status&quot;: &quot;</text><text x="131.6" y="256.5" fill="#16a34a">ok</text><text x="148.4" y="256.5" fill="#101216">&quot;,</text>
+<text x="22.0" y="277.2" fill="#101216">  &quot;vault&quot;: { &quot;unlocked&quot;: </text><text x="232.7" y="277.2" fill="#16a34a">true</text><text x="266.4" y="277.2" fill="#101216">, &quot;codexServerLogin&quot;: </text><text x="451.8" y="277.2" fill="#16a34a">true</text><text x="485.5" y="277.2" fill="#101216">, &quot;authorizedClients&quot;: 2 },</text>
+<text x="22.0" y="297.9" fill="#101216">  &quot;queue&quot;: { &quot;activeTaskId&quot;: &quot;tsk_8f31a2c9e104&quot;, &quot;queued&quot;: 1, &quot;model&quot;: &quot;codex:gpt-6.3-astra&quot; }</text>
+<text x="22.0" y="318.6" fill="#101216">}</text>
+<rect x="22.0" y="348.1" width="8.4" height="16.7" fill="#101216" opacity="0.78"/>
+</g>
+<g id="f4" class="fr">
+<text x="22.0" y="70.0" fill="#0891b2">$</text><text x="30.4" y="70.0" fill="#101216"> node daemon/dist/cli/provision.js --out ~/.agy-remote --host 203.0.113.10 --port 8443</text>
+<text x="22.0" y="90.7" fill="#16a34a">  ok</text><text x="55.7" y="90.7" fill="#101216">  offline Root CA       ~/.agy-remote/ca/ca.crt (4096 bit RSA)</text>
+<text x="22.0" y="111.4" fill="#16a34a">  ok</text><text x="55.7" y="111.4" fill="#101216">  vault.json            AES-256-GCM + HKDF-SHA256 per-client DEK</text>
+<text x="22.0" y="132.2" fill="#16a34a">  ok</text><text x="55.7" y="132.2" fill="#101216">  client certificates   pc-mcp.crt, iphone.crt, milo-iphone.mobileconfig</text>
+<text x="22.0" y="173.6" fill="#0891b2">$</text><text x="30.4" y="173.6" fill="#101216"> curl --cacert ~/.agy-remote/ca/ca.crt --cert ~/.agy-remote/clients/pc-mcp.crt \</text>
+<text x="22.0" y="194.3" fill="#101216">       --key ~/.agy-remote/clients/pc-mcp.key -H &quot;X-Client-Unlock-Key: &lt;device-key&gt;&quot; \</text>
+<text x="22.0" y="215.0" fill="#101216">       https://203.0.113.10:8443/api/status</text>
+<text x="22.0" y="235.8" fill="#101216">{</text>
+<text x="22.0" y="256.5" fill="#101216">  &quot;status&quot;: &quot;</text><text x="131.6" y="256.5" fill="#16a34a">ok</text><text x="148.4" y="256.5" fill="#101216">&quot;,</text>
+<text x="22.0" y="277.2" fill="#101216">  &quot;vault&quot;: { &quot;unlocked&quot;: </text><text x="232.7" y="277.2" fill="#16a34a">true</text><text x="266.4" y="277.2" fill="#101216">, &quot;codexServerLogin&quot;: </text><text x="451.8" y="277.2" fill="#16a34a">true</text><text x="485.5" y="277.2" fill="#101216">, &quot;authorizedClients&quot;: 2 },</text>
+<text x="22.0" y="297.9" fill="#101216">  &quot;queue&quot;: { &quot;activeTaskId&quot;: &quot;tsk_8f31a2c9e104&quot;, &quot;queued&quot;: 1, &quot;model&quot;: &quot;codex:gpt-6.3-astra&quot; }</text>
+<text x="22.0" y="318.6" fill="#101216">}</text>
+<text x="22.0" y="360.1" fill="#0891b2">$</text><text x="30.4" y="360.1" fill="#101216"> npm run pair:iphone</text>
+<rect x="22.0" y="368.8" width="8.4" height="16.7" fill="#101216" opacity="0.78"/>
+</g>
+<g id="f5" class="fr">
+<text x="22.0" y="70.0" fill="#16a34a">  ok</text><text x="55.7" y="70.0" fill="#101216">  offline Root CA       ~/.agy-remote/ca/ca.crt (4096 bit RSA)</text>
+<text x="22.0" y="90.7" fill="#16a34a">  ok</text><text x="55.7" y="90.7" fill="#101216">  vault.json            AES-256-GCM + HKDF-SHA256 per-client DEK</text>
+<text x="22.0" y="111.4" fill="#16a34a">  ok</text><text x="55.7" y="111.4" fill="#101216">  client certificates   pc-mcp.crt, iphone.crt, milo-iphone.mobileconfig</text>
+<text x="22.0" y="152.9" fill="#0891b2">$</text><text x="30.4" y="152.9" fill="#101216"> curl --cacert ~/.agy-remote/ca/ca.crt --cert ~/.agy-remote/clients/pc-mcp.crt \</text>
+<text x="22.0" y="173.6" fill="#101216">       --key ~/.agy-remote/clients/pc-mcp.key -H &quot;X-Client-Unlock-Key: &lt;device-key&gt;&quot; \</text>
+<text x="22.0" y="194.3" fill="#101216">       https://203.0.113.10:8443/api/status</text>
+<text x="22.0" y="215.0" fill="#101216">{</text>
+<text x="22.0" y="235.8" fill="#101216">  &quot;status&quot;: &quot;</text><text x="131.6" y="235.8" fill="#16a34a">ok</text><text x="148.4" y="235.8" fill="#101216">&quot;,</text>
+<text x="22.0" y="256.5" fill="#101216">  &quot;vault&quot;: { &quot;unlocked&quot;: </text><text x="232.7" y="256.5" fill="#16a34a">true</text><text x="266.4" y="256.5" fill="#101216">, &quot;codexServerLogin&quot;: </text><text x="451.8" y="256.5" fill="#16a34a">true</text><text x="485.5" y="256.5" fill="#101216">, &quot;authorizedClients&quot;: 2 },</text>
+<text x="22.0" y="277.2" fill="#101216">  &quot;queue&quot;: { &quot;activeTaskId&quot;: &quot;tsk_8f31a2c9e104&quot;, &quot;queued&quot;: 1, &quot;model&quot;: &quot;codex:gpt-6.3-astra&quot; }</text>
+<text x="22.0" y="297.9" fill="#101216">}</text>
+<text x="22.0" y="339.4" fill="#0891b2">$</text><text x="30.4" y="339.4" fill="#101216"> npm run pair:iphone</text>
+<text x="22.0" y="360.1" fill="#16a34a">  ready</text><text x="81.0" y="360.1" fill="#101216"> one-time AES-256-GCM pairing server active (expires in 180s)</text>
+<text x="22.0" y="380.8" fill="#101216">  scan QR from Milo iOS app or Camera -&gt; profile saved to Keychain</text>
+<rect x="22.0" y="389.5" width="8.4" height="16.7" fill="#101216" opacity="0.78"/>
+</g>
+</svg>

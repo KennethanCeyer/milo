@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://milo.uplang.dev/sitemap.xml

@@ -1,0 +1,245 @@
+import { useState } from 'react'
+import { AsciiHeroCanvas } from '../components/AsciiHeroCanvas.upx'
+import { CodeBlock } from '../components/CodeBlock.upx'
+
+const HERO_SNIPPET = `POST /mcp HTTP/1.1
+Host: <server-ip>:8443
+X-Client-Cert-Verify: SUCCESS
+X-Client-Unlock-Key: <device-bound-unlock-key>
+
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "agent_enqueue_task",
+    "arguments": {
+      "prompt": "Audit tests and open a PR for the queue fix",
+      "model": "codex:gpt-6.3-astra",
+      "effort": "high"
+    }
+  }
+}`
+
+const ARCH_LAYERS = [
+    {
+        icon: "ri-server-line",
+        path: "server/",
+        title: "Uplift Edge Web Server",
+        text: "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT upflow + asyncio workers). Handles constant-time mTLS proxy auth, OpenAPI 3.1.0, rate limiting, zero-copy sendfile(2) SPA delivery, and SSE/MCP forwarding."
+    },
+    {
+        icon: "ri-database-2-line",
+        path: "daemon/",
+        title: "Persistent Sequential Daemon",
+        text: "Node.js 24 + TypeScript agent engine backed by SQLite WAL. Runs queued tasks strictly one by one even after clients disconnect, streaming thoughts, tool calls, and live steerings over SSE."
+    },
+    {
+        icon: "ri-shield-keyhole-line",
+        path: "daemon/src/crypto/",
+        title: "Certificate-Bound Key Vault",
+        text: "Encrypts GEMINI_API_KEY and optional Codex logins with AES-256-GCM using per-client HKDF-SHA256 wrapped DEKs tied to SHA-256 cert fingerprints. RAM buffers zeroize with Buffer.fill(0) on drain."
+    },
+    {
+        icon: "ri-folder-shield-2-line",
+        path: "daemon/src/files/",
+        title: "Workspace Explorer & KTEX",
+        text: "Sandboxed directory browser with HTTP 206 Partial Content media streaming, on-the-fly Klei .tex (KTEX) to PNG texture decoding, CodeMirror 6 editing, and git_pull / git_create_pr tools."
+    },
+    {
+        icon: "ri-smartphone-line",
+        path: "mobile/",
+        title: "Monochrome iOS Client",
+        text: "Adaptive Light/Dark React + Capacitor app with project-grouped sessions, stepped Thinking Effort slider, collapsible live Think trace, Capacitor & WebKit haptics, and minimal-metadata Web Push."
+    },
+    {
+        icon: "ri-terminal-box-line",
+        path: "mcp-bridge/",
+        title: "Local Stdio MCP Bridge",
+        text: "Translates desktop AI client newline-delimited JSON-RPC over stdin/stdout into authenticated TLS 1.3 mTLS calls against POST /mcp (protocol 2025-03-26) exposing all 10 tools."
+    }
+]
+
+const LOCAL_CMD = "git clone https://github.com/KennethanCeyer/milo.git && cd milo && npm install && npm run build"
+
+export func HomePage({ navigate, theme }) {
+    const [copiedCmd, setCopiedCmd] = useState(false)
+
+    const copyCmd = () => {
+        if typeof navigator !== "undefined" && navigator.clipboard {
+            navigator.clipboard.writeText(LOCAL_CMD).catch(() => {})
+        }
+        setCopiedCmd(true)
+        setTimeout(() => setCopiedCmd(false), 1600)
+    }
+
+    const go = (e, path) => {
+        e.preventDefault()
+        navigate(path)
+    }
+
+    return <div>
+        <section className="hero-wrap">
+            <AsciiHeroCanvas theme={theme} />
+            <div className="container">
+                <div className="hero-grid">
+                    <div>
+                        <p className="section-eyebrow">Uplift mTLS Edge | Antigravity &amp; Codex Daemon</p>
+                        <h1 className="hero-title">Always-on personal<br />agent daemon.</h1>
+                        <p className="hero-desc">
+                            Milo runs Antigravity and Codex workloads strictly in sequence on a hardened host behind an Uplift mTLS web server, certificate-bound AES-256-GCM key vault, 10 tool Streamable HTTP MCP bridge, and monochrome iOS client.
+                        </p>
+                        <div className="btn-row">
+                            <a href="/playground" className="btn-primary" onClick={(e) => go(e, "/playground")}>
+                                <i className="ri-shield-check-line" aria-hidden="true" />
+                                <span>Security & MCP Inspector</span>
+                            </a>
+                            <a href="/install" className="btn-secondary" onClick={(e) => go(e, "/install")}>
+                                <i className="ri-terminal-line" aria-hidden="true" />
+                                <span>Operations Guide</span>
+                            </a>
+                            <a href="/docs" className="btn-secondary" onClick={(e) => go(e, "/docs")}>
+                                <i className="ri-book-open-line" aria-hidden="true" />
+                                <span>Reference Docs</span>
+                            </a>
+                        </div>
+                        <div className="install-bar">
+                            <code className="install-cmd">{LOCAL_CMD}</code>
+                            <button type="button" className="code-action-btn" onClick={copyCmd} aria-label="Copy local build command">
+                                <i className={copiedCmd ? "ri-check-line" : "ri-file-copy-line"} aria-hidden="true" />
+                            </button>
+                        </div>
+                    </div>
+
+                    <div>
+                        <CodeBlock
+                            title="POST /mcp | mTLS + certificate-bound unlock"
+                            lang="http"
+                            code={HERO_SNIPPET}
+                        />
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section className="container">
+            <div className="metric-strip">
+                <div className="metric-item">
+                    <span className="metric-value tnum">TLS 1.3 mTLS</span>
+                    <span className="metric-label">Offline Root CA verified on :8443</span>
+                </div>
+                <div className="metric-item">
+                    <span className="metric-value tnum">AES-256-GCM</span>
+                    <span className="metric-label">HKDF-SHA256 DEK wrap, RAM-only</span>
+                </div>
+                <div className="metric-item">
+                    <span className="metric-value tnum">10 MCP Tools</span>
+                    <span className="metric-label">Streamable HTTP (2025-03-26) + stdio</span>
+                </div>
+                <div className="metric-item">
+                    <span className="metric-value tnum">9001 / 9002</span>
+                    <span className="metric-label">Zero-downtime Blue-Green slots</span>
+                </div>
+            </div>
+        </section>
+
+        <section className="section">
+            <div className="container">
+                <p className="section-eyebrow">Six-Layer Architecture</p>
+                <h2 className="section-title">Isolated workspaces from mTLS edge to iOS</h2>
+                <p className="section-lead">
+                    Each layer owns one strict boundary so edge authentication, persistent SQLite queue execution, vault cryptography, workspace rendering, and mobile ergonomics stay easy to verify.
+                </p>
+                <div className="feature-grid">
+                    {ARCH_LAYERS.map((layer) => <div key={layer.path} className="feature-item">
+                        <div className="feature-head">
+                            <i className={layer.icon + " feature-icon"} aria-hidden="true" />
+                            <span className="feature-path">{layer.path}</span>
+                        </div>
+                        <h3 className="feature-title">{layer.title}</h3>
+                        <p className="feature-text">{layer.text}</p>
+                    </div>)}
+                </div>
+            </div>
+        </section>
+
+        <section className="section section-muted">
+            <div className="container">
+                <p className="section-eyebrow">Dual Runtime & Security Posture</p>
+                <h2 className="section-title">Codex + Antigravity routing with fail-closed cryptography</h2>
+                <p className="section-lead">
+                    Switch models mid-session while keeping shared project context, per-model effort memory, and zero plaintext credentials on disk.
+                </p>
+                <div className="split-grid">
+                    <div className="surface-block-bordered">
+                        <h3 className="feature-title">Codex & Antigravity Model Routing</h3>
+                        <div className="kv-list">
+                            <div className="kv-row">
+                                <span className="kv-key">Model Discovery (GET /api/models)</span>
+                                <span className="kv-val">Queries Codex model/list and Gemini models.list with a 1 hour cache. Supports versioned models such as codex:gpt-6.3-astra and gemini-4-neon.</span>
+                            </div>
+                            <div className="kv-row">
+                                <span className="kv-key">Effort Persistence & Live Web Search</span>
+                                <span className="kv-val">Remembers the last effort per model on each device. Optional live web search routes to Codex search or Gemini Google Search with logged activity events.</span>
+                            </div>
+                            <div className="kv-row">
+                                <span className="kv-key">Shared Session Context & Attachments</span>
+                                <span className="kv-val">Shares the active project directory and 8 prior completed turns across providers. Accepts up to 6 nonempty attachments (10 MiB total) under milo-uploads.</span>
+                            </div>
+                            <div className="kv-row">
+                                <span className="kv-key">Ephemeral Codex App-Server Sandbox</span>
+                                <span className="kv-val">Codex CLI 0.177.4 threads get project writes with .git/config and .git/hooks read-only; HTTPS github.com origins allow proxy access to github.com only.</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="surface-block-bordered">
+                        <h3 className="feature-title">Zero-Plaintext Security Posture</h3>
+                        <div className="kv-list">
+                            <div className="kv-row">
+                                <span className="kv-key">Offline Private Root CA</span>
+                                <span className="kv-val">ca.key never leaves the local workstation. The server stores only ca.crt, TLS server cert/key, and mode 0600 vault.json.</span>
+                            </div>
+                            <div className="kv-row">
+                                <span className="kv-key">Certificate Fingerprint Binding</span>
+                                <span className="kv-val">Every wrapped DEK is encrypted under a KEK derived from the device unlock key salted with the certificate SHA-256 fingerprint (HKDF-SHA256).</span>
+                            </div>
+                            <div className="kv-row">
+                                <span className="kv-key">Linux tmpfs Guard (0x01021994)</span>
+                                <span className="kv-val">Dedicated Codex server login sessions decrypt only into verified Linux tmpfs directories and atomically re-encrypt rotated tokens back into vault.json.</span>
+                            </div>
+                            <div className="kv-row">
+                                <span className="kv-key">Deterministic Buffer.fill(0) Zeroization</span>
+                                <span className="kv-val">Temporary key buffers zero inside finally blocks and RuntimeKeyVault.lock() zeroes activeKeyBuf, codexBuf, and sessionKeyBuf as soon as the queue drains.</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section className="section">
+            <div className="container">
+                <p className="section-eyebrow">Quick Navigation</p>
+                <h2 className="section-title">Inspect cryptographic flows, MCP tools, and runbooks</h2>
+                <div className="feature-grid">
+                    <a href="/playground" className="feature-item" onClick={(e) => go(e, "/playground")}>
+                        <i className="ri-lock-password-line feature-icon" aria-hidden="true" />
+                        <h3 className="feature-title">Vault & MCP Inspector</h3>
+                        <p className="feature-text">Step through the 5 stage mTLS vault lifecycle across 3 scenarios and generate copyable JSON-RPC 2.0 payloads for all 10 MCP tools.</p>
+                    </a>
+                    <a href="/install" className="feature-item" onClick={(e) => go(e, "/install")}>
+                        <i className="ri-rocket-line feature-icon" aria-hidden="true" />
+                        <h3 className="feature-title">Setup & Operations</h3>
+                        <p className="feature-text">Provision offline PKI, run Blue-Green GCP e2-micro updates, reauthorize Codex server login with bind-codex.js, and configure mcp-bridge.</p>
+                    </a>
+                    <a href="/docs/architecture" className="feature-item" onClick={(e) => go(e, "/docs/architecture")}>
+                        <i className="ri-file-list-3-line feature-icon" aria-hidden="true" />
+                        <h3 className="feature-title">Architecture Reference</h3>
+                        <p className="feature-text">Deep dives into Uplift controllers, SQLite WAL streaming, KTEX decoding, Capacitor haptics, Web Push VAPID, and MCP protocol details.</p>
+                    </a>
+                </div>
+            </div>
+        </section>
+    </div>
+}

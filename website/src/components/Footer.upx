@@ -1,0 +1,24 @@
+export func Footer({ navigate }) {
+    const go = (e, path) => {
+        e.preventDefault()
+        navigate(path)
+    }
+
+    return <footer className="site-footer">
+        <div className="footer-inner">
+            <div>
+                <strong>milo</strong> | Built with <a href="https://uplang.dev" target="_blank" rel="noopener noreferrer">up</a>, <a href="https://uplift.uplang.dev" target="_blank" rel="noopener noreferrer">uplift</a>, and <a href="https://uptrans.uplang.dev" target="_blank" rel="noopener noreferrer">uptrans</a>
+            </div>
+            <div className="footer-links">
+                <a href="/" onClick={(e) => go(e, "/")}>Overview</a>
+                <a href="/playground" onClick={(e) => go(e, "/playground")}>Inspector</a>
+                <a href="/install" onClick={(e) => go(e, "/install")}>Operations</a>
+                <a href="/docs" onClick={(e) => go(e, "/docs")}>Docs</a>
+                <a href="https://github.com/KennethanCeyer/milo" target="_blank" rel="noopener noreferrer">GitHub</a>
+                <a href="https://upcom.uplang.dev" target="_blank" rel="noopener noreferrer">upcom</a>
+                <a href="https://upped.uplang.dev" target="_blank" rel="noopener noreferrer">upped</a>
+                <a href="https://termrec.uplang.dev" target="_blank" rel="noopener noreferrer">termrec</a>
+            </div>
+        </div>
+    </footer>
+}

@@ -1,0 +1,130 @@
+import { CodeBlock } from '../components/CodeBlock.upx'
+
+const BUILD_AND_PROVISION = `# 1. Build server (uplift), daemon, mcp-bridge, and mobile bundle
+npm install
+npm run build
+
+# 2. Generate offline Root CA, encrypted vault.json, client certs, and iOS profile
+GEMINI_API_KEY="<your-gemini-api-key>" node daemon/dist/cli/provision.js \\
+  --out "$HOME/.agy-remote" \\
+  --host "<server-ip>" \\
+  --port 8443 \\
+  --icon mobile/public/icon-192.png`
+
+const GCP_BLUE_GREEN = `# Initial VM hardening via IAP-only SSH (35.235.240.0/20)
+gcloud compute scp --tunnel-through-iap --project="<your-gcp-project>" --zone="<your-gcp-zone>" \\
+  infra/gcp/setup-vm.sh infra/gcp/blue-green-reload.sh milo-daemon:/tmp/
+
+# Zero-downtime Blue-Green release swap (loopback slots 9001 <-> 9002)
+npm run build
+tar -czf /tmp/milo-update.tar.gz server/dist/milo-server daemon/dist mobile/dist
+
+gcloud compute scp --tunnel-through-iap --project="<your-gcp-project>" --zone="<your-gcp-zone>" \\
+  /tmp/milo-update.tar.gz milo-daemon:/tmp/
+
+# On the VM: unpack release without overwriting live vault.json, then swap active slot
+sudo /opt/antigravity-remote/infra/blue-green-reload.sh`
+
+const CODEX_REAUTH = `# 1. Wait until the daemon task queue has drained
+# 2. Create a private tmpfs directory under the daemon user and run device login
+TMP_HOME=$(mktemp -d /run/user/agy-daemon/codex-reauth.XXXXXX)
+HOME="$TMP_HOME" CODEX_HOME="$TMP_HOME" codex login --device-auth
+
+# 3. Encrypt the new session into the live server vault by piping the PC unlock key via stdin
+# Never save the unlock key on the server or pass it as a CLI argument
+cat "$HOME/.agy-remote/clients/pc-mcp.unlock" | \\
+  gcloud compute ssh --tunnel-through-iap --project="<your-gcp-project>" --zone="<your-gcp-zone>" \\
+  milo-daemon --command='sudo -u agy-daemon node /opt/antigravity-remote/daemon/dist/cli/bind-codex.js /var/lib/agy-daemon/vault.json "<tmpfs-login-directory>"'
+
+# 4. Delete temporary tmpfs login directory, reload daemon, and verify vault.codexServerLogin`
+
+const MCP_BRIDGE_CFG = `{
+  "mcpServers": {
+    "milo": {
+      "command": "/usr/local/bin/node",
+      "args": ["/path/to/milo/mcp-bridge/dist/index.js"],
+      "disabled": false,
+      "env": {
+        "AGY_REMOTE_URL": "https://<server-ip>:8443",
+        "AGY_CA_CERT": "/home/<user>/.agy-remote/ca/ca.crt",
+        "AGY_CLIENT_CERT": "/home/<user>/.agy-remote/clients/pc-mcp.crt",
+        "AGY_CLIENT_KEY": "/home/<user>/.agy-remote/clients/pc-mcp.key",
+        "AGY_UNLOCK_KEY_FILE": "/home/<user>/.agy-remote/clients/pc-mcp.unlock"
+      }
+    }
+  }
+}`
+
+export func InstallPage({ navigate }) {
+    const go = (e, path) => {
+        e.preventDefault()
+        navigate(path)
+    }
+
+    return <div className="section">
+        <div className="container" style={{ maxWidth: "860px" }}>
+            <p className="section-eyebrow">Setup & Operations</p>
+            <h1 className="section-title">Provisioning, Blue-Green Deploys & Codex Vault</h1>
+            <p className="section-lead">
+                Operational runbook for offline PKI generation, hardened GCP e2-micro deployment, dedicated Codex server login reauthorization, and local desktop MCP bridge setup. All commands below use placeholder hosts and paths.
+            </p>
+
+            <div className="ops-notice">
+                <i className="ri-lock-2-line" aria-hidden="true" />
+                <div>
+                    <strong>Keep the live server vault during upgrades.</strong> The local workstation copy does not track server-side Codex token refreshes. Never overwrite <code>/var/lib/agy-daemon/vault.json</code> or <code>push-vapid.json</code> during routine deployments.
+                </div>
+            </div>
+
+            <h2 style={{ fontSize: "20px", marginTop: "36px" }}>1. Offline PKI & Vault Provisioning</h2>
+            <p style={{ color: "var(--text-secondary)" }}>
+                Run provisioning strictly on your local workstation. Output is split into two boundaries: <code>server/</code> contains only <code>ca.crt</code>, TLS server credentials, and AES-256-GCM encrypted <code>vault.json</code>; <code>ca/</code> and <code>clients/</code> retain <code>ca.key</code>, client unlock keys, and <code>milo-iphone.mobileconfig</code> locally.
+            </p>
+            <CodeBlock
+                title="workstation | build & provision"
+                lang="bash"
+                code={BUILD_AND_PROVISION}
+            />
+
+            <h2 style={{ fontSize: "20px", marginTop: "36px" }}>2. Hardened GCP e2-micro & Blue-Green Reloads</h2>
+            <p style={{ color: "var(--text-secondary)" }}>
+                The Shielded Ubuntu 24.04 VM exposes only TCP <code>:8443</code> publicly (Nginx TLS 1.3 strict mTLS) and limits SSH to GCP IAP (<code>35.235.240.0/20</code>). <code>blue-green-reload.sh</code> boots the standby systemd slot (<code>9001</code> or <code>9002</code>), probes <code>/internal/health</code>, atomically swaps the Nginx upstream include, waits 2 seconds for in-flight requests to drain, and stops the previous slot.
+            </p>
+            <CodeBlock
+                title="deploy | IAP tunnel & blue-green-reload.sh"
+                lang="bash"
+                code={GCP_BLUE_GREEN}
+            />
+
+            <h2 style={{ fontSize: "20px", marginTop: "36px" }}>3. Codex Device Login Vault Reauthorization</h2>
+            <p style={{ color: "var(--text-secondary)" }}>
+                Reauthorize the dedicated Codex CLI 0.177.4 server login on a private Linux <code>tmpfs</code> directory, then run <code>node dist/cli/bind-codex.js {"<vault-path>"} {"<login-directory>"}</code> under the daemon account while piping your PC unlock key over authenticated SSH stdin. Confirm <code>vault.codexServerLogin</code> on <code>GET /api/status</code>.
+            </p>
+            <CodeBlock
+                title="reauthorize | bind-codex.js over stdin"
+                lang="bash"
+                code={CODEX_REAUTH}
+            />
+
+            <h2 style={{ fontSize: "20px", marginTop: "36px" }}>4. Local Stdio MCP Bridge Configuration</h2>
+            <p style={{ color: "var(--text-secondary)" }}>
+                Register <code>mcp-bridge/dist/index.js</code> in your desktop MCP client configuration to expose all 10 Milo tools over TLS 1.3 mTLS without exposing raw credentials to the host environment.
+            </p>
+            <CodeBlock
+                title="~/.gemini/config/mcp_config.json (placeholders)"
+                lang="json"
+                code={MCP_BRIDGE_CFG}
+            />
+
+            <div className="btn-row" style={{ marginTop: "32px" }}>
+                <a href="/playground" className="btn-primary" onClick={(e) => go(e, "/playground")}>
+                    <span>Open Security & MCP Inspector</span>
+                    <i className="ri-arrow-right-line" aria-hidden="true" />
+                </a>
+                <a href="/docs/vault" className="btn-secondary" onClick={(e) => go(e, "/docs/vault")}>
+                    <span>Read Vault Reference</span>
+                </a>
+            </div>
+        </div>
+    </div>
+}

@@ -1,0 +1,279 @@
+import { useState } from 'react'
+import { CodeBlock } from '../components/CodeBlock.upx'
+import {
+    VAULT_SCENARIOS,
+    MCP_MODELS,
+    MCP_EFFORTS,
+    MCP_TOOLS_DATA,
+    buildMcpPayloads
+} from '../data/inspector.upx'
+
+export func PlaygroundPage() {
+    const [activeTab, setActiveTab] = useState("vault")
+
+    // Tab 1: mTLS & Vault Lifecycle state
+    const [scenarioId, setScenarioId] = useState("valid")
+    const [stageIdx, setStageIdx] = useState(0)
+
+    // Tab 2: 10 tool MCP Schema Explorer state
+    const [selectedToolName, setSelectedToolName] = useState("agent_enqueue_task")
+    const [modelId, setModelId] = useState("codex:gpt-6.3-astra")
+    const [effortLevel, setEffortLevel] = useState("high")
+    const [liveSearch, setLiveSearch] = useState(false)
+
+    let scenario = VAULT_SCENARIOS[0]
+    for (let i = 0; i < VAULT_SCENARIOS.length; i = i + 1) {
+        if VAULT_SCENARIOS[i].id === scenarioId {
+            scenario = VAULT_SCENARIOS[i]
+            break
+        }
+    }
+    const curStage = scenario.stages[stageIdx] || scenario.stages[0]
+
+    let selectedTool = MCP_TOOLS_DATA[0]
+    for (let i = 0; i < MCP_TOOLS_DATA.length; i = i + 1) {
+        if MCP_TOOLS_DATA[i].name === selectedToolName {
+            selectedTool = MCP_TOOLS_DATA[i]
+            break
+        }
+    }
+
+    const payloads = buildMcpPayloads(selectedTool.name, modelId, effortLevel, liveSearch)
+
+    const selectScenario = (id) => {
+        setScenarioId(id)
+        if id === "revoked" {
+            setStageIdx(1)
+        } else {
+            setStageIdx(0)
+        }
+    }
+
+    return <div className="section-tight">
+        <div className="container">
+            <p className="section-eyebrow">100% Client-Side Interactive Tool</p>
+            <h1 className="section-title">Security & MCP Inspector</h1>
+            <p className="section-lead" style={{ marginBottom: "24px" }}>
+                Walk through Milo's 5 stage mTLS and certificate-bound AES-256-GCM vault lifecycle or inspect all 10 Streamable HTTP MCP tool schemas and JSON-RPC 2.0 payloads offline.
+            </p>
+
+            <div className="inspector-toolbar">
+                <div className="tab-strip" role="tablist" aria-label="Inspector mode">
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === "vault"}
+                        className={activeTab === "vault" ? "tab-btn is-active" : "tab-btn"}
+                        onClick={() => setActiveTab("vault")}
+                    >
+                        <i className="ri-shield-keyhole-line" aria-hidden="true" />
+                        <span>mTLS & Vault Lifecycle</span>
+                    </button>
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === "mcp"}
+                        className={activeTab === "mcp" ? "tab-btn is-active" : "tab-btn"}
+                        onClick={() => setActiveTab("mcp")}
+                    >
+                        <i className="ri-braces-line" aria-hidden="true" />
+                        <span>10 Tool MCP Explorer</span>
+                    </button>
+                </div>
+            </div>
+
+            {activeTab === "vault" ? <div>
+                <div className="pg-presets" role="group" aria-label="Vault scenario selector">
+                    {VAULT_SCENARIOS.map((sc) => <button
+                        key={sc.id}
+                        type="button"
+                        className={scenarioId === sc.id ? "preset-pill is-active" : "preset-pill"}
+                        onClick={() => selectScenario(sc.id)}
+                    >
+                        <span>{sc.label}</span>
+                    </button>)}
+                </div>
+
+                <p style={{ color: "var(--text-secondary)", margin: "0 0 20px 0", fontSize: "14px" }}>
+                    {scenario.summary}
+                </p>
+
+                <div className="stage-rail" role="list" aria-label="Five security lifecycle stages">
+                    {scenario.stages.map((st, idx) => {
+                        const isHalted = scenario.haltedAt >= 0 && idx > scenario.haltedAt
+                        let cls = "stage-step"
+                        if idx === stageIdx { cls = cls + " is-active" }
+                        if isHalted { cls = cls + " is-halted" }
+                        return <button
+                            key={st.step}
+                            type="button"
+                            className={cls}
+                            onClick={() => setStageIdx(idx)}
+                        >
+                            <span className="stage-index tnum">STAGE {st.step}</span>
+                            <span className="stage-name">{st.shortTitle}</span>
+                            <span className={st.denied ? "stage-status is-denied" : "stage-status"}>{st.status}</span>
+                        </button>
+                    })}
+                </div>
+
+                <div className="inspector-grid">
+                    <div className="state-panel">
+                        <div className="state-head">
+                            <h2 className="state-title">
+                                <span className="tnum" style={{ marginRight: "8px", color: "var(--text-tertiary)" }}>{curStage.step}</span>
+                                <span>{curStage.title}</span>
+                            </h2>
+                            <span className={curStage.denied ? "state-badge is-denied" : "state-badge"}>{curStage.status}</span>
+                        </div>
+                        <p style={{ color: "var(--text-secondary)", margin: "0 0 16px 0", fontSize: "14px" }}>
+                            {curStage.description}
+                        </p>
+
+                        <div className="state-meta-grid">
+                            {curStage.meta.map((m) => <div key={m.label} className="state-meta-cell">
+                                <span className="state-meta-label">{m.label}</span>
+                                <span className="state-meta-value tnum">{m.value}</span>
+                            </div>)}
+                        </div>
+
+                        <div className="stage-nav-row">
+                            <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={stageIdx === 0}
+                                onClick={() => setStageIdx(Math.max(0, stageIdx - 1))}
+                                style={{ minHeight: "36px", opacity: stageIdx === 0 ? 0.45 : 1 }}
+                            >
+                                <i className="ri-arrow-left-line" aria-hidden="true" />
+                                <span>Previous Stage</span>
+                            </button>
+                            <span className="tnum" style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text-tertiary)" }}>
+                                {stageIdx + 1} / {scenario.stages.length}
+                            </span>
+                            <button
+                                type="button"
+                                className="btn-primary"
+                                disabled={stageIdx === scenario.stages.length - 1}
+                                onClick={() => setStageIdx(Math.min(scenario.stages.length - 1, stageIdx + 1))}
+                                style={{ minHeight: "36px", opacity: stageIdx === scenario.stages.length - 1 ? 0.45 : 1 }}
+                            >
+                                <span>Next Stage</span>
+                                <i className="ri-arrow-right-line" aria-hidden="true" />
+                            </button>
+                        </div>
+                    </div>
+
+                    <div>
+                        <CodeBlock
+                            title={curStage.traceTitle}
+                            lang={curStage.traceLang}
+                            code={curStage.trace}
+                        />
+                    </div>
+                </div>
+            </div> : <div className="mcp-shell">
+                <aside aria-label="MCP Tools List">
+                    <p className="docs-group-label" style={{ paddingLeft: "12px" }}>10 MCP Tools (2025-03-26)</p>
+                    <div className="mcp-list">
+                        {MCP_TOOLS_DATA.map((tool) => <button
+                            key={tool.name}
+                            type="button"
+                            className={selectedTool.name === tool.name ? "mcp-tool-btn is-active" : "mcp-tool-btn"}
+                            onClick={() => setSelectedToolName(tool.name)}
+                        >
+                            <span className="mcp-tool-name">{tool.name}</span>
+                            <span className="mcp-tool-cat">{tool.category}</span>
+                        </button>)}
+                    </div>
+                </aside>
+
+                <div className="mcp-detail">
+                    <div className="state-head">
+                        <h2 className="state-title" style={{ fontFamily: "var(--font-mono)", fontSize: "20px" }}>
+                            {selectedTool.name}
+                        </h2>
+                        <span className="state-badge">
+                            {selectedTool.requiresUnlockKey ? "mTLS + X-Client-Unlock-Key" : "TLS 1.3 mTLS"}
+                        </span>
+                    </div>
+
+                    <p style={{ color: "var(--text-secondary)", margin: "0 0 16px 0", fontSize: "14px" }}>
+                        {selectedTool.description}
+                    </p>
+
+                    {selectedTool.supportsModelOptions && <div className="mcp-controls">
+                        <div className="control-group">
+                            <label className="control-label" htmlFor="mcp-model-select">Model</label>
+                            <select
+                                id="mcp-model-select"
+                                className="select-field"
+                                value={modelId}
+                                onChange={(e) => setModelId(e.target.value)}
+                            >
+                                {MCP_MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                            </select>
+                        </div>
+                        <div className="control-group">
+                            <label className="control-label" htmlFor="mcp-effort-select">Effort</label>
+                            <select
+                                id="mcp-effort-select"
+                                className="select-field"
+                                value={effortLevel}
+                                onChange={(e) => setEffortLevel(e.target.value)}
+                            >
+                                {MCP_EFFORTS.map((ef) => <option key={ef} value={ef}>{ef}</option>)}
+                            </select>
+                        </div>
+                        <div className="control-group">
+                            <button
+                                type="button"
+                                className={liveSearch ? "preset-pill is-active" : "preset-pill"}
+                                onClick={() => setLiveSearch(!liveSearch)}
+                            >
+                                <i className="ri-global-line" aria-hidden="true" />
+                                <span>liveSearch: {liveSearch ? "true" : "false"}</span>
+                            </button>
+                        </div>
+                    </div>}
+
+                    {selectedTool.params.length > 0 ? <div style={{ overflowX: "auto" }}>
+                        <table className="docs-table">
+                            <thead>
+                                <tr>
+                                    <th>Parameter</th>
+                                    <th>Type</th>
+                                    <th>Required</th>
+                                    <th>Description</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {selectedTool.params.map((p) => <tr key={p.name}>
+                                    <td><code>{p.name}</code></td>
+                                    <td><code>{p.type}</code></td>
+                                    <td>{p.required ? "Yes" : "No"}</td>
+                                    <td>{p.desc}</td>
+                                </tr>)}
+                            </tbody>
+                        </table>
+                    </div> : <p style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text-tertiary)", margin: "12px 0 16px 0" }}>
+                        No input parameters required.
+                    </p>}
+
+                    <div className="payload-grid">
+                        <CodeBlock
+                            title="JSON-RPC 2.0 Request (POST /mcp)"
+                            lang="json"
+                            code={payloads.requestJson}
+                        />
+                        <CodeBlock
+                            title="JSON-RPC 2.0 Response"
+                            lang="json"
+                            code={payloads.responseJson}
+                        />
+                    </div>
+                </div>
+            </div>}
+        </div>
+    </div>
+}

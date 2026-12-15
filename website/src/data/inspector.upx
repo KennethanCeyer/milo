@@ -1,0 +1,640 @@
+// Client-side datasets for the Security & MCP Inspector (/playground).
+// All fingerprints, keys, task IDs, and hostnames are synthetic placeholders.
+
+export const VAULT_SCENARIOS = [
+    {
+        id: "valid",
+        label: "Valid Offline-CA Cert",
+        summary: "Standard Antigravity Gemini task submission using a workstation certificate signed by the offline private Root CA.",
+        haltedAt: -1,
+        stages: [
+            {
+                step: "01",
+                shortTitle: "TLS 1.3 Client Cert Verification",
+                title: "TLS 1.3 Mutual Authentication & Proxy Handoff",
+                status: "VERIFIED",
+                denied: false,
+                description: "Nginx terminates TLS 1.3 on :8443 with ssl_verify_client on against /var/lib/agy-daemon/certs/ca.crt. After validating the certificate chain, Nginx forwards X-Client-Cert-Verify: SUCCESS, the URL-encoded certificate PEM, and the internal X-Proxy-Secret to the Uplift web server, which verifies the secret in constant time with crypto.constEq.",
+                meta: [
+                    { label: "TLS Handshake", value: "TLSv1.3 / ssl_verify_client=on" },
+                    { label: "Proxy Auth", value: "crypto.constEq(x-proxy-secret) = ok" },
+                    { label: "Client CN", value: "pc-mcp (enrolled)" },
+                    { label: "HTTP Route", value: "POST /mcp -> daemon:9101" }
+                ],
+                traceTitle: "nginx -> uplift -> daemon headers",
+                traceLang: "text",
+                trace: `POST /mcp HTTP/1.1
+Host: <server-ip>:8443
+X-Proxy-Secret: <constant-time-verified-internal-secret>
+X-Client-Cert-Verify: SUCCESS
+X-Client-Cert-CN: pc-mcp
+X-Client-Cert-Fingerprint: 9f4c...a812 (64-hex SHA-256)
+X-Client-Unlock-Key: <32-byte-base64url-device-key>`
+            },
+            {
+                step: "02",
+                shortTitle: "SHA-256 Fingerprint & HKDF DEK Unwrap",
+                title: "Certificate Fingerprint Binding & HKDF-SHA256 KEK Derivation",
+                status: "DERIVED",
+                denied: false,
+                description: "RuntimeKeyVault parses the X.509 certificate to obtain its 64 character SHA-256 fingerprint, confirms the entry in vault.json wrappedDeks is present and not revoked, and derives a 32 byte KEK via HKDF-SHA256 using the client unlock key as IKM, raw fingerprint bytes as salt, and agy-vault:dek-wrap:v1 as info. The KEK unwraps the 32 byte DEK with AES-256-GCM authenticated against the fingerprint AAD.",
+                meta: [
+                    { label: "KDF", value: "HKDF-SHA256 (32 byte KEK)" },
+                    { label: "HKDF Info", value: "agy-vault:dek-wrap:v1" },
+                    { label: "Wrap AAD", value: "normalized 64-hex SHA-256 fp" },
+                    { label: "Post-Unwrap", value: "unlockKeyRaw.fill(0), kek.fill(0)" }
+                ],
+                traceTitle: "daemon/src/crypto/vault.up | withDek()",
+                traceLang: "up",
+                trace: `const salt = Buffer.from(fp, "hex")
+const kek = hkdfSync("sha256", unlockKeyRaw, salt, "agy-vault:dek-wrap:v1", 32)
+const dek = aesGcmDecrypt(kek, {
+  ciphertext: entry.wrappedDek,
+  iv: entry.iv,      // 12 bytes
+  tag: entry.tag,    // 16 bytes
+  aad: fp
+}, fp)
+// finally: unlockKeyRaw.fill(0); kek.fill(0); dek.fill(0)`
+            },
+            {
+                step: "03",
+                shortTitle: "AES-256-GCM Decrypt into RAM",
+                title: "Volatile Buffer Decryption (No Disk Persistence)",
+                status: "UNLOCKED",
+                denied: false,
+                description: "Using the unwrapped DEK, the daemon decrypts encryptedApiKey with AES-256-GCM and verifies the domain-separated AAD agy-vault:gemini-api-key:v1. The resulting GEMINI_API_KEY stays strictly inside RuntimeKeyVault.activeKeyBuf in volatile RAM. It is never written to disk, SQLite, environment variables, systemd units, or logs.",
+                meta: [
+                    { label: "Cipher", value: "AES-256-GCM (12B IV, 16B tag)" },
+                    { label: "Credential AAD", value: "agy-vault:gemini-api-key:v1" },
+                    { label: "RAM Buffer", value: "activeKeyBuf = Buffer(39 bytes)" },
+                    { label: "Disk / Env Exposure", value: "0 bytes (RAM-only)" }
+                ],
+                traceTitle: "vault.getStatus() snapshot",
+                traceLang: "json",
+                trace: `{
+  "unlocked": true,
+  "codexConfigured": false,
+  "codexServerLogin": false,
+  "unlockedBy": "pc-mcp",
+  "unlockedAt": "2026-04-01T08:15:00.000Z",
+  "authorizedClients": 2
+}`
+            },
+            {
+                step: "04",
+                shortTitle: "Sequential Execution & SSE Stream",
+                title: "SQLite WAL Queue Execution & Unbuffered SSE Delivery",
+                status: "STREAMING",
+                denied: false,
+                description: "QueueManager persists the task in SQLite WAL and runs queued tasks strictly one at a time, continuing even if the mobile client or MCP caller disconnects. Uplift forwards /api/events with gzip off and proxy_buffering off so thought_delta, tool_call, tool_result, content_delta, and live steering events reach clients immediately.",
+                meta: [
+                    { label: "Queue Engine", value: "SQLite WAL (strict FIFO)" },
+                    { label: "Active Model", value: "gemini-4-neon (effort: high)" },
+                    { label: "Stream Channel", value: "GET /api/events (SSE, unbuffered)" },
+                    { label: "Live Steering", value: "Injected between tool turns" }
+                ],
+                traceTitle: "SSE stream frame sequence",
+                traceLang: "text",
+                trace: `event: status
+data: {"taskId":"tsk_7a4e91c2b01f","status":"running","model":"gemini-4-neon"}
+
+event: thought_delta
+data: {"taskId":"tsk_7a4e91c2b01f","delta":"Inspecting workspace/repos/project..."}
+
+event: tool_call
+data: {"taskId":"tsk_7a4e91c2b01f","tool":"workspace_read_file","path":"repos/project/README.md"}
+
+event: content_delta
+data: {"taskId":"tsk_7a4e91c2b01f","delta":"Summary of recent changes..."}`
+            },
+            {
+                step: "05",
+                shortTitle: "Queue Drain & Buffer.fill(0)",
+                title: "Automatic Vault Lock & Deterministic RAM Zeroization",
+                status: "ZEROIZED",
+                denied: false,
+                description: "When the active task completes and no pending queued items remain, the daemon invokes vault.lock(). Every secret buffer | activeKeyBuf, codexBuf, and sessionKeyBuf | is overwritten in place with Buffer.fill(0) and dereferenced. Web Push sends a minimal identifier-only alert to the subscribed device.",
+                meta: [
+                    { label: "Trigger", value: "queueCount === 0 (drain)" },
+                    { label: "Zeroization", value: "activeKeyBuf.fill(0) -> null" },
+                    { label: "Vault State", value: "unlocked = false" },
+                    { label: "Push Payload", value: "{taskId, sessionId, status} only" }
+                ],
+                traceTitle: "daemon/src/crypto/vault.up | lock()",
+                traceLang: "up",
+                trace: `lock(): void {
+  this.sessionKeyBuf?.fill(0)
+  this.sessionKeyBuf = null
+  this.codexBuf?.fill(0)
+  this.codexBuf = null
+  if (this.activeKeyBuf) {
+    this.activeKeyBuf.fill(0)
+    this.activeKeyBuf = null
+  }
+  this.unlockedByFingerprint = null
+  this.unlockedAt = null
+}`
+            }
+        ]
+    },
+    {
+        id: "revoked",
+        label: "Revoked / Unknown Cert -> 403",
+        summary: "Fail-closed rejection when a client presents an unsigned certificate, a revoked fingerprint, or a mismatched unlock key.",
+        haltedAt: 1,
+        stages: [
+            {
+                step: "01",
+                shortTitle: "TLS 1.3 Client Cert Verification",
+                title: "Root CA Validation & Trusted Proxy Boundary",
+                status: "CHECKED",
+                denied: false,
+                description: "If a client has no certificate signed by the offline private Root CA, Nginx terminates the connection during the TLS 1.3 handshake before HTTP parsing begins. If a previously signed device certificate was later revoked inside vault.json, TLS succeeds and passes the certificate fingerprint to Uplift and the daemon for authorization checks.",
+                meta: [
+                    { label: "Unsigned Cert", value: "Rejected at TLS 1.3 handshake" },
+                    { label: "Revoked Cert", value: "Forwarded to auth guard & vault" },
+                    { label: "Proxy Secret", value: "Constant-time checked by uplift" },
+                    { label: "Client CN", value: "old-device (revoked=true)" }
+                ],
+                traceTitle: "Incoming revoked certificate headers",
+                traceLang: "text",
+                trace: `POST /mcp HTTP/1.1
+X-Client-Cert-Verify: SUCCESS
+X-Client-Cert-CN: old-device
+X-Client-Cert-Fingerprint: 3d19...e044
+X-Client-Unlock-Key: <device-unlock-key>`
+            },
+            {
+                step: "02",
+                shortTitle: "SHA-256 Fingerprint & HKDF Reject",
+                title: "HTTP 403 Forbidden | Fingerprint Revoked or Mismatched",
+                status: "403 DENIED",
+                denied: true,
+                description: "The Uplift @before guard checks allowedFingerprints in constant time, and RuntimeKeyVault checks wrappedDeks[fp] for existence and revoked !== true. Even if an attacker copies an unlock key from another device, HKDF-SHA256 salts with the certificate SHA-256 fingerprint and AES-256-GCM authenticates fp as AAD, causing immediate tag verification failure and HTTP 403.",
+                meta: [
+                    { label: "HTTP Status", value: "403 Forbidden" },
+                    { label: "Vault Entry", value: "wrappedDeks[fp].revoked = true" },
+                    { label: "DEK Unwrap", value: "Aborted before cipher init" },
+                    { label: "MCP Bridge Error", value: "JSON-RPC -32000 (HTTP 403)" }
+                ],
+                traceTitle: "Fail-closed rejection response",
+                traceLang: "json",
+                trace: `{
+  "error": "Authorized client certificate required",
+  "status": 403,
+  "vaultUnlocked": false,
+  "auditEvent": "milo.auth.denied"
+}`
+            },
+            {
+                step: "03",
+                shortTitle: "AES-256-GCM Decrypt (Blocked)",
+                title: "Stage Halted | Ciphertext Never Touched",
+                status: "HALTED",
+                denied: true,
+                description: "Execution stopped at stage 02. Neither encryptedApiKey nor encryptedCodexSession is decrypted, and no ephemeral tmpfs directory is created.",
+                meta: [
+                    { label: "Ciphertext", value: "Remains encrypted at rest" },
+                    { label: "RAM Buffers", value: "null (0 bytes allocated)" },
+                    { label: "tmpfs Home", value: "Not created" },
+                    { label: "Side Effects", value: "None" }
+                ],
+                traceTitle: "Halted pipeline state",
+                traceLang: "text",
+                trace: `[halted at stage 02]
+vault.isUnlocked() === false
+activeKeyBuf === null
+sessionKeyBuf === null`
+            },
+            {
+                step: "04",
+                shortTitle: "Task Execution (Blocked)",
+                title: "Stage Halted | Queue Unmodified",
+                status: "HALTED",
+                denied: true,
+                description: "No task row is inserted into SQLite WAL, no model request is dispatched, and no workspace file tools can run.",
+                meta: [
+                    { label: "SQLite WAL", value: "0 writes" },
+                    { label: "Active Task", value: "unchanged" },
+                    { label: "SSE Broadcast", value: "none" },
+                    { label: "Workspace", value: "unmounted" }
+                ],
+                traceTitle: "Queue state",
+                traceLang: "text",
+                trace: `[halted at stage 02]
+No task enqueued; connection closed with HTTP 403.`
+            },
+            {
+                step: "05",
+                shortTitle: "Zeroization (No Secret Loaded)",
+                title: "Vault Remains Locked",
+                status: "LOCKED",
+                denied: true,
+                description: "Because no key material entered RAM, the vault remains continuously locked. If the revoked certificate had previously unlocked the vault, revokeClient() immediately triggers lock() and zeroes all active buffers.",
+                meta: [
+                    { label: "Vault State", value: "locked" },
+                    { label: "Revocation Rule", value: "Immediate lock() if active" },
+                    { label: "Client Impact", value: "Device must be re-enrolled offline" },
+                    { label: "Root CA", value: "Unchanged on offline workstation" }
+                ],
+                traceTitle: "Revocation guard in vault.up",
+                traceLang: "up",
+                trace: `revokeClient(fingerprint: string): boolean {
+  const fp = normalizeFingerprint(fingerprint)
+  const entry = this.vault.wrappedDeks[fp]
+  if (!entry) return false
+  entry.revoked = true
+  if (this.unlockedByFingerprint === fp) {
+    this.lock()
+  }
+  return true
+}`
+            }
+        ]
+    },
+    {
+        id: "codex",
+        label: "Codex Server Login Vault",
+        summary: "Dedicated ChatGPT device login encrypted with a derived sub-key, materialized only on Linux tmpfs during active Codex jobs.",
+        haltedAt: -1,
+        stages: [
+            {
+                step: "01",
+                shortTitle: "TLS 1.3 Client Cert Verification",
+                title: "Authenticated Request Targeting codex:gpt-6.3-astra",
+                status: "VERIFIED",
+                denied: false,
+                description: "An enrolled iPhone or PC MCP client submits a task selecting model codex:gpt-6.3-astra with effort high. Nginx enforces TLS 1.3 mTLS on :8443 and Uplift forwards the verified certificate identity and X-Client-Unlock-Key to the backend daemon.",
+                meta: [
+                    { label: "TLS Handshake", value: "TLSv1.3 / mTLS verified" },
+                    { label: "Selected Model", value: "codex:gpt-6.3-astra" },
+                    { label: "Effort Level", value: "high (persisted per model)" },
+                    { label: "Auth Mode", value: "Dedicated Codex Server Login" }
+                ],
+                traceTitle: "Enqueue request targeting Codex",
+                traceLang: "json",
+                trace: `{
+  "prompt": "Audit test coverage in server/tests and add missing cases.",
+  "model": "codex:gpt-6.3-astra",
+  "effort": "high",
+  "liveSearch": false
+}`
+            },
+            {
+                step: "02",
+                shortTitle: "HKDF DEK Unwrap & Session Sub-Key",
+                title: "Derived Codex Session Key Separation",
+                status: "DERIVED",
+                denied: false,
+                description: "After unwrapping the vault DEK using the client's certificate-bound KEK, RuntimeKeyVault derives an isolated 32 byte Codex session key via HKDF-SHA256 with info milo:codex-session:v1. The per-job session key copy can re-encrypt rotated Codex tokens even if the main vault later locks, but cannot decrypt GEMINI_API_KEY.",
+                meta: [
+                    { label: "Primary KEK Info", value: "agy-vault:dek-wrap:v1" },
+                    { label: "Session Key Info", value: "milo:codex-session:v1" },
+                    { label: "Session AAD", value: "milo:codex-session:v1" },
+                    { label: "Privilege Split", value: "Job key cannot unlock Gemini" }
+                ],
+                traceTitle: "daemon/src/crypto/vault.up | sessionKey()",
+                traceLang: "up",
+                trace: `const SESSION_AAD = "milo:codex-session:v1"
+func sessionKey(dek: Buffer): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync("sha256", dek, Buffer.alloc(0), SESSION_AAD, 32)
+  )
+}
+// Stored in this.sessionKeyBuf while unlocked; DEK zeroed in finally`
+            },
+            {
+                step: "03",
+                shortTitle: "AES-256-GCM Decrypt into tmpfs",
+                title: "Verified tmpfs (0x01021994) Ephemeral CODEX_HOME",
+                status: "TMPFS READY",
+                denied: false,
+                description: "Before writing decrypted ChatGPT auth.json, requireTmpfs() verifies Linux statfs magic 0x01021994 so plaintext refresh tokens never touch persistent disk. watchSession() writes auth.json with flag wx and mode 0600, validates account_id stability, and installs an fs.watch hook to atomically re-encrypt rotated tokens back into vault.json.",
+                meta: [
+                    { label: "Filesystem Guard", value: "statfs.type === 0x01021994 (tmpfs)" },
+                    { label: "File Mode", value: "flag: wx, mode: 0600 (auth.json)" },
+                    { label: "Rotation Sync", value: "fs.watch + atomic renameSync" },
+                    { label: "Account Guard", value: "Rejects mismatched account_id" }
+                ],
+                traceTitle: "daemon/src/crypto/codex-session.up | requireTmpfs()",
+                traceLang: "up",
+                trace: `export func requireTmpfs(directory: string): void {
+  if (process.platform !== "linux" || fs.statfsSync(directory).type !== 0x01021994) {
+    throw new Error("Codex server login requires a tmpfs runtime directory.")
+  }
+}
+// watchSession writes mode 0600 auth.json and re-encrypts on refresh`
+            },
+            {
+                step: "04",
+                shortTitle: "Ephemeral App-Server & SSE Stream",
+                title: "Sandboxed Codex CLI 0.177.4 Thread & Git Permissions",
+                status: "STREAMING",
+                denied: false,
+                description: "Each request executes in an ephemeral Codex app-server thread scoped to the active project directory with the same 8 prior completed session turns as Antigravity. Regular Git checkouts allow local index/ref writes while keeping .git/config and .git/hooks read-only; HTTPS github.com origins allow proxy access to github.com only.",
+                meta: [
+                    { label: "Runtime", value: "Codex CLI 0.177.4 app-server" },
+                    { label: "Session Context", value: "Shared 8 prior completed turns" },
+                    { label: "Git Boundary", value: ".git/config & .git/hooks read-only" },
+                    { label: "Network Policy", value: "github.com proxy only or offline" }
+                ],
+                traceTitle: "Active Codex thread runtime state",
+                traceLang: "json",
+                trace: `{
+  "provider": "codex",
+  "model": "codex:gpt-6.3-astra",
+  "effort": "high",
+  "codexHome": "/run/user/agy-daemon/milo-codex-ephemeral",
+  "tmpfsVerified": true,
+  "tokenRefreshWatcher": "active"
+}`
+            },
+            {
+                step: "05",
+                shortTitle: "Reconcile, Cleanup & Buffer.fill(0)",
+                title: "Final Token Reconciliation, tmpfs Removal & Zeroization",
+                status: "ZEROIZED",
+                denied: false,
+                description: "At job exit, watchSession() closes the watcher and performs a final reconciliation check so any refreshed tokens are atomically re-encrypted into vault.json. The temporary tmpfs directory is deleted, the job key buffer is zeroed, and on queue drain vault.lock() zeroes activeKeyBuf and sessionKeyBuf.",
+                meta: [
+                    { label: "Exit Hook", value: "Final auth.json SHA-256 check" },
+                    { label: "Vault Update", value: "Temp file + flush + renameSync" },
+                    { label: "tmpfs Cleanup", value: "Ephemeral CODEX_HOME deleted" },
+                    { label: "RAM State", value: "key.fill(0), sessionKeyBuf.fill(0)" }
+                ],
+                traceTitle: "Post-job vault.getStatus()",
+                traceLang: "json",
+                trace: `{
+  "unlocked": false,
+  "codexConfigured": true,
+  "codexServerLogin": true,
+  "unlockedBy": null,
+  "unlockedAt": null,
+  "authorizedClients": 2
+}`
+            }
+        ]
+    }
+]
+
+export const MCP_MODELS = [
+    { id: "codex:gpt-6.3-astra", label: "codex:gpt-6.3-astra (Codex)", provider: "Codex" },
+    { id: "gemini-4-neon", label: "gemini-4-neon (Antigravity)", provider: "Antigravity" },
+    { id: "codex", label: "codex (CLI default)", provider: "Codex" }
+]
+
+export const MCP_EFFORTS = ["auto", "low", "medium", "high"]
+
+export const MCP_TOOLS_DATA = [
+    {
+        name: "agent_enqueue_task",
+        category: "Queue & Execution",
+        requiresUnlockKey: true,
+        supportsModelOptions: true,
+        description: "Submit a new prompt to the persistent sequential queue. Unlocks the certificate-bound key vault in volatile RAM via X-Client-Unlock-Key if currently locked.",
+        params: [
+            { name: "prompt", type: "string", required: true, desc: "Instruction or task prompt for the remote agent." },
+            { name: "sessionId", type: "string", required: false, desc: "Optional session ID bound to a workspace project directory (shares last 8 completed turns)." },
+            { name: "model", type: "string", required: false, desc: "Use codex:<model> (e.g. codex:gpt-6.3-astra), codex for CLI default, or a Gemini ID (e.g. gemini-4-neon)." },
+            { name: "effort", type: "string", required: false, desc: "Reasoning level supported by the selected model (auto, low, medium, high)." },
+            { name: "liveSearch", type: "boolean", required: false, desc: "Opt request into Codex live web search or Gemini Google Search alongside workspace tools." },
+            { name: "thinkingBudget", type: "number", required: false, desc: "Optional numeric thinking token budget (0 disables thinking output)." }
+        ]
+    },
+    {
+        name: "agent_list_queue",
+        category: "Queue & Execution",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "List running, queued, and recent completed tasks ordered by queue position and timestamp.",
+        params: [
+            { name: "limit", type: "number", required: false, desc: "Maximum number of tasks to return (default 50)." }
+        ]
+    },
+    {
+        name: "agent_get_task",
+        category: "Queue & Execution",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Fetch the full task record including persisted stream events (thought_delta, tool_call, tool_result, content_delta, file_ref, steering, status) and final answer.",
+        params: [
+            { name: "taskId", type: "string", required: true, desc: "Task identifier (for example, tsk_7a4e91c2b01f)." }
+        ]
+    },
+    {
+        name: "agent_reorder_queue",
+        category: "Queue & Execution",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Reorder pending queued tasks by providing their task IDs in desired execution order. Currently running or completed tasks are unaffected.",
+        params: [
+            { name: "orderedIds", type: "string[]", required: true, desc: "Ordered array of pending queued task IDs." }
+        ]
+    },
+    {
+        name: "agent_steer_task",
+        category: "Queue & Execution",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Inject a live steering instruction into a running or queued task. The runner applies pending steerings between tool turns or before finalizing the response.",
+        params: [
+            { name: "taskId", type: "string", required: true, desc: "Target running or queued task ID." },
+            { name: "message", type: "string", required: true, desc: "Steering instruction to inject into the active execution." }
+        ]
+    },
+    {
+        name: "agent_cancel_task",
+        category: "Queue & Execution",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Abort a currently running task stream (advancing the queue to the next pending task) or remove a queued task outright.",
+        params: [
+            { name: "taskId", type: "string", required: true, desc: "Target running or queued task ID." }
+        ]
+    },
+    {
+        name: "workspace_list_files",
+        category: "Sandboxed Workspace",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "List directory entries inside the sandboxed remote workspace. Path traversal and symlinks escaping the workspace root are rejected.",
+        params: [
+            { name: "path", type: "string", required: false, desc: "Relative directory path inside the workspace (omit or pass empty string for root)." }
+        ]
+    },
+    {
+        name: "workspace_read_file",
+        category: "Sandboxed Workspace",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Read a UTF-8 text or source code file (up to 2 MB) from the remote workspace and return metadata plus file contents.",
+        params: [
+            { name: "path", type: "string", required: true, desc: "Relative file path inside the sandboxed workspace." }
+        ]
+    },
+    {
+        name: "workspace_write_file",
+        category: "Sandboxed Workspace",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Create or overwrite a UTF-8 text or source file inside the workspace, creating missing parent directories automatically.",
+        params: [
+            { name: "path", type: "string", required: true, desc: "Relative destination file path inside the workspace." },
+            { name: "content", type: "string", required: true, desc: "Complete UTF-8 file content to write." }
+        ]
+    },
+    {
+        name: "daemon_status",
+        category: "System Health",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Report daemon uptime, vault lock state, Codex server login status, authorized client count, active task ID, and pending queue depth.",
+        params: []
+    }
+]
+
+export func buildMcpPayloads(toolName, modelId, effortLevel, liveSearch) {
+    let argsObj = {}
+    let resultObj = {}
+
+    if toolName === "agent_enqueue_task" {
+        argsObj = {
+            prompt: "Run git_pull in repos/sample-app and summarize the latest commits.",
+            sessionId: "sess_project_01",
+            model: modelId,
+            effort: effortLevel,
+            liveSearch: liveSearch
+        }
+        if modelId === "gemini-4-neon" {
+            argsObj.thinkingBudget = effortLevel === "high" ? 8192 : effortLevel === "medium" ? 4096 : effortLevel === "low" ? 1024 : 4096
+        }
+        resultObj = {
+            id: "tsk_7a4e91c2b01f",
+            status: "queued",
+            sessionId: "sess_project_01",
+            model: modelId,
+            effort: effortLevel,
+            liveSearch: liveSearch,
+            clientCn: "pc-mcp",
+            createdAt: "2026-04-01T08:15:00.000Z"
+        }
+    } else if toolName === "agent_list_queue" {
+        argsObj = { limit: 20 }
+        resultObj = {
+            tasks: [
+                { id: "tsk_7a4e91c2b01f", status: "running", model: "codex:gpt-6.3-astra", effort: "high", position: 0 },
+                { id: "tsk_9c21f04e8b12", status: "queued", model: "gemini-4-neon", effort: "medium", position: 1 }
+            ]
+        }
+    } else if toolName === "agent_get_task" {
+        argsObj = { taskId: "tsk_7a4e91c2b01f" }
+        resultObj = {
+            id: "tsk_7a4e91c2b01f",
+            status: "completed",
+            model: "codex:gpt-6.3-astra",
+            effort: "high",
+            events: [
+                { type: "thought_delta", text: "Checking repository status..." },
+                { type: "tool_call", name: "git_pull", args: { repo: "repos/sample-app" } },
+                { type: "content_delta", text: "Pulled 3 commits cleanly with all unit tests passing." }
+            ],
+            steerings: []
+        }
+    } else if toolName === "agent_reorder_queue" {
+        argsObj = { orderedIds: ["tsk_9c21f04e8b12", "tsk_4e10d8a320cc"] }
+        resultObj = {
+            tasks: [
+                { id: "tsk_9c21f04e8b12", status: "queued", position: 0 },
+                { id: "tsk_4e10d8a320cc", status: "queued", position: 1 }
+            ]
+        }
+    } else if toolName === "agent_steer_task" {
+        argsObj = {
+            taskId: "tsk_7a4e91c2b01f",
+            message: "Skip formatting changes and report only failing test assertions."
+        }
+        resultObj = {
+            taskId: "tsk_7a4e91c2b01f",
+            steeringId: "str_01",
+            applied: false,
+            queuedAt: "2026-04-01T08:15:18.000Z"
+        }
+    } else if toolName === "agent_cancel_task" {
+        argsObj = { taskId: "tsk_9c21f04e8b12" }
+        resultObj = {
+            taskId: "tsk_9c21f04e8b12",
+            cancelled: true,
+            previousStatus: "queued"
+        }
+    } else if toolName === "workspace_list_files" {
+        argsObj = { path: "repos/sample-app" }
+        resultObj = {
+            entries: [
+                { name: "src", type: "directory" },
+                { name: "README.md", type: "file", size: 4210 },
+                { name: "package.json", type: "file", size: 842 }
+            ]
+        }
+    } else if toolName === "workspace_read_file" {
+        argsObj = { path: "repos/sample-app/package.json" }
+        resultObj = {
+            entry: { path: "repos/sample-app/package.json", size: 842, mime: "application/json" },
+            content: "{\n  \"name\": \"sample-app\",\n  \"private\": true\n}"
+        }
+    } else if toolName === "workspace_write_file" {
+        argsObj = {
+            path: "notes/handoff.md",
+            content: "# Session Handoff\n\nAll unit tests passed after queue drain.\n"
+        }
+        resultObj = {
+            path: "notes/handoff.md",
+            bytesWritten: 57,
+            updatedAt: "2026-04-01T08:16:04.000Z"
+        }
+    } else {
+        argsObj = {}
+        resultObj = {
+            status: "ok",
+            startedAt: "2026-04-01T00:00:00.000Z",
+            vault: {
+                unlocked: false,
+                codexConfigured: true,
+                codexServerLogin: true,
+                unlockedBy: null,
+                unlockedAt: null,
+                authorizedClients: 2
+            },
+            activeTaskId: null,
+            queueCount: 0
+        }
+    }
+
+    const reqObj = {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+            name: toolName,
+            arguments: argsObj
+        }
+    }
+
+    const respObj = {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+            content: [
+                {
+                    type: "text",
+                    text: JSON.stringify(resultObj, null, 2)
+                }
+            ],
+            isError: false
+        }
+    }
+
+    return {
+        requestJson: JSON.stringify(reqObj, null, 2),
+        responseJson: JSON.stringify(respObj, null, 2)
+    }
+}

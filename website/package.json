@@ -1,0 +1,16 @@
+{
+  "name": "milo-portal",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Documentation and interactive playground for the milo agent daemon, built in .upx with static SSR pre-rendering.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs && node scripts/serve.mjs",
+    "preview": "node scripts/serve.mjs"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}
