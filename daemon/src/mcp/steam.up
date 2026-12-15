@@ -1,0 +1,503 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export interface SteamConfig {
+  sdkRoot: string;
+  steamHome: string;
+  baseCacheRoot: string;
+  defaultAppId: string;
+  defaultAccount: string;
+  defaultRepo: string;
+  defaultAppSlug: string;
+  defaultPackerBin: string;
+  defaultWorkflow: string;
+  ghConfigDir: string;
+}
+
+export interface SteamBranchInfo {
+  buildid: string;
+  timeupdated?: number;
+  timeupdatedIso?: string;
+  description?: string;
+  pwdrequired?: boolean;
+}
+
+export interface SteamDepotInfo {
+  oslist?: string;
+  manifests: Record<string, { gid?: string; size?: string; download?: string }>;
+}
+
+export interface ParsedAppInfo {
+  appId: string;
+  name?: string;
+  changeNumber?: string;
+  branches: Record<string, SteamBranchInfo>;
+  depots: Record<string, SteamDepotInfo>;
+}
+
+export function resolveSteamConfig(): SteamConfig {
+  const dataDir = process.env.AGY_DATA_DIR ?? '/var/lib/agy-daemon';
+  const steamDir = path.join(dataDir, 'steam');
+  return {
+    sdkRoot: process.env.AGY_STEAM_SDK_ROOT ?? path.join(steamDir, 'sdk'),
+    steamHome: process.env.AGY_STEAM_HOME ?? path.join(steamDir, 'steam-home'),
+    baseCacheRoot: process.env.AGY_STEAM_BASE_CACHE ?? path.join(steamDir, 'base-cache'),
+    defaultAppId: process.env.AGY_STEAM_APP_ID ?? '',
+    defaultAccount: process.env.AGY_STEAM_ACCOUNT ?? '',
+    defaultRepo: process.env.AGY_STEAM_REPO ?? '',
+    defaultAppSlug: process.env.AGY_STEAM_APP_SLUG ?? 'app',
+    defaultPackerBin: process.env.AGY_STEAM_PACKER_BIN ?? 'packer',
+    defaultWorkflow: process.env.AGY_STEAM_WORKFLOW ?? 'steam-distribution.yml',
+    ghConfigDir: process.env.GH_CONFIG_DIR ?? path.join(dataDir, '.config', 'gh')
+  };
+}
+
+export function resolveConfigVdf(steamHome: string): { path: string; exists: boolean; authCached: boolean } {
+  const candidates = [
+    path.join(steamHome, 'Steam', 'config', 'config.vdf'),
+    path.join(steamHome, '.local', 'share', 'Steam', 'config', 'config.vdf'),
+    path.join(steamHome, '.steam', 'steam', 'config', 'config.vdf')
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      try {
+        const text = fs.readFileSync(candidate, 'utf8');
+        if (text.includes('"ConnectCache"')) {
+          return { path: candidate, exists: true, authCached: true };
+        }
+      } catch {
+        /* Continue checking remaining candidate paths. */
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return { path: candidate, exists: true, authCached: false };
+    }
+  }
+  return { path: candidates[0], exists: false, authCached: false };
+}
+
+func parseVdfObject(tokens: string[], state: { idx: int }): Record<string, unknown> {
+  const obj: Record<string, unknown> = {};
+  while (state.idx < tokens.length) {
+    const tok = tokens[state.idx];
+    if (tok === '}') {
+      state.idx += 1;
+      break;
+    }
+    const key = tok;
+    state.idx += 1;
+    if (state.idx >= tokens.length) {
+      break;
+    }
+    if (tokens[state.idx] === '{') {
+      state.idx += 1;
+      obj[key] = parseVdfObject(tokens, state);
+    } else {
+      obj[key] = tokens[state.idx];
+      state.idx += 1;
+    }
+  }
+  return obj;
+}
+
+export function parseVdfBlock(text: string): Record<string, unknown> {
+  const tokens: string[] = [];
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const ch = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i += 1;
+      continue;
+    }
+    if (ch === '{' || ch === '}') {
+      tokens.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      let out = '';
+      i += 1;
+      while (i < len && text[i] !== '"') {
+        if (text[i] === '\\' && i + 1 < len) {
+          out += text[i + 1];
+          i += 2;
+        } else {
+          out += text[i];
+          i += 1;
+        }
+      }
+      if (i < len && text[i] === '"') {
+        i += 1;
+      }
+      tokens.push(out);
+      continue;
+    }
+    let word = '';
+    while (i < len && text[i] !== ' ' && text[i] !== '\t' && text[i] !== '\r' && text[i] !== '\n' && text[i] !== '{' && text[i] !== '}') {
+      word += text[i];
+      i += 1;
+    }
+    if (word.length > 0) {
+      tokens.push(word);
+    }
+  }
+
+  return parseVdfObject(tokens, { idx: 0 });
+}
+
+export function parseSteamAppInfoOutput(rawOutput: string, appId: string): ParsedAppInfo {
+  const result: ParsedAppInfo = {
+    appId,
+    branches: {},
+    depots: {}
+  };
+
+  const changeMatch = rawOutput.match(/change number\s*:\s*([0-9]+)/i);
+  if (changeMatch) {
+    result.changeNumber = changeMatch[1];
+  }
+
+  const marker = `"${appId}"`;
+  const startIdx = rawOutput.indexOf(marker);
+  if (startIdx < 0) {
+    return result;
+  }
+
+  const parsedRoot = parseVdfBlock(rawOutput.slice(startIdx));
+  const appNode = parsedRoot[appId] as Record<string, unknown> | undefined;
+  if (!appNode || typeof appNode !== 'object') {
+    return result;
+  }
+
+  const common = appNode.common as Record<string, unknown> | undefined;
+  if (common && typeof common.name === 'string') {
+    result.name = common.name;
+  }
+
+  const depotsNode = appNode.depots as Record<string, unknown> | undefined;
+  if (depotsNode && typeof depotsNode === 'object') {
+    const branchesNode = depotsNode.branches as Record<string, unknown> | undefined;
+    if (branchesNode && typeof branchesNode === 'object') {
+      for (const [branchName, rawBranch] of Object.entries(branchesNode)) {
+        if (!rawBranch || typeof rawBranch !== 'object') {
+          continue;
+        }
+        const b = rawBranch as Record<string, unknown>;
+        const ts = typeof b.timeupdated === 'string' ? Number(b.timeupdated) : undefined;
+        result.branches[branchName] = {
+          buildid: typeof b.buildid === 'string' ? b.buildid : '',
+          timeupdated: Number.isFinite(ts) ? ts : undefined,
+          timeupdatedIso: ts != null && Number.isFinite(ts) && ts !== 0.0 ? new Date(ts * 1000.0).toISOString() : undefined,
+          description: typeof b.description === 'string' ? b.description : undefined,
+          pwdrequired: b.pwdrequired === '1' || b.pwdrequired === 'true'
+        };
+      }
+    }
+
+    for (const [depotKey, rawDepot] of Object.entries(depotsNode)) {
+      if (!/^[0-9]+$/.test(depotKey) || !rawDepot || typeof rawDepot !== 'object') {
+        continue;
+      }
+      const d = rawDepot as Record<string, unknown>;
+      const config = d.config as Record<string, unknown> | undefined;
+      const manifestsNode = d.manifests as Record<string, unknown> | undefined;
+      const manifests: Record<string, { gid?: string; size?: string; download?: string }> = {};
+      if (manifestsNode && typeof manifestsNode === 'object') {
+        for (const [branchKey, rawManifest] of Object.entries(manifestsNode)) {
+          if (typeof rawManifest === 'string') {
+            manifests[branchKey] = { gid: rawManifest };
+          } else if (rawManifest && typeof rawManifest === 'object') {
+            const m = rawManifest as Record<string, unknown>;
+            manifests[branchKey] = {
+              gid: typeof m.gid === 'string' ? m.gid : undefined,
+              size: typeof m.size === 'string' ? m.size : undefined,
+              download: typeof m.download === 'string' ? m.download : undefined
+            };
+          }
+        }
+      }
+      result.depots[depotKey] = {
+        oslist: config && typeof config.oslist === 'string' ? config.oslist : undefined,
+        manifests
+      };
+    }
+  }
+
+  return result;
+}
+
+function listBaseCacheEntries(baseCacheRoot: string): Array<{
+  nativeHash: string;
+  updatedAt: string;
+  windows: boolean;
+  macos: boolean;
+  linux: boolean;
+  packer: boolean;
+}> {
+  if (!fs.existsSync(baseCacheRoot)) {
+    return [];
+  }
+  const entries = fs.readdirSync(baseCacheRoot, { withFileTypes: true });
+  const results: Array<{
+    nativeHash: string;
+    updatedAt: string;
+    windows: boolean;
+    macos: boolean;
+    linux: boolean;
+    packer: boolean;
+  }> = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory()) {
+      continue;
+    }
+    const dir = path.join(baseCacheRoot, ent.name);
+    const st = fs.statSync(dir);
+    const appSlug = process.env.AGY_STEAM_APP_SLUG ?? 'app';
+    const packerBin = process.env.AGY_STEAM_PACKER_BIN ?? 'packer';
+    results.push({
+      nativeHash: ent.name,
+      updatedAt: st.mtime.toISOString(),
+      windows: fs.existsSync(path.join(dir, 'windows', `${appSlug}.exe`)),
+      macos: fs.existsSync(path.join(dir, 'macos', appSlug)),
+      linux: fs.existsSync(path.join(dir, 'linux', appSlug)),
+      packer: fs.existsSync(path.join(dir, 'linux', packerBin))
+    });
+  }
+  results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return results;
+}
+
+function assertSafeIdentifier(value: string, pattern: RegExp, label: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || !pattern.test(trimmed)) {
+    throw new Error(`Invalid ${label}: ${value}`);
+  }
+  return trimmed;
+}
+
+function readLatestSteamPipeUpload(sdkRoot: string, appId: string, appSlug = process.env.AGY_STEAM_APP_SLUG ?? 'app'): Record<string, unknown> | null {
+  const logPath = path.join(sdkRoot, 'tools', 'ContentBuilder', 'output', appSlug, `app_build_${appId}.log`);
+  if (!fs.existsSync(logPath)) {
+    return null;
+  }
+  try {
+    const text = fs.readFileSync(logPath, 'utf8');
+    const st = fs.statSync(logPath);
+    const buildMatches = Array.from(text.matchAll(/Successfully finished AppID\s+[0-9]+\s+build\s+\(BuildID\s+([0-9]+)\)/g));
+    const lastBuild = buildMatches.length > 0 ? buildMatches[buildMatches.length - 1][1] : null;
+    const depotSet = new Set<string>();
+    for (const m of text.matchAll(/Building depot\s+([0-9]+)/g)) {
+      depotSet.add(m[1]);
+    }
+    let setLiveBranch: string | null = null;
+    const vdfPath = path.join(sdkRoot, 'tools', 'ContentBuilder', 'scripts', appSlug, `app_build_${appId}.vdf`);
+    if (fs.existsSync(vdfPath)) {
+      const vdfText = fs.readFileSync(vdfPath, 'utf8');
+      const branchMatch = vdfText.match(/"SetLive"\s+"([^"]+)"/);
+      if (branchMatch) {
+        setLiveBranch = branchMatch[1];
+      }
+    }
+    return {
+      buildId: lastBuild,
+      branch: setLiveBranch,
+      depots: Array.from(depotSet).sort(),
+      updatedAt: st.mtime.toISOString(),
+      logPath
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getSteamStatus(args: {
+  appId?: string;
+  account?: string;
+  repo?: string;
+  querySteamworks?: boolean;
+}): Promise<Record<string, unknown>> {
+  const cfg = resolveSteamConfig();
+  const appId = assertSafeIdentifier(String(args.appId ?? cfg.defaultAppId), /^[0-9]+$/, 'appId');
+  const account = assertSafeIdentifier(String(args.account ?? cfg.defaultAccount), /^[A-Za-z0-9_.-]+$/, 'account');
+  const repo = assertSafeIdentifier(String(args.repo ?? cfg.defaultRepo), /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'repo');
+  const querySteamworks = args.querySteamworks !== false;
+
+  const steamcmdPath = path.join(cfg.sdkRoot, 'tools', 'ContentBuilder', 'builder_linux', 'steamcmd.sh');
+  const steamcmdAvailable = fs.existsSync(steamcmdPath);
+  const redistributables = {
+    windows: fs.existsSync(path.join(cfg.sdkRoot, 'redistributable_bin', 'win64', 'steam_api64.dll')),
+    macos: fs.existsSync(path.join(cfg.sdkRoot, 'redistributable_bin', 'osx', 'libsteam_api.dylib')),
+    linux: fs.existsSync(path.join(cfg.sdkRoot, 'redistributable_bin', 'linux64', 'libsteam_api.so'))
+  };
+  const vdf = resolveConfigVdf(cfg.steamHome);
+  const baseCache = listBaseCacheEntries(cfg.baseCacheRoot);
+  const latestUpload = readLatestSteamPipeUpload(cfg.sdkRoot, appId);
+
+  let runnerInfo: unknown = null;
+  try {
+    const { stdout } = await execFileAsync(
+      'gh',
+      ['api', `repos/${repo}/actions/runners`],
+      {
+        timeout: 15000,
+        env: { ...process.env, GH_CONFIG_DIR: cfg.ghConfigDir }
+      }
+    );
+    const parsed = JSON.parse(stdout) as { runners?: Array<Record<string, unknown>> };
+    runnerInfo = (parsed.runners ?? []).map((r) => ({
+      id: r.id,
+      name: r.name,
+      status: r.status,
+      busy: r.busy,
+      labels: Array.isArray(r.labels) ? r.labels.map((l) => (l as Record<string, unknown>).name) : []
+    }));
+  } catch (err) {
+    runnerInfo = { error: err instanceof Error ? err.message : String(err) };
+  }
+
+  let steamworks: Record<string, unknown> | null = null;
+  if (querySteamworks && steamcmdAvailable) {
+    const loginUser = vdf.authCached ? account : 'anonymous';
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        steamcmdPath,
+        ['+login', loginUser, '+app_info_update', '1', '+app_info_print', appId, '+quit'],
+        {
+          timeout: 45000,
+          maxBuffer: 8 * 1024 * 1024,
+          env: { ...process.env, HOME: cfg.steamHome }
+        }
+      );
+      const combined = `${stdout}\n${stderr}`;
+      const parsed = parseSteamAppInfoOutput(combined, appId);
+      steamworks = {
+        loginMode: vdf.authCached ? 'cached_account' : 'anonymous',
+        ...parsed,
+        authRequiredForPrivateBranches: !vdf.authCached
+      };
+    } catch (err) {
+      steamworks = {
+        loginMode: vdf.authCached ? 'cached_account' : 'anonymous',
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  return {
+    appId,
+    account,
+    repo,
+    sdkRoot: cfg.sdkRoot,
+    steamcmdPath,
+    steamcmdAvailable,
+    redistributables,
+    steamHome: cfg.steamHome,
+    configVdfPath: vdf.path,
+    authCached: vdf.authCached,
+    loginCommandHint: vdf.authCached
+      ? null
+      : `sudo -u agy-daemon HOME=${cfg.steamHome} ${steamcmdPath} +login ${account}`,
+    baseCache,
+    latestUpload,
+    runners: runnerInfo,
+    steamworks
+  };
+}
+
+export async function listSteamDeployRuns(args: {
+  repo?: string;
+  workflow?: string;
+  limit?: number;
+}): Promise<Record<string, unknown>> {
+  const cfg = resolveSteamConfig();
+  const repo = assertSafeIdentifier(String(args.repo ?? cfg.defaultRepo), /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'repo');
+  const workflow = assertSafeIdentifier(String(args.workflow ?? cfg.defaultWorkflow), /^[A-Za-z0-9_.-]+$/, 'workflow');
+  const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : 10;
+  const limit = Math.max(1, Math.min(30, rawLimit));
+
+  const { stdout } = await execFileAsync(
+    'gh',
+    [
+      'run',
+      'list',
+      '-R',
+      repo,
+      '-w',
+      workflow,
+      '-L',
+      String(limit),
+      '--json',
+      'databaseId,displayTitle,status,conclusion,event,headBranch,headSha,createdAt,updatedAt,url'
+    ],
+    {
+      timeout: 20000,
+      env: { ...process.env, GH_CONFIG_DIR: cfg.ghConfigDir }
+    }
+  );
+
+  return {
+    repo,
+    workflow,
+    runs: JSON.parse(stdout)
+  };
+}
+
+export async function triggerSteamDeploy(args: {
+  repo?: string;
+  workflow?: string;
+  ref?: string;
+  deployToInternal?: boolean;
+  forceNativeRebuild?: boolean;
+}): Promise<Record<string, unknown>> {
+  const cfg = resolveSteamConfig();
+  const repo = assertSafeIdentifier(String(args.repo ?? cfg.defaultRepo), /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'repo');
+  const workflow = assertSafeIdentifier(String(args.workflow ?? cfg.defaultWorkflow), /^[A-Za-z0-9_.-]+$/, 'workflow');
+  const ref = assertSafeIdentifier(String(args.ref ?? 'main'), /^[A-Za-z0-9_./-]+$/, 'ref');
+  const deployToInternal = args.deployToInternal === true;
+  const forceNativeRebuild = args.forceNativeRebuild === true;
+
+  if (deployToInternal) {
+    const vdf = resolveConfigVdf(cfg.steamHome);
+    if (!vdf.authCached) {
+      throw new Error(
+        `SteamCMD cached login token not found in ${cfg.steamHome}. Run one-time interactive Steam Guard login before triggering deployToInternal=true.`
+      );
+    }
+  }
+
+  const cliArgs = [
+    'workflow',
+    'run',
+    workflow,
+    '-R',
+    repo,
+    '--ref',
+    ref,
+    '-f',
+    `deploy_to_internal=${deployToInternal ? 'true' : 'false'}`,
+    '-f',
+    `force_native_rebuild=${forceNativeRebuild ? 'true' : 'false'}`
+  ];
+
+  const { stdout, stderr } = await execFileAsync('gh', cliArgs, {
+    timeout: 20000,
+    env: { ...process.env, GH_CONFIG_DIR: cfg.ghConfigDir }
+  });
+
+  return {
+    triggered: true,
+    repo,
+    workflow,
+    ref,
+    deployToInternal,
+    forceNativeRebuild,
+    output: `${stdout}${stderr}`.trim()
+  };
+}

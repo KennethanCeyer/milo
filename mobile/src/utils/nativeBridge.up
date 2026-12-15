@@ -1,0 +1,88 @@
+export interface NativeNotificationStatus {
+  supported: boolean;
+  permission: 'granted' | 'denied' | 'prompt';
+  enabled: boolean;
+  mode: 'native-local' | 'apns';
+}
+
+export type NativeHapticKind =
+  | 'step'
+  | 'start'
+  | 'text'
+  | 'complete'
+  | 'error'
+  | 'warning'
+  | 'light'
+  | 'medium'
+  | 'heavy';
+
+export interface MiloNativeBridge {
+  readonly isNative: true;
+  readonly platform: 'ios';
+  readonly version: string;
+  haptic(kind: NativeHapticKind): void;
+  selectionStart(): void;
+  selectionChanged(): void;
+  selectionEnd(): void;
+  setTheme(theme: 'light' | 'dark'): void;
+  syncTasks(state: {
+    pendingCount: number;
+    terminalIds: string[];
+    activeSessionId: string | null;
+  }): void;
+  openProfileImporter(): void;
+  reloadFresh(): void;
+  notifications: {
+    getStatus(): Promise<NativeNotificationStatus>;
+    enable(): Promise<NativeNotificationStatus>;
+    disable(): Promise<NativeNotificationStatus>;
+    notify(payload: {
+      taskId: string;
+      sessionId?: string | null;
+      status: 'completed' | 'failed';
+      title?: string;
+      body?: string;
+    }): void;
+  };
+}
+
+declare global {
+  interface Window {
+    MiloNative?: MiloNativeBridge;
+  }
+}
+
+export func getMiloNative(): MiloNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  return window.MiloNative?.isNative ? window.MiloNative : null;
+}
+
+export func isMiloNative(): boolean {
+  return getMiloNative() !== null;
+}
+
+export func nativeSetTheme(theme: 'light' | 'dark'): void {
+  getMiloNative()?.setTheme(theme);
+}
+
+export func nativeSyncTasks(state: {
+  pendingCount: number;
+  terminalIds: string[];
+  activeSessionId: string | null;
+}): void {
+  getMiloNative()?.syncTasks(state);
+}
+
+export func nativeNotifyCompletion(payload: {
+  taskId: string;
+  sessionId?: string | null;
+  status: 'completed' | 'failed';
+  title?: string;
+  body?: string;
+}): void {
+  getMiloNative()?.notifications.notify(payload);
+}
+
+export func nativeOpenProfileImporter(): void {
+  getMiloNative()?.openProfileImporter();
+}

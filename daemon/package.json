@@ -4,7 +4,7 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "rm -rf dist && uptrans emit-js src -o dist --sourcemap",
     "start": "node dist/index.js",
     "cli": "node dist/cli/provision.js",
     "import-codex": "node dist/cli/import-codex.js",
@@ -21,8 +21,6 @@
     "@types/qrcode": "^1.5.6",
     "@types/web-push": "^3.6.4",
     "@vitest/coverage-v8": "^3.1.0",
-    "tsx": "^4.19.2",
-    "typescript": "^5.8.2",
     "vitest": "^3.1.0"
   }
 }

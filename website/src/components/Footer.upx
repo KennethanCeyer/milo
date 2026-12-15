@@ -1,24 +1,33 @@
-export func Footer({ navigate }) {
-    const go = (e, path) => {
-        e.preventDefault()
-        navigate(path)
-    }
+import { SiteFooter } from 'wrapup'
 
-    return <footer className="site-footer">
-        <div className="footer-inner">
-            <div>
-                <strong>milo</strong> | Built with <a href="https://uplang.dev" target="_blank" rel="noopener noreferrer">up</a>, <a href="https://uplift.uplang.dev" target="_blank" rel="noopener noreferrer">uplift</a>, and <a href="https://uptrans.uplang.dev" target="_blank" rel="noopener noreferrer">uptrans</a>
-            </div>
-            <div className="footer-links">
-                <a href="/" onClick={(e) => go(e, "/")}>Overview</a>
-                <a href="/playground" onClick={(e) => go(e, "/playground")}>Inspector</a>
-                <a href="/install" onClick={(e) => go(e, "/install")}>Operations</a>
-                <a href="/docs" onClick={(e) => go(e, "/docs")}>Docs</a>
-                <a href="https://github.com/KennethanCeyer/milo" target="_blank" rel="noopener noreferrer">GitHub</a>
-                <a href="https://upcom.uplang.dev" target="_blank" rel="noopener noreferrer">upcom</a>
-                <a href="https://upped.uplang.dev" target="_blank" rel="noopener noreferrer">upped</a>
-                <a href="https://termrec.uplang.dev" target="_blank" rel="noopener noreferrer">termrec</a>
-            </div>
-        </div>
-    </footer>
+const ECOSYSTEM_SITES = [
+    { label: "up", href: "https://uplang.dev" },
+    { label: "upx", href: "https://upx.uplang.dev" },
+    { label: "uptrans", href: "https://uptrans.uplang.dev" },
+    { label: "upkg", href: "https://upkg.uplang.dev" },
+    { label: "uplift", href: "https://uplift.uplang.dev" },
+    { label: "upkit", href: "https://upkit.uplang.dev" },
+    { label: "upterm", href: "https://upterm.uplang.dev" },
+    { label: "upped", href: "https://upped.uplang.dev" },
+    { label: "upcom", href: "https://upcom.uplang.dev" },
+    { label: "termrec", href: "https://termrec.uplang.dev" },
+    { label: "coffee-bun", href: "https://coffee-bun.uplang.dev" },
+    { label: "wrapup", href: "https://wrapup.uplang.dev" }
+]
+
+export func Footer({ navigate }) {
+    return <SiteFooter
+        brandName="milo"
+        metaText="Built with up, uplift, uptrans, and wrapup."
+        links={[
+            { label: "Overview", href: "/" },
+            { label: "Inspector", href: "/playground" },
+            { label: "Operations", href: "/install" },
+            { label: "Docs", href: "/docs" },
+            { label: "GitHub", href: "https://github.com/KennethanCeyer/milo", external: true }
+        ]}
+        ecosystemSites={ECOSYSTEM_SITES}
+        ecosystemLabel="Ecosystem"
+        navigate={navigate}
+    />
 }

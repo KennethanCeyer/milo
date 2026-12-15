@@ -32,7 +32,7 @@ const ARCH_LAYERS = [
         icon: "ri-database-2-line",
         path: "daemon/",
         title: "Persistent Sequential Daemon",
-        text: "Node.js 24 + TypeScript agent engine backed by SQLite WAL. Runs queued tasks strictly one by one even after clients disconnect, streaming thoughts, tool calls, and live steerings over SSE."
+        text: "Written in .up and emitted via uptrans on Node.js 24, backed by SQLite WAL. Runs queued tasks strictly one by one even after clients disconnect, streaming thoughts, tool calls, and live steerings over SSE."
     },
     {
         icon: "ri-shield-keyhole-line",
@@ -60,7 +60,7 @@ const ARCH_LAYERS = [
     }
 ]
 
-const LOCAL_CMD = "git clone https://github.com/KennethanCeyer/milo.git && cd milo && npm install && npm run build"
+const LOCAL_CMD = "git clone https://github.com/KennethanCeyer/milo.git"
 
 export func HomePage({ navigate, theme }) {
     const [copiedCmd, setCopiedCmd] = useState(false)
@@ -84,7 +84,7 @@ export func HomePage({ navigate, theme }) {
             <div className="container">
                 <div className="hero-grid">
                     <div>
-                        <p className="section-eyebrow">Uplift mTLS Edge | Antigravity &amp; Codex Daemon</p>
+                        <p className="section-eyebrow">Uplift mTLS Edge | Antigravity & Codex Daemon</p>
                         <h1 className="hero-title">Always-on personal<br />agent daemon.</h1>
                         <p className="hero-desc">
                             Milo runs Antigravity and Codex workloads strictly in sequence on a hardened host behind an Uplift mTLS web server, certificate-bound AES-256-GCM key vault, 10 tool Streamable HTTP MCP bridge, and monochrome iOS client.

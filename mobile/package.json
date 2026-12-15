@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "rm -rf dist && uptrans web bundle src/main.upx -o dist --sourcemap --minify --html index.html --public-dir public",
     "preview": "vite preview",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage"
@@ -43,7 +43,6 @@
     "@vitejs/plugin-react": "^4.3.4",
     "@vitest/coverage-v8": "^3.1.0",
     "jsdom": "^26.0.0",
-    "typescript": "^5.8.2",
     "vite": "^6.2.0",
     "vitest": "^3.1.0"
   }

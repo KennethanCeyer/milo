@@ -28,7 +28,7 @@ Milo implements JSON-RPC 2.0 with MCP protocol version `2025-03-26`.
 | `initialize` | Request | Returns `protocolVersion: "2025-03-26"`, `capabilities: { tools: { listChanged: false } }`, and `serverInfo: { name: "milo", version: "1.0.0" }`. |
 | `notifications/initialized` | Notification | Returns HTTP `202 Accepted` with an empty body (no JSON-RPC payload). |
 | `ping` | Request | Returns an empty result object `{}`. |
-| `tools/list` | Request | Returns `{ tools: [...] }` listing all 10 tools and their JSON Schemas. |
+| `tools/list` | Request | Returns `{ tools: [...] }` listing all 13 tools and their JSON Schemas. |
 | `tools/call` | Request | Invokes a tool by `params.name` with `params.arguments`. Returns `{ content: [{ type: "text", text }], isError: boolean }`. |
 
 Unknown JSON-RPC methods return error code `-32601` (`Method not found`).
@@ -168,6 +168,39 @@ Creates or overwrites a text or code file inside the workspace, creating parent 
 ### `daemon_status`
 
 Returns daemon health (`status`, `startedAt`), vault lock state (`unlocked`, `unlockedBy`, `unlockedAt`, `authorizedClients`), `activeTaskId`, and `queueCount`. Takes no parameters.
+
+### `steam_status`
+
+Inspects the Steamworks SDK redistributables, Linux `steamcmd` executable, cached `ConnectCache` login state, Tier 1/2 native base-binary cache, GitHub Actions self-hosted runner status, and live Steamworks app branches and depots via `+app_info_print`.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `appId` | `string` | No | Steam AppID (defaults to `AGY_STEAM_APP_ID`). |
+| `account` | `string` | No | Steam builder account name (defaults to `AGY_STEAM_ACCOUNT`). |
+| `repo` | `string` | No | GitHub repository slug (defaults to `AGY_STEAM_REPO`). |
+| `querySteamworks` | `boolean` | No | Query live Steamworks branches and depots via `steamcmd` (default `true`). |
+
+### `steam_list_runs`
+
+Lists recent GitHub Actions runs for the `Steam Distribution` workflow (`databaseId`, `displayTitle`, `status`, `conclusion`, `event`, `headBranch`, `headSha`, `createdAt`, `updatedAt`, `url`).
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `repo` | `string` | No | GitHub repository slug (defaults to `AGY_STEAM_REPO`). |
+| `workflow` | `string` | No | Workflow filename (default `steam-distribution.yml`). |
+| `limit` | `number` | No | Maximum runs to return (default `10`, max `30`). |
+
+### `steam_trigger_deploy`
+
+Triggers the GitHub Actions `Steam Distribution` workflow via `workflow_dispatch`. Defaults to dry-run preview (`deployToInternal: false`) and reuses cached Tier 1/2 native binaries (`forceNativeRebuild: false`). Refuses `deployToInternal: true` when no cached SteamCMD login token exists.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `repo` | `string` | No | GitHub repository slug (defaults to `AGY_STEAM_REPO`). |
+| `workflow` | `string` | No | Workflow filename (default `steam-distribution.yml`). |
+| `ref` | `string` | No | Git branch or tag to build (default `main`). |
+| `deployToInternal` | `boolean` | No | Upload and SetLive on the private `internal` branch (default `false`). |
+| `forceNativeRebuild` | `boolean` | No | Force rebuilding Tier 1/2 Rust base binaries even when cached (default `false`). |
 
 ## Local Stdio MCP Bridge
 

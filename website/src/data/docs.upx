@@ -16,7 +16,7 @@ export const DOC_CHAPTERS = [
                     headers: ["Layer", "Path", "Runtime & Responsibility"],
                     rows: [
                         ["Uplift Web Server", "server/", "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT upflow + asyncio workers). Constant-time mTLS proxy auth, OpenAPI 3.1.0 (/openapi.json, /docs), fixed-window rate limiting, zero-copy sendfile(2) SPA delivery, and SSE/HTTP/MCP proxying."],
-                        ["Sequential Daemon", "daemon/", "Node.js 24 + TypeScript agent engine backed by SQLite WAL. Runs tasks strictly in sequence even after clients disconnect, groups sessions by workspace directory, and streams SSE events."],
+                        ["Sequential Daemon", "daemon/", "Written in .up and emitted via uptrans (uptrans emit-js) on Node.js 24, backed by SQLite WAL. Runs tasks strictly in sequence even after clients disconnect, groups sessions by workspace directory, and streams SSE events."],
                         ["Key Vault", "daemon/src/crypto/", "Certificate-bound AES-256-GCM vault with per-client HKDF-SHA256 DEK wrapping, isolated Codex session sub-keys, Linux tmpfs enforcement, and Buffer.fill(0) RAM zeroization."],
                         ["Workspace & Viewers", "daemon/src/files/", "Sandboxed workspace browsing, HTTP 206 Partial Content audio/video streaming, on-the-fly Klei .tex (KTEX) to PNG decoding, and CodeMirror 6 editing."],
                         ["Monochrome iOS Client", "mobile/", "Adaptive Light/Dark React + Vite + Capacitor iOS app with stepped Thinking Effort slider, collapsible live Think trace, haptics, and Web Push."],
