@@ -1,0 +1,95 @@
+##! Strict mTLS trusted-proxy authentication and fingerprint normalization for Milo's uplift server.
+
+import crypto
+import mock
+import Context from uplift.app.context
+
+## Normalizes a hex SHA-256 certificate fingerprint by stripping colons/spaces and uppercasing.
+## @param raw Raw fingerprint header value.
+## @returns Normalized uppercase hex fingerprint.
+func normalizeMiloFingerprint(raw: str) -> str {
+    sb = StrBuf()
+    n = len(raw)
+    sp = raw.readN(0, n)
+    for i in range(n) {
+        b = sp.byteAt(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 70) {
+            sb.appendByte(byte(b))
+        } else if b >= 97 && b <= 102 {
+            sb.appendByte(byte(b - 32))
+        }
+    }
+    return sb.str()
+}
+
+## Checks whether `fp` is permitted by a comma-separated allowlist (or always allowed when `allowlist` is empty).
+## @param fp Normalized client fingerprint.
+## @param allowlist Comma-separated authorized fingerprints, or empty string to defer to backend vault.
+## @returns True if authorized.
+func isFingerprintPermitted(fp: str, allowlist: str) -> bool {
+    if allowlist.trim() == "" { return true }
+    items = allowlist.split(",")
+    for i in range(len(items)) {
+        cand = normalizeMiloFingerprint(items[i])
+        if cand != "" && crypto.constEq(fp, cand) {
+            return true
+        }
+    }
+    return false
+}
+
+## Global `@before` mTLS trusted-proxy authentication middleware protecting every Milo route except loopback `/internal/health`.
+## Populates `auth.fingerprint`, `auth.cn`, `auth.unlockKey`, and `client.key` locals on `c` for downstream handlers and rate limiting.
+## @param c Active uplift request `Context`.
+@before
+func miloAuthGuard(c: Context) -> nil {
+    if c.path() == "/internal/health" && c.method() == "GET" {
+        return
+    }
+    secret = c.config("proxySecret", "")
+    if secret == "" {
+        c.abort(403, "{\"error\":\"Trusted proxy secret not configured\"}")
+        return
+    }
+    secretHdr = c.header("x-proxy-secret")
+    verifyHdr = c.header("x-client-cert-verify")
+    if secretHdr == "" || !crypto.constEq(secretHdr, secret) || verifyHdr != "SUCCESS" {
+        mock.record("milo.auth.denied", c.path())
+        c.abort(403, "{\"error\":\"Authorized client certificate required\"}")
+        return
+    }
+
+    fpRaw = c.header("x-client-cert-fingerprint")
+    pemRaw = c.header("x-client-cert-pem")
+    fp = ""
+    if fpRaw != "" {
+        fp = normalizeMiloFingerprint(fpRaw)
+    } else if pemRaw != "" {
+        fp = normalizeMiloFingerprint(crypto.sha256(pemRaw))
+    }
+    if fp == "" {
+        mock.record("milo.auth.denied", c.path())
+        c.abort(403, "{\"error\":\"Authorized client certificate required\"}")
+        return
+    }
+
+    if mock.hasStub("milo.auth.authorize") {
+        if mock.call("milo.auth.authorize", fp) != "allow" {
+            mock.record("milo.auth.denied", fp)
+            c.abort(403, "{\"error\":\"Authorized client certificate required\"}")
+            return
+        }
+    } else if !isFingerprintPermitted(fp, c.config("allowedFingerprints", "")) {
+        mock.record("milo.auth.denied", fp)
+        c.abort(403, "{\"error\":\"Authorized client certificate required\"}")
+        return
+    }
+
+    cn = c.header("x-client-cert-cn").trim()
+    if cn == "" { cn = "client" }
+    c.setLocal("auth.fingerprint", fp)
+    c.setLocal("auth.cn", cn)
+    c.setLocal("auth.unlockKey", c.header("x-client-unlock-key").trim())
+    c.setLocal("client.key", fp)
+    mock.record("milo.auth.ok", cn + ":" + fp)
+}

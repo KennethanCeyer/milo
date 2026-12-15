@@ -1,0 +1,6 @@
+[package]
+name = "milo-server"
+version = "1.0.0"
+
+[dependencies]
+uplift = "../uplift"

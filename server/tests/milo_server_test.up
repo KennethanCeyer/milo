@@ -1,0 +1,480 @@
+##! Comprehensive unit and end-to-end web server tests for Milo's `UpliftApp` + nested `@routeGroup` server using `uplift.testing` and `up`'s built-in `mock` (spy/stub) module.
+
+import mock
+import json
+import file
+import net
+import time
+import cancel
+import HttpResponse from uplift.protocol.http_codec
+import Context from uplift.app.context
+import TestRequest, TestClient from uplift.testing.testing
+import MiloServerConfig, loadMiloConfigFromEnv from config
+import normalizeMiloFingerprint, isFingerprintPermitted from auth
+import MiloHealthDto, MiloEnqueueDto, MiloProjectDto, MiloErrorDto from controllers
+import probeMiloUpstreamHealth, buildUpstreamWireRequest from proxy
+import buildMiloApp from server
+
+## Background client flow exercising live `UpliftApp` Milo server via `uplift.testing.TestClient` and `mock` stubs/spies.
+## @param port Ephemeral Milo uplift server port.
+## @param cancelHandle Server cancellation token handle.
+## @param secret Shared trusted-proxy secret.
+## @param etagClientFp Client certificate fingerprint.
+## @returns `1` when all assertions pass.
+func driveMiloE2eClient(port: int, cancelHandle: int, secret: str, etagClientFp: str) -> int {
+    time.sleepMs(25)
+
+    # 1. Loopback /internal/health: first degraded (stubOnce), then healthy (default stub)
+    anon = TestClient("127.0.0.1", port).withSpy("milo.test.anon")
+    anon.get("/internal/health")
+        .assertStatus(503)
+        .assertJsonStr("status", "degraded")
+        .assertJsonStr("server", "uplift")
+        .assertJsonBool("upstreamOk", false)
+        .assertHeader("X-Content-Type-Options", "nosniff")
+        .assertHeader("X-Frame-Options", "DENY")
+
+    anon.get("/internal/health")
+        .assertOk()
+        .assertJsonStr("status", "ok")
+        .assertJsonBool("staticOk", true)
+        .assertJsonBool("upstreamOk", true)
+
+    # 2. Strict mTLS rejection without trusted-proxy headers (enforced by @before miloAuthGuard)
+    anon.get("/api/status")
+        .assertStatus(403)
+        .assertJsonStr("error", "Authorized client certificate required")
+        .assertHeaderContains("Strict-Transport-Security", "max-age=63072000")
+
+    # 3. Authenticated client using Milo trusted-proxy headers
+    cli = TestClient("127.0.0.1", port)
+        .withHeader("X-Proxy-Secret", secret)
+        .withHeader("X-Client-Cert-Verify", "SUCCESS")
+        .withHeader("X-Client-Cert-Fingerprint", etagClientFp)
+        .withHeader("X-Client-Cert-Cn", "iphone-test")
+        .withHeader("X-Client-Unlock-Key", "unlock-secret-123")
+        .withSpy("milo.test.auth")
+
+    # Nested @routeGroup REST API + standalone @post("/mcp") proxied through stubbed upstream
+    cli.get("/api/status")
+        .assertOk()
+        .assertJsonStr("status", "ok")
+        .assertJsonStr("daemon", "mocked")
+
+    cli.get("/api/models?refresh=1")
+        .assertOk()
+        .assertJsonStr("defaultModel", "gemini-4-neon")
+
+    cli.postJson("/api/queue", "{\"prompt\":\"Check tests\"}")
+        .assertStatus(201)
+        .assertJsonStr("taskId", "t-100")
+
+    cli.postJson("/api/queue/t-100/steer", "{\"instruction\":\"Focus on coverage\"}")
+        .assertOk()
+        .assertJsonBool("steered", true)
+
+    cli.postJson("/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon_status\"}")
+        .assertOk()
+        .assertJsonStr("jsonrpc", "2.0")
+
+    # Live OpenAPI 3.1.0 and /docs endpoints generated automatically from @routeGroup annotations
+    cli.get("/openapi.json")
+        .assertOk()
+        .assertJsonStr("openapi", "3.1.0")
+        .assertBodyContains("Milo Agent Daemon API")
+
+    cli.get("/docs")
+        .assertOk()
+        .assertHeaderContains("content-type", "text/html")
+        .assertBodyContains("/openapi.json")
+
+    # Real-time SSE /api/events streamed via stubbed upstream SSE
+    sseFrames = cli.readSseFrames("/api/events", 2)
+    assertEq(len(sseFrames), 2)
+    assertTrue(sseFrames[0].contains("event: snapshot"))
+    assertTrue(sseFrames[1].contains("event: task_update"))
+
+    # Static mobile SPA serving: index.html (no-cache), ETag 304, hashed asset (immutable), and SPA fallback route
+    idxResp = cli.get("/")
+        .assertOk()
+        .assertHeaderContains("content-type", "text/html")
+        .assertHeader("Cache-Control", "no-cache")
+        .assertBodyContains("MILO_SPA_SHELL")
+    etag = idxResp.headerOr("etag", "")
+    assertTrue(etag != "")
+
+    cli.send(TestRequest("GET", "/").header("If-None-Match", etag))
+        .assertStatus(304)
+
+    cli.get("/assets/app.js")
+        .assertOk()
+        .assertHeaderContains("Cache-Control", "immutable")
+        .assertBodyContains("console.log('milo')")
+
+    cli.get("/sessions/proj-42")
+        .assertOk()
+        .assertBodyContains("MILO_SPA_SHELL")
+
+    # 405 Method Not Allowed and 404 Not Found on API routes
+    cli.delete("/api/status").assertStatus(405)
+    cli.get("/api/does-not-exist").assertStatus(404)
+
+    # Verify built-in mock spies recorded every upstream and auth interaction
+    mock.verifyCalled("milo.auth.ok")
+    mock.verifyCalled("milo.auth.denied")
+    mock.verifyCalledWith("milo.upstream", "GET /api/status")
+    mock.verifyCalledWith("milo.upstream", "GET /api/models?refresh=1")
+    mock.verifyCalledWith("milo.upstream", "POST /api/queue")
+    mock.verifyCalledWith("milo.upstream", "POST /api/queue/t-100/steer")
+    mock.verifyCalledWith("milo.upstream", "POST /mcp")
+    mock.verifyCalledWith("milo.upstream", "GET /api/events")
+    mock.verifyTimes("milo.health.upstream", 2)
+    mock.verifyCalledWith("milo.test.auth", "GET /openapi.json")
+
+    cancel.triggerReason(cancelHandle, "milo_e2e_done")
+    return 1
+}
+
+## Background flow verifying rate-limit enforcement (429) and fallback static directory self-healing.
+## @param port Server port.
+## @param cancelHandle Server cancellation handle.
+## @param secret Proxy secret.
+## @returns `1` when assertions pass.
+func driveRateLimitAndFallbackClient(port: int, cancelHandle: int, secret: str) -> int {
+    time.sleepMs(25)
+    cli = TestClient("127.0.0.1", port)
+        .withHeader("X-Proxy-Secret", secret)
+        .withHeader("X-Client-Cert-Verify", "SUCCESS")
+        .withHeader("X-Client-Cert-Fingerprint", "DEADBEEF01")
+
+    # Primary staticDir is empty -> server automatically serves from fallbackStaticDir!
+    cli.get("/").assertOk().assertBodyContains("MILO_FALLBACK_GOOD")
+    # Request 2 allowed (rateLimitPerMinute = 2)
+    cli.get("/openapi.json").assertOk()
+    # Request 3 exceeds rateLimitPerMinute = 2 -> 429 Rate limit exceeded
+    cli.get("/openapi.json").assertStatus(429).assertJsonStr("error", "Rate limit exceeded")
+
+    # Malformed HTTP request returns 400 cleanly
+    badFd = net.connect("127.0.0.1", port)
+    if badFd >= 0 {
+        net.writeAllFd(badFd, "NOT_HTTP\r\n\r\n")
+        badRx = net.readFd(badFd, 1024)
+        assertTrue(badRx.contains("400 Bad Request"))
+        net.closeFd(badFd)
+    }
+
+    cancel.triggerReason(cancelHandle, "rl_done")
+    return 1
+}
+
+## Minimal live upstream backend responder verifying real TCP proxying without stubs.
+## @param listenFd Listening upstream socket descriptor.
+## @returns `1` after serving one request.
+func runMiniUpstreamOnce(listenFd: int) -> int {
+    sfd = net.accept(listenFd)
+    net.closeFd(listenFd)
+    if sfd < 0 { return 0 }
+    raw = net.readFd(sfd, 8192)
+    mock.record("live.upstream.rx", raw)
+    body = "{\"liveProxy\":true,\"forwarded\":true}"
+    resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+    net.writeAllFd(sfd, resp)
+    net.closeFd(sfd)
+    return 1
+}
+
+## Client helper driving one real proxied request through Milo's `UpliftApp` to the live upstream socket.
+## @param port Milo uplift server port.
+## @param cancelHandle Server cancellation handle.
+## @param secret Proxy secret.
+## @returns `1` when proxied response matches.
+func driveLiveProxyClient(port: int, cancelHandle: int, secret: str) -> int {
+    time.sleepMs(25)
+    cli = TestClient("127.0.0.1", port)
+        .withHeader("X-Proxy-Secret", secret)
+        .withHeader("X-Client-Cert-Verify", "SUCCESS")
+        .withHeader("X-Client-Cert-Fingerprint", "CAFE0011")
+        .withHeader("X-Client-Cert-Cn", "mac-cli")
+
+    cli.get("/api/status")
+        .assertOk()
+        .assertJsonBool("liveProxy", true)
+        .assertJsonBool("forwarded", true)
+
+    # Second call after mini-upstream closed hits 502 Bad Gateway cleanly
+    cli.get("/api/status")
+        .assertStatus(502)
+        .assertBodyContains("unavailable")
+
+    cancel.triggerReason(cancelHandle, "live_proxy_done")
+    return 1
+}
+
+## Helper adding valid Milo mTLS trusted-proxy headers to a `TestRequest`.
+## @param tr Base `TestRequest`.
+## @param secret Shared proxy secret.
+## @param fp Client certificate fingerprint.
+## @param cn Client common name.
+## @returns Enriched `TestRequest`.
+func withMiloAuth(tr: TestRequest, secret: str, fp: str, cn: str) -> TestRequest {
+    return tr
+        .header("X-Proxy-Secret", secret)
+        .header("X-Client-Cert-Verify", "SUCCESS")
+        .header("X-Client-Cert-Fingerprint", fp)
+        .header("X-Client-Cert-Cn", cn)
+}
+
+test "milo in-process route groups openapi 3.1 schema and auth policy with mock stubs" {
+    mock.resetAll()
+    mock.stub("milo.health.upstream", "ok")
+    mock.stub("milo.upstream", "200|{\"ok\":true}")
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "s3cr3t"
+    assertEq(cfg.validate(), "")
+    assertEq(loadMiloConfigFromEnv().validate(), "")
+    app = buildMiloApp(cfg)
+
+    # 1. Loopback /internal/health works without auth headers
+    rHealth = app.handle(TestRequest("GET", "/internal/health").toHttpRequest())
+    assertEq(rHealth.statusCode, 200)
+    assertTrue(rHealth.body.contains("\"server\":\"uplift\""))
+
+    # 2. Unauthenticated API call rejected by @before miloAuthGuard
+    rUnauth = app.handle(TestRequest("GET", "/api/status").toHttpRequest())
+    assertEq(rUnauth.statusCode, 403)
+
+    # 3. Every nested @routeGroup endpoint executes directly through UpliftApp.handle
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/models"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/events"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/audit"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/push"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PUT", "/api/push"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/push"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/vault/unlock"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/vault/lock"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/projects"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/projects"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/projects/p1"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/sessions"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/sessions"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PATCH", "/api/sessions/s1"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/sessions/s1"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/queue"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/queue"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PATCH", "/api/queue/reorder"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/queue/task-9"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/queue/task-9"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/queue/task-9/steer"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/files"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/files/stat"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/files/content"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PUT", "/api/files/content"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/files/mkdir"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/files"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/mcp"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+
+    # 405 Method Not Allowed & 404 Not Found
+    assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/status"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 405)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/nonexistent"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 404)
+
+    # 4. Verify OpenAPI 3.1.0 specification and /docs HTML generated from nested @routeGroup annotations
+    rOa = app.handle(withMiloAuth(TestRequest("GET", "/openapi.json"), "s3cr3t", "aa:11", "cli").toHttpRequest())
+    assertEq(rOa.statusCode, 200)
+    oa = json.parse(rOa.body)
+    assertTrue(oa.isValid())
+    assertEq(oa.get("openapi").asStr(), "3.1.0")
+    assertEq(oa.get("info").get("title").asStr(), "Milo Agent Daemon API")
+    paths = oa.get("paths")
+    assertTrue(paths.has("/internal/health"))
+    assertTrue(paths.has("/api/vault/unlock"))
+    assertTrue(paths.has("/api/queue"))
+    assertTrue(paths.has("/api/queue/{id}/steer"))
+    assertTrue(paths.has("/api/files/content"))
+    assertTrue(paths.has("/mcp"))
+    assertTrue(paths.has("/api/events"))
+    schemas = oa.get("components").get("schemas")
+    assertTrue(schemas.has("MiloHealthDto"))
+    assertTrue(schemas.has("MiloEnqueueDto"))
+    assertTrue(schemas.has("MiloProjectDto"))
+    assertTrue(schemas.has("MiloErrorDto"))
+
+    rDocs = app.handle(withMiloAuth(TestRequest("GET", "/docs"), "s3cr3t", "aa:11", "cli").toHttpRequest())
+    assertEq(rDocs.statusCode, 200)
+    assertTrue(rDocs.body.contains("/openapi.json"))
+
+    # Exercise DTO constructors
+    hd = MiloHealthDto("ok", "uplift", true, true)
+    assertEq(hd.server, "uplift")
+    ed = MiloEnqueueDto("hi", "s1", "gemini-4-neon", "high")
+    assertEq(ed.model, "gemini-4-neon")
+    pd = MiloProjectDto("milo", "repos/milo", true)
+    assertTrue(pd.createIfMissing)
+    er = MiloErrorDto("denied")
+    assertEq(er.error, "denied")
+
+    # 5. Auth edge cases: missing secret, PEM SHA-256 fallback, allowlist, and mock.stubWhen policy
+    cfgNoSec = MiloServerConfig("127.0.0.1", 0, 1)
+    appNoSec = buildMiloApp(cfgNoSec)
+    assertEq(appNoSec.handle(TestRequest("GET", "/api/status").toHttpRequest()).statusCode, 403)
+    appNoSec.release()
+
+    reqPem = TestRequest("GET", "/api/status")
+        .header("X-Proxy-Secret", "s3cr3t")
+        .header("X-Client-Cert-Verify", "SUCCESS")
+        .header("X-Client-Cert-Pem", "FAKE-PEM-CERT")
+        .toHttpRequest()
+    assertEq(app.handle(reqPem).statusCode, 200)
+
+    reqNoFp = TestRequest("GET", "/api/status")
+        .header("X-Proxy-Secret", "s3cr3t")
+        .header("X-Client-Cert-Verify", "SUCCESS")
+        .toHttpRequest()
+    assertEq(app.handle(reqNoFp).statusCode, 403)
+
+    assertEq(normalizeMiloFingerprint("aa:bb:cc:12"), "AABBCC12")
+    assertTrue(isFingerprintPermitted("AABB", ""))
+    assertTrue(isFingerprintPermitted("AABB", "1122, aa:bb"))
+    assertFalse(isFingerprintPermitted("CCCC", "1122, aa:bb"))
+
+    mock.stubWhen("milo.auth.authorize", "AA11", "allow")
+    mock.stubWhen("milo.auth.authorize", "BB22", "deny")
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s3cr3t", "aa:11", "iphone-16").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s3cr3t", "bb:22", "iphone-16").toHttpRequest()).statusCode, 403)
+    mock.verifyTimes("milo.auth.authorize", 2)
+    mock.verifyCalledWith("milo.auth.authorize", "AA11")
+    mock.verifyCalledWith("milo.auth.authorize", "BB22")
+
+    # 6. buildUpstreamWireRequest header passthrough
+    reqFull = TestRequest("POST", "/api/queue?limit=5")
+        .header("X-Client-Cert-Pem", "PEM")
+        .header("Accept", "application/json")
+        .header("Range", "bytes=0-10")
+        .header("If-None-Match", "W/\"1\"")
+        .header("Last-Event-ID", "7")
+        .jsonBody("{\"x\":1}")
+        .toHttpRequest()
+    cfgMap = Map<str, str>()
+    cfgMap["upstreamHost"] = "127.0.0.1"
+    cfgMap["upstreamPort"] = "9101"
+    cfgMap["proxySecret"] = "pem-sec"
+    ctxWire = Context(reqFull, HttpResponse(), -1, 0, cfgMap)
+    ctxWire.setLocal("auth.fingerprint", "AA11")
+    ctxWire.setLocal("auth.cn", "cli")
+    ctxWire.setLocal("auth.unlockKey", "uk-1")
+    wireFull = buildUpstreamWireRequest(ctxWire)
+    assertTrue(wireFull.contains("POST /api/queue?limit=5 HTTP/1.1"))
+    assertTrue(wireFull.contains("X-Client-Unlock-Key: uk-1"))
+    assertTrue(wireFull.contains("Range: bytes=0-10"))
+    assertTrue(wireFull.contains("Last-Event-ID: 7"))
+    assertTrue(wireFull.contains("Content-Length: 7"))
+
+    # 7. Live health probe failure when upstreamPort is unreachable or 0
+    mock.resetAll()
+    assertFalse(probeMiloUpstreamHealth("127.0.0.1", 1))
+    assertFalse(probeMiloUpstreamHealth("127.0.0.1", 0))
+
+    # 8. Bad config validation & bind failure
+    badPortCfg = MiloServerConfig("", 70000, 1)
+    assertTrue(badPortCfg.validate() != "")
+    assertEq(app.bind("", 70000), -1)
+
+    app.release()
+    mock.resetAll()
+}
+
+test "live milo uplift server e2e with uplift TestClient and mock stubs/spies" {
+    mock.resetAll()
+
+    # Prepare temporary mobile SPA fixture
+    spaDir = "/tmp/milo_uplift_test_spa"
+    file.mkdirAll(spaDir + "/assets")
+    file.writeAll(spaDir + "/index.html", "<!doctype html><html><body>MILO_SPA_SHELL</body></html>")
+    file.writeAll(spaDir + "/assets/app.js", "console.log('milo');")
+
+    # Configure deterministic stubs for health probe and upstream backend routes
+    mock.stubOnce("milo.health.upstream", "down")
+    mock.stub("milo.health.upstream", "ok")
+    mock.stubWhen("milo.upstream", "GET /api/status", "200|{\"status\":\"ok\",\"daemon\":\"mocked\"}")
+    mock.stubWhen("milo.upstream", "GET /api/models?refresh=1", "200|{\"defaultModel\":\"gemini-4-neon\"}")
+    mock.stubWhen("milo.upstream", "POST /api/queue", "201|{\"taskId\":\"t-100\"}")
+    mock.stubWhen("milo.upstream", "POST /api/queue/t-100/steer", "200|{\"steered\":true}")
+    mock.stubWhen("milo.upstream", "POST /mcp", "200|{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"status\":\"ok\"}}")
+    mock.stubWhen("milo.upstream", "GET /api/events", "SSE|event: snapshot\ndata: {\"tasks\":[]}\n\nevent: task_update\ndata: {\"id\":\"t-100\"}\n\n")
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 2)
+    cfg.trustedProxySecret = "proxy-secret-xyz"
+    cfg.staticDir = spaDir
+    app = buildMiloApp(cfg)
+    port = app.bind(cfg.host, cfg.port)
+    assertTrue(port > 0)
+
+    cliFlow = up driveMiloE2eClient(port, app.cancelHandle, "proxy-secret-xyz", "A1:B2:C3:D4")
+    handled = app.serveBlocking(false)
+    ok = down cliFlow
+    assertEq(ok, 1)
+    assertTrue(handled >= 10)
+    assertTrue(app.totalRequests() >= 10)
+    app.release()
+    mock.resetAll()
+}
+
+test "milo uplift server rate limiting and self-healing fallback static failover" {
+    mock.resetAll()
+
+    badPrimary = "/tmp/milo_uplift_damaged_spa"
+    goodFallback = "/tmp/milo_uplift_good_spa"
+    file.mkdirAll(badPrimary)
+    file.mkdirAll(goodFallback)
+    file.writeAll(goodFallback + "/index.html", "<html>MILO_FALLBACK_GOOD</html>")
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "rl-secret"
+    cfg.staticDir = badPrimary
+    cfg.fallbackStaticDir = goodFallback
+    cfg.rateLimitPerMinute = 2
+    app = buildMiloApp(cfg)
+    port = app.bind(cfg.host, cfg.port)
+    assertTrue(port > 0)
+
+    cliFlow = up driveRateLimitAndFallbackClient(port, app.cancelHandle, "rl-secret")
+    app.serveBlocking(false)
+    assertEq(down cliFlow, 1)
+    app.release()
+    mock.resetAll()
+}
+
+test "milo uplift server real tcp upstream proxy forwarding" {
+    mock.resetAll()
+
+    # Real upstream listening socket (no mock.stub on milo.upstream!)
+    upLfd = net.listenBlocking("127.0.0.1", 0, 16)
+    upPort = net.port(upLfd)
+    assertTrue(upPort > 0)
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "live-secret"
+    cfg.upstreamHost = "127.0.0.1"
+    cfg.upstreamPort = upPort
+    app = buildMiloApp(cfg)
+    port = app.bind(cfg.host, cfg.port)
+    assertTrue(port > 0)
+
+    upFlow = up runMiniUpstreamOnce(upLfd)
+    time.sleepMs(15)
+    cliFlow = up driveLiveProxyClient(port, app.cancelHandle, "live-secret")
+    app.serveBlocking(false)
+    assertEq(down cliFlow, 1)
+    assertEq(down upFlow, 1)
+
+    # Spy confirms real upstream received forwarded trusted-proxy headers
+    mock.verifyCalled("live.upstream.rx")
+    rxRaw = mock.lastArg("live.upstream.rx")
+    assertTrue(rxRaw.contains("X-Proxy-Secret: live-secret"))
+    assertTrue(rxRaw.contains("X-Client-Cert-Fingerprint: CAFE0011"))
+    assertTrue(rxRaw.contains("X-Client-Cert-Cn: mac-cli"))
+
+    app.release()
+    mock.resetAll()
+}

@@ -1,0 +1,47 @@
+import { expect, it, vi } from 'vitest';
+import { ModelCatalog } from '../src/agent/catalog.js';
+import { codexOptions, geminiOptions, geminiThinking } from '../src/agent/models.js';
+import { createEncryptedVault, RuntimeKeyVault } from '../src/crypto/vault.js';
+import type { QueueManager } from '../src/queue/manager.js';
+
+it('uses capability metadata and leaves unrecognized Gemini models on provider defaults', () => {
+  const common = { supportedGenerationMethods: ['generateContent'] };
+  const options = geminiOptions([
+    { ...common, name: 'models/gemini-4-neon' },
+    { ...common, name: 'models/gemini-4-carbon' },
+    { ...common, name: 'models/gemini-next' },
+    { ...common, name: 'models/gemini-future', supportedThinkingLevels: ['LOW', 'HIGH'], defaultThinkingLevel: 'HIGH' },
+    { ...common, name: 'models/gemini-image-preview' },
+    { name: 'models/gemini-embedding' }
+  ]);
+  expect(options).toHaveLength(4);
+  expect(options[0]).toMatchObject({ defaultEffort: 'high', efforts: ['low','medium','high','xhigh'] });
+  expect(options.find(o => o.id === 'gemini-4-carbon')?.efforts).toEqual(['low','medium','high']);
+  expect(options.find(o => o.id === 'gemini-next')?.efforts).toEqual(['auto']);
+  expect(options.find(o => o.id === 'gemini-future')).toMatchObject({ efforts: ['low','high'], defaultEffort: 'high' });
+  expect(geminiThinking('gemini-next', 4096, 'auto')).toBeUndefined();
+  expect(geminiThinking('gemini-4-neon', 4096, 'xhigh')).toEqual({ includeThoughts: true, thinkingLevel: 'XHIGH' });
+  expect(geminiThinking('gemini-2.5-flash', 4096, 'off')).toEqual({ includeThoughts: false, thinkingBudget: 0 });
+  expect(codexOptions([{ model: 'hidden', hidden: true }, { model: 'future' }])).toMatchObject([{ id: 'codex:future', efforts: ['auto'] }]);
+});
+
+it('coalesces discovery, relocks before network I/O finishes, and rejects unsupported effort', async () => {
+  const fp = '1'.repeat(64);
+  const { vault, clientUnlockKeys } = createEncryptedVault('test-key', [{ label: 'pc', fingerprint: fp }]);
+  const runtime = new RuntimeKeyVault(vault);
+  const queue = { isProcessing: () => false } as QueueManager;
+  const catalog = new ModelCatalog();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({models: [
+    { name: 'models/gemini-4-argon', supportedGenerationMethods: ['generateContent'] }
+  ]}));
+  try {
+    const read = () => catalog.read(runtime, queue, fp, clientUnlockKeys.pc);
+    const first = read();
+    expect(runtime.isUnlocked()).toBe(false);
+    await Promise.all([first, read()]);
+    expect((await read()).models).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(() => catalog.validate('gemini-4-argon', 'xhigh')).toThrow(/Unsupported effort/);
+    expect(JSON.stringify(await first)).not.toContain('test-key');
+  } finally { fetch.mockRestore(); }
+});

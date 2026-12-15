@@ -1,0 +1,150 @@
+##! Streaming HTTP/1.1 and SSE upstream proxy connecting Milo's uplift routes to the backend agent daemon, with built-in `mock` stub/spy support.
+
+import net
+import mock
+import Context from uplift.app.context
+
+## Probes backend daemon `/internal/health` readiness (honoring `mock` stub `"milo.health.upstream"` in tests).
+## @param host Backend daemon host.
+## @param port Backend daemon port.
+## @returns True when upstream daemon responds with HTTP `200`.
+func probeMiloUpstreamHealth(host: str, port: int) -> bool {
+    target = host + ":" + str(port)
+    if mock.hasStub("milo.health.upstream") {
+        verdict = mock.call("milo.health.upstream", target)
+        return verdict == "ok" || verdict == "200"
+    }
+    mock.record("milo.health.upstream", target)
+    if port <= 0 { return false }
+    fd = net.connect(host, port)
+    if fd < 0 { return false }
+    req = "GET /internal/health HTTP/1.1\r\nHost: " + target + "\r\nConnection: close\r\n\r\n"
+    if net.writeAllFd(fd, req) < 0 {
+        net.closeFd(fd)
+        return false
+    }
+    resp = net.readFd(fd, 4096)
+    net.closeFd(fd)
+    return resp.contains("200")
+}
+
+## Strips CR and LF bytes from forwarded HTTP header or request-target values to prevent header injection.
+## @param raw Raw header or target string.
+## @returns Sanitized single-line value.
+func sanitizeHeaderValue(raw: str) -> str {
+    sb = StrBuf()
+    n = len(raw)
+    sp = raw.readN(0, n)
+    for i in range(n) {
+        b = sp.byteAt(i)
+        if b != 13 && b != 10 {
+            sb.appendByte(byte(b))
+        }
+    }
+    return sb.str()
+}
+
+## Reconstructs a clean HTTP/1.1 upstream request from `c` preserving verified auth headers, query string, content headers, and body.
+## @param c Active uplift request `Context`.
+## @returns Wire-formatted HTTP/1.1 request ready for upstream forwarding.
+func buildUpstreamWireRequest(c: Context) -> str {
+    uHost = c.config("upstreamHost", "127.0.0.1")
+    uPort = c.config("upstreamPort", "9101")
+    targetPath = sanitizeHeaderValue(c.path())
+    if c.rawQuery() != "" {
+        targetPath = targetPath + "?" + sanitizeHeaderValue(c.rawQuery())
+    }
+    sb = StrBuf()
+    sb.append(
+        c.method() + " " + targetPath + " HTTP/1.1\r\n" +
+        "Host: " + uHost + ":" + uPort + "\r\n" +
+        "X-Proxy-Secret: " + c.config("proxySecret", "") + "\r\n" +
+        "X-Client-Cert-Verify: SUCCESS\r\n" +
+        "X-Client-Cert-Fingerprint: " + c.local("auth.fingerprint", "") + "\r\n" +
+        "X-Client-Cert-Cn: " + sanitizeHeaderValue(c.local("auth.cn", "client")) + "\r\n"
+    )
+    uk = sanitizeHeaderValue(c.local("auth.unlockKey", ""))
+    if uk != "" { sb.append("X-Client-Unlock-Key: " + uk + "\r\n") }
+    pem = sanitizeHeaderValue(c.header("x-client-cert-pem"))
+    if pem != "" { sb.append("X-Client-Cert-Pem: " + pem + "\r\n") }
+    ct = sanitizeHeaderValue(c.header("content-type"))
+    if ct != "" { sb.append("Content-Type: " + ct + "\r\n") }
+    acc = sanitizeHeaderValue(c.header("accept"))
+    if acc != "" { sb.append("Accept: " + acc + "\r\n") }
+    rng = sanitizeHeaderValue(c.header("range"))
+    if rng != "" { sb.append("Range: " + rng + "\r\n") }
+    inm = sanitizeHeaderValue(c.header("if-none-match"))
+    if inm != "" { sb.append("If-None-Match: " + inm + "\r\n") }
+    leId = sanitizeHeaderValue(c.header("last-event-id"))
+    if leId != "" { sb.append("Last-Event-ID: " + leId + "\r\n") }
+    bd = c.body()
+    if len(bd) > 0 { sb.append("Content-Length: " + str(len(bd)) + "\r\n") }
+    sb.append("Connection: close\r\n\r\n")
+    if len(bd) > 0 { sb.append(bd) }
+    return sb.str()
+}
+
+## Forwards an authenticated HTTP/SSE/MCP request to Milo's backend daemon and writes or streams the response through `c`.
+## Supports `mock` stubbing via `"milo.upstream"` returning `"<status>|<body>"` or `"SSE|<frames>"`.
+## @param c Active uplift request `Context`.
+func forwardToMiloDaemon(c: Context) -> nil {
+    reqKey = c.method() + " " + c.path()
+    if c.rawQuery() != "" { reqKey = reqKey + "?" + c.rawQuery() }
+
+    if mock.hasStub("milo.upstream") {
+        stubVal = mock.call("milo.upstream", reqKey)
+        if stubVal.startsWith("SSE|") {
+            payload = stubVal.readN(4, len(stubVal) - 4).toStr()
+            if c.clientFd >= 0 {
+                hdr = "HTTP/1.1 200 OK\r\nServer: uplift/0.1\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: close\r\nX-Accel-Buffering: no\r\nStrict-Transport-Security: max-age=63072000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+                net.writev2Fd(c.clientFd, hdr, payload)
+                c.markWritten(false)
+            } else {
+                c.status(200).setHeader("Cache-Control", "no-cache").text(payload)
+            }
+            return
+        }
+        bar = stubVal.indexOf("|")
+        if bar > 0 {
+            stCode = stubVal.readN(0, bar).toStr().toInt()
+            bd = stubVal.readN(bar + 1, len(stubVal) - (bar + 1)).toStr()
+            c.status(stCode).json(bd)
+            return
+        }
+        c.status(200).json(stubVal)
+        return
+    }
+    mock.record("milo.upstream", reqKey)
+
+    uHost = c.config("upstreamHost", "127.0.0.1")
+    uPort = c.config("upstreamPort", "9101").toInt()
+    ufd = net.connect(uHost, uPort)
+    if ufd < 0 {
+        c.status(502).json("{\"error\":\"Milo backend daemon unavailable\"}")
+        return
+    }
+
+    wire = buildUpstreamWireRequest(c)
+    if net.writeAllFd(ufd, wire) < 0 {
+        net.closeFd(ufd)
+        c.status(502).json("{\"error\":\"Failed to send request to Milo daemon\"}")
+        return
+    }
+
+    totalSent = 0
+    while true {
+        chunk = net.readFd(ufd, 65536)
+        rc = net.lastStatus()
+        if rc <= 0 { break }
+        if c.clientFd >= 0 {
+            if net.writeAllFd(c.clientFd, chunk) < 0 { break }
+        }
+        totalSent += rc
+    }
+    net.closeFd(ufd)
+    if totalSent == 0 {
+        c.status(502).json("{\"error\":\"Empty upstream response\"}")
+        return
+    }
+    c.markWritten(false)
+}

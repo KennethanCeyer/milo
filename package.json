@@ -1,0 +1,19 @@
+{
+  "name": "milo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "daemon",
+    "mcp-bridge",
+    "mobile"
+  ],
+  "scripts": {
+    "build:server": "mkdir -p server/dist && UP_PATH=server/src:../uplift/src up build -O3 -o server/dist/milo-server server/src/main.up",
+    "test:server": "UP_PATH=server/src:../uplift/src up test --coverage --no-cache server/tests/milo_server_test.up",
+    "lint:server": "up lint server/src/ server/tests/",
+    "build": "npm run build:server && npm run build --workspace=daemon && npm run build --workspace=mcp-bridge && npm run build --workspace=mobile",
+    "pair:iphone": "node daemon/dist/cli/pair-qr.js",
+    "test": "npm run build:server && npm run test:server && npm run test --workspace=daemon && npm run test --workspace=mcp-bridge && npm run test --workspace=mobile",
+    "test:coverage": "npm run build:server && npm run test:server && npm run test:coverage --workspace=daemon && npm run test:coverage --workspace=mcp-bridge && npm run test:coverage --workspace=mobile"
+  }
+}

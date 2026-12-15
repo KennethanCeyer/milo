@@ -1,0 +1,225 @@
+# Milo MCP Specification
+
+Milo exposes a Streamable HTTP Model Context Protocol (MCP) endpoint at `POST /mcp` and ships a local stdio bridge (`mcp-bridge/`) so desktop AI clients can enqueue tasks, steer active runs, and read or edit files on the remote daemon.
+
+## Transport and Authentication
+
+Every request to `/mcp` passes through two security layers before reaching `McpHandler`:
+
+1. **TLS 1.3 mutual TLS (mTLS)**: Nginx listens on `:8443` with `ssl_verify_client on` and validates the client certificate against the private Root CA (`/var/lib/agy-daemon/certs/ca.crt`). Connections without a signed client certificate fail during the TLS handshake.
+2. **Certificate fingerprint and vault unlock**: Nginx forwards the URL-encoded client certificate in `X-Client-Cert-Pem` alongside an internal shared proxy secret (`X-Proxy-Secret`). The daemon parses the X.509 certificate, verifies its SHA-256 fingerprint against `vault.json`, and checks that the client has not been revoked.
+
+Requests that need to decrypt `GEMINI_API_KEY` (specifically `agent_enqueue_task` when the vault is locked) must also include the client's device-held unlock key:
+
+```http
+POST /mcp HTTP/1.1
+Content-Type: application/json
+X-Client-Unlock-Key: <base64url-client-unlock-key>
+```
+
+Because `vault.json` binds each wrapped data encryption key to a specific client certificate SHA-256 fingerprint via HKDF-SHA256, an unlock key cannot be reused with a different certificate. Once the task queue drains, the daemon zeroes the decrypted API key buffer in RAM (`Buffer.fill(0)`) and returns the vault to a locked state.
+
+## Protocol Version and JSON-RPC Methods
+
+Milo implements JSON-RPC 2.0 with MCP protocol version `2025-03-26`.
+
+| Method | Type | Response |
+| --- | --- | --- |
+| `initialize` | Request | Returns `protocolVersion: "2025-03-26"`, `capabilities: { tools: { listChanged: false } }`, and `serverInfo: { name: "milo", version: "1.0.0" }`. |
+| `notifications/initialized` | Notification | Returns HTTP `202 Accepted` with an empty body (no JSON-RPC payload). |
+| `ping` | Request | Returns an empty result object `{}`. |
+| `tools/list` | Request | Returns `{ tools: [...] }` listing all 10 tools and their JSON Schemas. |
+| `tools/call` | Request | Invokes a tool by `params.name` with `params.arguments`. Returns `{ content: [{ type: "text", text }], isError: boolean }`. |
+
+Unknown JSON-RPC methods return error code `-32601` (`Method not found`).
+
+### Example `initialize` Exchange
+
+Request:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "initialize"
+}
+```
+
+Response:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocolVersion": "2025-03-26",
+    "capabilities": {
+      "tools": {
+        "listChanged": false
+      }
+    },
+    "serverInfo": {
+      "name": "milo",
+      "version": "1.0.0"
+    }
+  }
+}
+```
+
+## Tool Reference
+
+All tool results are serialized as pretty-printed JSON inside `result.content[0].text`. Validation or runtime errors return `result.isError: true` with the error message in `result.content[0].text`.
+
+### `agent_enqueue_task`
+
+Submits a task to the persistent sequential queue. If the vault is locked, the daemon unlocks it in RAM using the request's client certificate and `X-Client-Unlock-Key` header before starting the worker.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `prompt` | `string` | Yes | Instruction for the remote agent. |
+| `sessionId` | `string` | No | Session ID bound to a workspace project directory. Prior turns in the session are included as context. |
+| `model` | `string` | No | Gemini model identifier. Defaults to `gemini-4-neon`. |
+| `thinkingBudget` | `number` | No | Thinking token budget (`0` disables thinking output; default `4096`). |
+
+Example call:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "agent_enqueue_task",
+    "arguments": {
+      "prompt": "Run git_pull in repos/up and summarize the latest commits.",
+      "model": "gemini-4-neon",
+      "thinkingBudget": 4096
+    }
+  }
+}
+```
+
+### `agent_list_queue`
+
+Lists running, queued, and recent tasks ordered by queue position and timestamp.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `limit` | `number` | No | Maximum number of tasks to return. Defaults to `50`. |
+
+### `agent_get_task`
+
+Returns the full record for a single task, including its persisted stream events (`thought_delta`, `tool_call`, `tool_result`, `content_delta`, `file_ref`, `steering`, `status`) and steering history.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `taskId` | `string` | Yes | Task identifier (for example, `tsk_cf782723f8eb`). |
+
+### `agent_reorder_queue`
+
+Reorders pending `queued` tasks according to the supplied array of task IDs. Running or finished tasks are unaffected.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `orderedIds` | `string[]` | Yes | Task IDs in desired execution order. |
+
+### `agent_steer_task`
+
+Attaches a live steering note to a `running` or `queued` task. The runner injects pending steerings between tool turns or before completing the final turn.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `taskId` | `string` | Yes | Target running or queued task ID. |
+| `message` | `string` | Yes | Steering instruction to apply. |
+
+### `agent_cancel_task`
+
+Cancels a `running` task by aborting its active stream (and advancing the queue to the next pending item) or deletes a `queued` task outright.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `taskId` | `string` | Yes | Target task ID. |
+
+### `workspace_list_files`
+
+Lists files and directories inside the sandboxed remote workspace. Paths escaping the workspace root or traversing symlinks outside the root are rejected.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `path` | `string` | No | Relative directory path inside the workspace. Omit or pass `""` for the workspace root. |
+
+### `workspace_read_file`
+
+Reads a text or code file inside the workspace (up to 2 MB) and returns both file metadata (`entry`) and UTF-8 `content`.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `path` | `string` | Yes | Relative path to the file. |
+
+### `workspace_write_file`
+
+Creates or overwrites a text or code file inside the workspace, creating parent directories as needed.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `path` | `string` | Yes | Relative file path. |
+| `content` | `string` | Yes | Complete UTF-8 file content. |
+
+### `daemon_status`
+
+Returns daemon health (`status`, `startedAt`), vault lock state (`unlocked`, `unlockedBy`, `unlockedAt`, `authorizedClients`), `activeTaskId`, and `queueCount`. Takes no parameters.
+
+## Local Stdio MCP Bridge
+
+Most desktop MCP clients communicate over newline-delimited JSON-RPC on `stdin`/`stdout` rather than HTTPS with client certificates. The `mcp-bridge/` workspace translates stdio frames into authenticated TLS 1.3 mTLS requests to `POST /mcp`.
+
+### Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `AGY_REMOTE_URL` | Base URL of the Milo daemon, such as `https://<server-ip>:8443`. |
+| `AGY_CA_CERT` | Path to the local private Root CA certificate (`ca.crt`). |
+| `AGY_CLIENT_CERT` | Path to the PC client certificate (`pc-mcp.crt`). |
+| `AGY_CLIENT_KEY` | Path to the PC client private key (`pc-mcp.key`). |
+| `AGY_UNLOCK_KEY_FILE` | Path to the PC's certificate-bound unlock key (`pc-mcp.unlock`). |
+
+### Client Registration Example
+
+Add an entry to `~/.gemini/config/mcp_config.json` (or your MCP client's server configuration):
+
+```json
+{
+  "mcpServers": {
+    "milo": {
+      "command": "/usr/local/bin/node",
+      "args": ["/path/to/milo/mcp-bridge/dist/index.js"],
+      "disabled": false,
+      "env": {
+        "AGY_REMOTE_URL": "https://<server-ip>:8443",
+        "AGY_CA_CERT": "/home/<user>/.agy-remote/ca/ca.crt",
+        "AGY_CLIENT_CERT": "/home/<user>/.agy-remote/clients/pc-mcp.crt",
+        "AGY_CLIENT_KEY": "/home/<user>/.agy-remote/clients/pc-mcp.key",
+        "AGY_UNLOCK_KEY_FILE": "/home/<user>/.agy-remote/clients/pc-mcp.unlock"
+      }
+    }
+  }
+}
+```
+
+You can verify the bridge directly from a shell:
+
+```bash
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' | \
+  AGY_REMOTE_URL="https://<server-ip>:8443" \
+  AGY_CA_CERT="$HOME/.agy-remote/ca/ca.crt" \
+  AGY_CLIENT_CERT="$HOME/.agy-remote/clients/pc-mcp.crt" \
+  AGY_CLIENT_KEY="$HOME/.agy-remote/clients/pc-mcp.key" \
+  AGY_UNLOCK_KEY_FILE="$HOME/.agy-remote/clients/pc-mcp.unlock" \
+  node mcp-bridge/dist/index.js
+```
+
+### Error Handling in the Bridge
+
+- Malformed JSON lines on `stdin` return JSON-RPC error `-32700` (`Parse error`).
+- Transport errors or non-2xx HTTP responses (such as `HTTP 403` for a revoked client certificate) return JSON-RPC error `-32000` with the HTTP status and message.
+- HTTP `202` responses to notifications produce no `stdout` line, matching the JSON-RPC 2.0 specification.

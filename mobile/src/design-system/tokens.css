@@ -1,0 +1,136 @@
+/* Gilroy for Latin/Numeric + Pretendard for Korean + Roboto Mono for Code */
+@font-face {
+  font-family: 'Gilroy';
+  src: url('/fonts/Gilroy-Regular.woff') format('woff');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'Gilroy';
+  src: url('/fonts/Gilroy-Medium.woff') format('woff');
+  font-weight: 500 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'Gilroy';
+  src: url('/fonts/Gilroy-Bold.woff') format('woff');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  --font-sans: 'Gilroy', 'Pretendard Variable', 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --gutter-x: 16px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 9999px;
+
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 15px;
+  --text-input: 16px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+
+  --leading-tight: 1.25;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.62;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Strictly Restrained Achromatic Monochrome Light Theme */
+[data-theme='light'] {
+  color-scheme: light;
+  --bg-canvas: #FFFFFF;
+  --bg-subtle: #F5F5F6;
+  --bg-elevated: #EAEBED;
+  --bg-active: #DFE1E5;
+
+  --text-primary: #111113;
+  --text-secondary: #5E5E66;
+  --text-tertiary: #8E8E96;
+
+  --border-subtle: rgba(17, 17, 19, 0.08);
+  --border-focus: rgba(17, 17, 19, 0.28);
+
+  --accent: #111113;
+  --accent-soft: rgba(17, 17, 19, 0.06);
+  --accent-contrast: #FFFFFF;
+
+  --status-success: #27272A;
+  --status-success-soft: rgba(17, 17, 19, 0.06);
+  --status-warning: #3F3F46;
+  --status-warning-soft: rgba(17, 17, 19, 0.07);
+  --status-danger: #991B1B;
+  --status-danger-soft: rgba(153, 27, 27, 0.06);
+
+  --code-bg: #F6F6F7;
+  --code-gutter: #9A9AA2;
+  --code-keyword: #AF00DB;
+  --code-string: #0E7C5B;
+  --code-number: #B45309;
+  --code-comment: #8A8A94;
+  --code-fn: #1D4ED8;
+  --code-type: #0F766E;
+  --code-prop: #9A3412;
+  --code-operator: #52525B;
+}
+
+/* Strictly Restrained Achromatic Monochrome Dark Theme */
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-canvas: #0B0B0C;
+  --bg-subtle: #141416;
+  --bg-elevated: #1D1D20;
+  --bg-active: #27272B;
+
+  --text-primary: #F4F4F5;
+  --text-secondary: #A1A1AA;
+  --text-tertiary: #6E6E77;
+
+  --border-subtle: rgba(244, 244, 245, 0.08);
+  --border-focus: rgba(244, 244, 245, 0.28);
+
+  --accent: #F4F4F5;
+  --accent-soft: rgba(244, 244, 245, 0.09);
+  --accent-contrast: #0B0B0C;
+
+  --status-success: #E4E4E7;
+  --status-success-soft: rgba(244, 244, 245, 0.08);
+  --status-warning: #D4D4D8;
+  --status-warning-soft: rgba(244, 244, 245, 0.09);
+  --status-danger: #E5A0A0;
+  --status-danger-soft: rgba(229, 160, 160, 0.09);
+
+  --code-bg: #111113;
+  --code-gutter: #5C5C64;
+  --code-keyword: #C792EA;
+  --code-string: #80CBC4;
+  --code-number: #F78C6C;
+  --code-comment: #6E707A;
+  --code-fn: #82AAFF;
+  --code-type: #FFCB6B;
+  --code-prop: #F07178;
+  --code-operator: #89DDFF;
+}

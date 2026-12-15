@@ -1,0 +1,190 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  bootstrapPairFromHash,
+  DaemonApiClient,
+  getStoredServerUrl,
+  getStoredUnlockKey,
+  setStoredServerUrl,
+  setStoredUnlockKey
+} from '../src/api/client';
+import { formatBytes, formatDuration, looksLikeWorkspaceFile, parseInlineTokens, parseRichMessage } from '../src/utils/fileLinks';
+import { inferLanguageFromPath } from '../src/components/CodeEditorView';
+import { formatErrorMessage } from '../src/utils/formatError';
+
+describe('formatErrorMessage', () => {
+  it('unwraps nested JSON API errors into concise human-readable summaries', () => {
+    const nested = JSON.stringify({
+      error: {
+        code: 400,
+        message: JSON.stringify({
+          error: { code: 400, message: 'Function call is missing a thought_signature in functionCall parts' }
+        })
+      }
+    });
+    const res1 = formatErrorMessage(nested);
+    expect(res1.summary).toContain('모델 요청 형식 오류');
+    expect(res1.detail).toContain('thought_signature');
+
+    expect(formatErrorMessage('Vault is locked (403)').summary).toContain('인증서 또는 키 잠금 해제');
+    expect(formatErrorMessage('Rate limit 429 exceeded').summary).toContain('요청 한도');
+    expect(formatErrorMessage('Cancelled by user').summary).toContain('취소');
+    expect(formatErrorMessage('Failed to fetch').summary).toContain('연결');
+    expect(formatErrorMessage('Short custom error').summary).toBe('Short custom error');
+    expect(formatErrorMessage(JSON.stringify({ message: 'x'.repeat(120) })).summary).toContain('오류가 발생');
+  });
+});
+
+describe('fileLinks utilities', () => {
+  it('renders incomplete and extended fence headers while a message is streaming', () => {
+    for (const language of ['c++', 'c#', 'objective-c', 'ts']) {
+      expect(parseRichMessage('```' + language + ' title="sample"\npartial')).toEqual([
+        { kind: 'code_block', language, code: 'partial' }
+      ]);
+    }
+  });
+
+  it('parses workspace links, file:// links, inline backtick paths, code blocks, and lists', () => {
+    expect(looksLikeWorkspaceFile('src/app.ts')).toBe(true);
+    expect(looksLikeWorkspaceFile('repos/dst-mods/yes-chef/modmain.lua')).toBe(true);
+    expect(looksLikeWorkspaceFile('repos/up/main.go')).toBe(true);
+    expect(looksLikeWorkspaceFile('media/demo.mp4')).toBe(true);
+    expect(looksLikeWorkspaceFile('https://example.com/a.ts')).toBe(false);
+    expect(looksLikeWorkspaceFile('../etc/passwd.txt')).toBe(false);
+    expect(looksLikeWorkspaceFile('plainword')).toBe(false);
+
+    const tokens = parseInlineTokens('Open [app.ts](workspace://src/app.ts), [pic](file:///media/pic.png), `notes/readme.md`, and `const x = 1` plus [web](https://google.com).');
+    expect(tokens.filter((t) => t.kind === 'file_link')).toEqual([
+      { kind: 'file_link', label: 'app.ts', path: 'src/app.ts' },
+      { kind: 'file_link', label: 'pic', path: 'media/pic.png' },
+      { kind: 'file_link', label: 'readme.md', path: 'notes/readme.md' }
+    ]);
+    expect(tokens.some((t) => t.kind === 'code' && t.value === 'const x = 1')).toBe(true);
+    expect(tokens.some((t) => t.kind === 'external_link' && t.href === 'https://google.com')).toBe(true);
+
+    const mdTokens = parseInlineTokens('**루트 파일 ([main.go](workspace://repos/up/main.go)):** *italic* ~~old~~ __strong2__');
+    expect(mdTokens[0].kind).toBe('strong');
+    expect(mdTokens.some((t) => t.kind === 'em')).toBe(true);
+    expect(mdTokens.some((t) => t.kind === 'del')).toBe(true);
+
+    const blocks = parseRichMessage('# Summary\n\nCheck [demo.ts](workspace://demo.ts)\n\n- item one\n- item two\n\n1. first\n2. second\n\n```ts\nconst a = 1;\n```');
+    expect(blocks.map((b) => b.kind)).toEqual(['heading', 'paragraph', 'list', 'ordered_list', 'code_block']);
+
+    expect(inferLanguageFromPath('repos/dst-mods/yes-chef/modmain.lua')).toBe('lua');
+    expect(inferLanguageFromPath('repos/up/main.go')).toBe('go');
+    expect(inferLanguageFromPath('Dockerfile')).toBe('dockerfile');
+    expect(inferLanguageFromPath('Makefile')).toBe('shell');
+    expect(inferLanguageFromPath('README')).toBeUndefined();
+
+    expect(formatBytes(512)).toBe('512 B');
+    expect(formatBytes(2048)).toBe('2.0 KB');
+    expect(formatBytes(3 * 1024 * 1024)).toBe('3.0 MB');
+    expect(formatDuration(0)).toBe('0:00');
+    expect(formatDuration(125)).toBe('2:05');
+    expect(formatDuration(-5)).toBe('0:00');
+  });
+});
+
+describe('DaemonApiClient & pair hash bootstrap', () => {
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it('extracts #pair= unlock key from hash and stores settings', () => {
+    const fakeLoc = { hash: '#pair=my-secret-unlock', pathname: '/', search: '' } as Location;
+    expect(bootstrapPairFromHash(fakeLoc)).toBe('my-secret-unlock');
+    expect(getStoredUnlockKey()).toBe('my-secret-unlock');
+
+    expect(bootstrapPairFromHash({ hash: '', pathname: '/', search: '' } as Location)).toBeNull();
+    expect(bootstrapPairFromHash({ hash: '#other=1', pathname: '/', search: '' } as Location)).toBeNull();
+
+    setStoredUnlockKey('');
+    expect(getStoredUnlockKey()).toBe('');
+    setStoredServerUrl('https://example.local:8443/');
+    expect(getStoredServerUrl()).toBe('https://example.local:8443');
+    setStoredServerUrl('');
+    expect(getStoredServerUrl()).toBe('');
+  });
+
+  it('calls all REST endpoints with X-Client-Unlock-Key and handles SSE subscriptions', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/error')) {
+        return new Response(JSON.stringify({ error: 'Denied' }), { status: 403 });
+      }
+      return new Response(JSON.stringify({ ok: true, tasks: [], entries: [] }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const api = new DaemonApiClient({ baseUrl: 'https://daemon.test:8443/', unlockKey: 'k123' });
+    api.setBaseUrl('https://daemon.test:8443');
+    api.setUnlockKey('k456');
+    expect(api.getBaseUrl()).toBe('https://daemon.test:8443');
+    expect(api.getUnlockKey()).toBe('k456');
+    expect(api.mediaUrl('media/a.mp4')).toContain('media%2Fa.mp4');
+
+    await api.getStatus();
+    await api.unlockVault();
+    await api.lockVault();
+    await api.listProjects();
+    await api.createProject('Backend', 'src', true);
+    await api.deleteProject('prj_1');
+    await api.listSessions();
+    await api.createSession('prj_1', 'Audit');
+    await api.renameSession('ses_1', 'Audit 2');
+    await api.deleteSession('ses_1');
+    await api.listQueue();
+    await api.listQueue('ses_1');
+    await api.getTaskDetail('tsk_1');
+    await api.enqueueTask('hello', 'gemini-4-neon', 4096, 'ses_1');
+    await api.reorderQueue(['tsk_2', 'tsk_1']);
+    await api.steerTask('tsk_1', 'faster');
+    await api.deleteOrCancelTask('tsk_1');
+    await api.listFiles('src');
+    await api.listFiles('', 'demo');
+    await api.makeDirectory('src/new');
+    await api.statFile('src/a.ts');
+    await api.readTextFile('src/a.ts');
+    await api.saveTextFile('src/a.ts', 'x');
+    await api.deleteFile('src/a.ts');
+
+    expect(fetchMock).toHaveBeenCalledTimes(24);
+    const firstHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(firstHeaders['X-Client-Unlock-Key']).toBe('k456');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Locked' }), { status: 403 }));
+    await expect(api.unlockVault()).rejects.toThrow('Locked');
+
+    // Mock EventSource
+    const listeners: Record<string, (e: MessageEvent) => void> = {};
+    let closed = false;
+    class MockES {
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      addEventListener(name: string, fn: (e: MessageEvent) => void) {
+        listeners[name] = fn;
+      }
+      close() {
+        closed = true;
+      }
+    }
+    vi.stubGlobal('EventSource', MockES);
+
+    const onSnapshot = vi.fn();
+    const onQueueUpdated = vi.fn();
+    const onTaskEvent = vi.fn();
+    const onVaultStatus = vi.fn();
+    const onConnectionChange = vi.fn();
+
+    const unsub = api.subscribeEvents({ onSnapshot, onQueueUpdated, onTaskEvent, onVaultStatus, onConnectionChange });
+    listeners['snapshot']?.({ data: JSON.stringify({ tasks: [], vault: { unlocked: true }, activeTaskId: null }) } as MessageEvent);
+    listeners['queue_updated']?.({ data: JSON.stringify({ tasks: [] }) } as MessageEvent);
+    listeners['task_event']?.({ data: JSON.stringify({ taskId: 'tsk_1', event: { id: 1 } }) } as MessageEvent);
+    listeners['vault_status']?.({ data: JSON.stringify({ unlocked: false }) } as MessageEvent);
+    expect(onSnapshot).toHaveBeenCalled();
+    expect(onQueueUpdated).toHaveBeenCalled();
+    expect(onTaskEvent).toHaveBeenCalled();
+    expect(onVaultStatus).toHaveBeenCalled();
+    unsub();
+    expect(closed).toBe(true);
+  });
+});

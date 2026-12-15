@@ -1,0 +1,309 @@
+##! Declarative nested `@routeGroup` controllers and OpenAPI 3.1.0 schemas powering Milo's uplift web server.
+
+import file
+import os
+import time
+import Context from uplift.app.context
+import probeMiloUpstreamHealth, forwardToMiloDaemon from proxy
+
+## Health check response schema for `/internal/health`.
+@apiSchema(description = "Milo daemon and uplift web server health snapshot")
+class MiloHealthDto {
+    @schemaField(type = "string", required = true, example = "ok", description = "Overall health state")
+    status: str
+    @schemaField(type = "string", required = true, example = "uplift", description = "Edge web server engine")
+    server: str
+    @schemaField(type = "boolean", required = true, example = true, description = "Static mobile bundle readiness")
+    staticOk: bool
+    @schemaField(type = "boolean", required = true, example = true, description = "Backend daemon readiness")
+    upstreamOk: bool
+
+    ## Initializes a `MiloHealthDto`.
+    ## @param status Health status string.
+    ## @param server Server identifier.
+    ## @param staticOk Static bundle health flag.
+    ## @param upstreamOk Backend daemon health flag.
+    func init(status: str, server: str, staticOk: bool, upstreamOk: bool) {
+        this.status = status
+        this.server = server
+        this.staticOk = staticOk
+        this.upstreamOk = upstreamOk
+    }
+}
+
+## Task creation payload DTO for `POST /api/queue`.
+@apiSchema(description = "Queue task enqueue request")
+class MiloEnqueueDto {
+    @schemaField(type = "string", required = true, example = "Inspect build logs", description = "Prompt text for the agent")
+    prompt: str
+    @schemaField(type = "string", required = false, example = "sess-1", description = "Target session identifier")
+    sessionId: str
+    @schemaField(type = "string", required = false, example = "gemini-4-neon", description = "Model identifier")
+    model: str
+    @schemaField(type = "string", required = false, example = "high", description = "Thinking effort level")
+    effort: str
+
+    ## Initializes a `MiloEnqueueDto`.
+    ## @param prompt User prompt text.
+    ## @param sessionId Target session ID.
+    ## @param model Requested model ID.
+    ## @param effort Requested effort level.
+    func init(prompt: str, sessionId: str, model: str, effort: str) {
+        this.prompt = prompt
+        this.sessionId = sessionId
+        this.model = model
+        this.effort = effort
+    }
+}
+
+## Project creation payload DTO for `POST /api/projects`.
+@apiSchema(description = "Workspace project registration payload")
+class MiloProjectDto {
+    @schemaField(type = "string", required = true, example = "milo", description = "Display name")
+    name: str
+    @schemaField(type = "string", required = true, example = "repos/milo", description = "Workspace-relative directory")
+    directory: str
+    @schemaField(type = "boolean", required = false, example = true, description = "Create directory if absent")
+    createIfMissing: bool
+
+    ## Initializes a `MiloProjectDto`.
+    ## @param name Project name.
+    ## @param directory Relative workspace path.
+    ## @param createIfMissing True to create missing directory.
+    func init(name: str, directory: str, createIfMissing: bool) {
+        this.name = name
+        this.directory = directory
+        this.createIfMissing = createIfMissing
+    }
+}
+
+## Standard error DTO returned by Milo endpoints.
+@apiSchema(description = "Milo JSON error response")
+class MiloErrorDto {
+    @schemaField(type = "string", required = true, example = "Authorized client certificate required", description = "Error reason")
+    error: str
+
+    ## Initializes a `MiloErrorDto`.
+    ## @param error Error detail string.
+    func init(error: str) {
+        this.error = error
+    }
+}
+
+## Loopback health route group (`/internal/*`) exempt from mTLS for Blue-Green deployment probes and self-heal watchdog.
+@apiInfo(title = "Milo Agent Daemon API", version = "1.0.0", description = "Zero-copy uplift web server for Milo with mTLS proxy auth, SSE streaming, workspace explorer, and MCP Streamable HTTP", server = "https://127.0.0.1:8443")
+@routeGroup("/internal", tag = "system")
+class MiloInternalRoutes {
+    ## Loopback health check verifying static SPA readiness and backend daemon availability.
+    @get("/health")
+    @apiSummary("Loopback health probe")
+    @apiResponse(status = 200, schema = MiloHealthDto, description = "Server and upstream healthy")
+    @apiResponse(status = 503, schema = MiloHealthDto, description = "Static bundle or upstream degraded")
+    func health(c: Context) -> nil {
+        sDir = c.config("staticDir", "")
+        fDir = c.config("fallbackStaticDir", "")
+        staticOk = true
+        if sDir != "" || fDir != "" {
+            staticOk = (sDir != "" && file.exists(sDir + "/index.html")) || (fDir != "" && file.exists(fDir + "/index.html"))
+        }
+        uHost = c.config("upstreamHost", "127.0.0.1")
+        uPort = c.config("upstreamPort", "9101").toInt()
+        upstreamOk = probeMiloUpstreamHealth(uHost, uPort)
+        healthy = staticOk && upstreamOk
+        stCode = 200
+        stLabel = "ok"
+        if !healthy {
+            stCode = 503
+            stLabel = "degraded"
+        }
+        startedMs = c.config("startedMs", "0").toInt()
+        upSec = 0
+        if startedMs > 0 { upSec = (time.nowMs() - startedMs) / 1000 }
+        rssMb = os.rssBytes() / 1048576
+        c.status(stCode).json("{\"status\":\"" + stLabel + "\",\"server\":\"uplift\",\"uptimeSec\":" + str(upSec) + ",\"staticOk\":" + str(staticOk) + ",\"upstreamOk\":" + str(upstreamOk) + ",\"rssMb\":" + str(rssMb) + "}")
+    }
+}
+
+## Root `/api` route group inherited by all Milo API sub-groups.
+@routeGroup("/api", tag = "system")
+class MiloApiGroup {
+    ## Authenticated daemon and vault status endpoint.
+    @get("/status")
+    @apiSummary("Authenticated daemon and vault status")
+    @apiResponse(status = 200, description = "Current daemon, vault, and queue status")
+    @apiResponse(status = 403, schema = MiloErrorDto, description = "Unauthorized client certificate")
+    func status(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Model catalog endpoint.
+    @get("/models")
+    @apiSummary("Discover available Gemini and Codex models")
+    @apiParam(name = "refresh", in = "query", type = "string", required = false, example = "1")
+    @apiResponse(status = 200, description = "Model catalog response")
+    func models(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Real-time SSE event stream endpoint.
+    @get("/events")
+    @apiSummary("Real-time Server-Sent Events stream")
+    @apiResponse(status = 200, description = "text/event-stream snapshot and live updates")
+    func events(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Recent client audit trail endpoint.
+    @get("/audit")
+    @apiSummary("Recent client audit trail")
+    @apiResponse(status = 200, description = "Last 50 audit entries")
+    func audit(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Web Push subscription inspection endpoint.
+    @get("/push")
+    @apiSummary("Inspect Web Push subscription state")
+    func pushInfo(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Web Push subscribe endpoint.
+    @put("/push")
+    @apiSummary("Register or update Web Push subscription")
+    func pushSubscribe(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Web Push unsubscribe endpoint.
+    @delete("/push")
+    @apiSummary("Remove Web Push subscription")
+    func pushUnsubscribe(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/vault` route group for certificate-bound RAM vault lock/unlock.
+@routeGroup("/vault", parent = MiloApiGroup, tag = "vault")
+class MiloVaultRoutes {
+    ## Unlocks the certificate-bound key vault in volatile RAM.
+    @post("/unlock")
+    @apiSummary("Unlock certificate-bound vault in volatile RAM")
+    @apiResponse(status = 200, description = "Vault unlocked")
+    func unlock(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Zeroizes decrypted vault keys in volatile RAM.
+    @post("/lock")
+    @apiSummary("Zeroize decrypted vault keys in RAM")
+    @apiResponse(status = 200, description = "Vault locked")
+    func lock(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/projects` route group for workspace project CRUD.
+@routeGroup("/projects", parent = MiloApiGroup, tag = "projects")
+class MiloProjectRoutes {
+    ## Lists registered workspace projects.
+    @get("/")
+    @apiSummary("List registered workspace projects")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Registers a workspace project.
+    @post("/")
+    @apiSummary("Register a workspace project")
+    @apiRequestBody(schema = MiloProjectDto, required = true)
+    func create(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Deletes a registered project.
+    @delete("/:id")
+    @apiSummary("Delete a registered project")
+    func remove(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/sessions` route group for conversation sessions.
+@routeGroup("/sessions", parent = MiloApiGroup, tag = "sessions")
+class MiloSessionRoutes {
+    ## Lists projects and conversation sessions.
+    @get("/")
+    @apiSummary("List projects and conversation sessions")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Creates a conversation session.
+    @post("/")
+    @apiSummary("Create a conversation session")
+    func create(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Renames an existing session.
+    @patch("/:id")
+    @apiSummary("Rename a session")
+    func rename(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Deletes an existing session.
+    @delete("/:id")
+    @apiSummary("Delete a session")
+    func remove(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/queue` route group for sequential task scheduling and steering.
+@routeGroup("/queue", parent = MiloApiGroup, tag = "queue")
+class MiloQueueRoutes {
+    ## Lists queued and recent tasks.
+    @get("/")
+    @apiSummary("List queued and recent tasks")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Enqueues a new agent task.
+    @post("/")
+    @apiSummary("Enqueue a new agent task")
+    @apiRequestBody(schema = MiloEnqueueDto, required = true)
+    func enqueue(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Reorders pending queued tasks.
+    @patch("/reorder")
+    @apiSummary("Reorder pending queued tasks")
+    func reorder(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Fetches detailed task events and output.
+    @get("/:id")
+    @apiSummary("Fetch detailed task events and output")
+    func detail(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Cancels a running task or deletes a queued task.
+    @delete("/:id")
+    @apiSummary("Cancel running task or delete queued task")
+    func cancelOrDelete(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Injects a live steering instruction into a task.
+    @post("/:id/steer")
+    @apiSummary("Inject live steering instruction into a task")
+    func steer(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/files` route group for sandboxed workspace browsing and editing.
+@routeGroup("/files", parent = MiloApiGroup, tag = "workspace")
+class MiloFilesRoutes {
+    ## Lists or searches workspace files.
+    @get("/")
+    @apiSummary("List or search workspace files")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Inspects metadata for a workspace path.
+    @get("/stat")
+    @apiSummary("Inspect metadata for a workspace path")
+    func stat(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Reads a text file, decodes KTEX textures, or streams Range media.
+    @get("/content")
+    @apiSummary("Read text file, decode KTEX image, or stream Range media")
+    func read(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Writes a UTF-8 text file in the workspace.
+    @put("/content")
+    @apiSummary("Write UTF-8 text file in workspace")
+    func write(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Creates a workspace directory.
+    @post("/mkdir")
+    @apiSummary("Create workspace directory")
+    func mkdir(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Deletes a workspace file or directory.
+    @delete("/")
+    @apiSummary("Delete workspace file or directory")
+    func remove(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Standalone MCP Streamable HTTP JSON-RPC 2.0 endpoint.
+@post("/mcp")
+@apiTag("mcp", description = "Streamable HTTP Model Context Protocol endpoint")
+@apiSummary("MCP Streamable HTTP JSON-RPC 2.0 endpoint")
+@apiResponse(status = 200, description = "JSON-RPC response")
+@apiResponse(status = 202, description = "JSON-RPC notification accepted")
+func miloMcpEndpoint(c: Context) -> nil {
+    forwardToMiloDaemon(c)
+}

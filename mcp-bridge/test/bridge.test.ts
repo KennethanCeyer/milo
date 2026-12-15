@@ -1,0 +1,160 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { describe, expect, it } from 'vitest';
+import { MtlsMcpBridge } from '../src/bridge.js';
+import { AgentRunner } from '../../daemon/src/agent/runner.js';
+import { generateCA, generateClientCert, generateServerCert } from '../../daemon/src/crypto/pki.js';
+import { createEncryptedVault, RuntimeKeyVault } from '../../daemon/src/crypto/vault.js';
+import { DaemonDatabase } from '../../daemon/src/db/database.js';
+import { WorkspaceManager } from '../../daemon/src/files/workspace.js';
+import { QueueManager } from '../../daemon/src/queue/manager.js';
+import { DaemonServer } from '../../daemon/src/server.js';
+
+describe('MtlsMcpBridge', () => {
+  it('forwards stdio JSON-RPC over TLS 1.3 mTLS to DaemonServer and handles notifications and errors', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-bridge-test-'));
+    try {
+      const ca = generateCA(path.join(tmp, 'ca'));
+      const serverCert = generateServerCert(path.join(tmp, 'server'), ca.certPath, ca.keyPath, ['127.0.0.1', 'localhost']);
+      const pcClient = generateClientCert(path.join(tmp, 'clients'), ca.certPath, ca.keyPath, 'pc-mcp');
+
+      const { vault, clientUnlockKeys } = createEncryptedVault('AIzaSyBRIDGE_TEST_SECRET', [
+        { label: 'pc-mcp', fingerprint: pcClient.fingerprint }
+      ]);
+      const unlockPath = path.join(tmp, 'clients', 'pc-mcp.unlock');
+      fs.writeFileSync(unlockPath, clientUnlockKeys['pc-mcp']);
+
+      const runtime = new RuntimeKeyVault(vault);
+      const db = new DaemonDatabase(path.join(tmp, 'daemon.sqlite'));
+      const workspace = new WorkspaceManager(path.join(tmp, 'workspace'));
+      const runner = new AgentRunner({
+        workspace,
+        provider: {
+          async *streamTurn() {
+            yield { kind: 'text', text: 'Bridge ok' };
+          }
+        }
+      });
+      const queue = new QueueManager({ db, vault: runtime, runner });
+      const server = new DaemonServer({
+        db,
+        vault: runtime,
+        workspace,
+        queue,
+        tls: {
+          key: fs.readFileSync(serverCert.keyPath),
+          cert: fs.readFileSync(serverCert.certPath),
+          ca: fs.readFileSync(ca.certPath)
+        }
+      });
+
+      const { port } = await server.listen(0, '127.0.0.1');
+
+      try {
+        const bridge = new MtlsMcpBridge({
+          serverUrl: `https://127.0.0.1:${port}`,
+          caCertPath: ca.certPath,
+          clientCertPath: pcClient.certPath,
+          clientKeyPath: pcClient.keyPath,
+          unlockKeyPath: unlockPath
+        });
+
+        // Direct forward
+        const init = await bridge.forward({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+        expect((init?.result as { serverInfo: { name: string } }).serverInfo.name).toBe('milo');
+
+        // 202 notification returns null
+        const notif = await bridge.forward({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        expect(notif).toBeNull();
+
+        // Stdio JSON-RPC roundtrip + parse error + empty line
+        const input = new PassThrough();
+        const output = new PassThrough();
+        const lines: string[] = [];
+        output.on('data', (chunk) => {
+          for (const l of chunk.toString('utf8').split('\n')) {
+            if (l.trim()) lines.push(l.trim());
+          }
+        });
+
+        const rl = bridge.attachStdio(input, output);
+        input.write('\n');
+        input.write('{bad json\n');
+        input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
+        input.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'daemon_status', arguments: {} }
+          })}\n`
+        );
+
+        await new Promise((r) => setTimeout(r, 250));
+        rl.close();
+        input.end();
+
+        expect(lines.length).toBe(3);
+        expect(JSON.parse(lines[0]).error.code).toBe(-32700);
+        expect(JSON.parse(lines[1]).result.tools.length).toBeGreaterThanOrEqual(10);
+        expect(JSON.parse(lines[2]).result.isError).toBe(false);
+
+        // Revoked client causes HTTP 403 -> bridge reports JSON-RPC error
+        runtime.revokeClient(pcClient.fingerprint);
+        await expect(bridge.forward({ jsonrpc: '2.0', id: 4, method: 'ping' })).rejects.toThrow(/HTTP 403/);
+
+        const input2 = new PassThrough();
+        const output2 = new PassThrough();
+        const errLines: string[] = [];
+        output2.on('data', (c) => {
+          for (const l of c.toString('utf8').split('\n')) if (l.trim()) errLines.push(l.trim());
+        });
+        const rl2 = bridge.attachStdio(input2, output2);
+        input2.write(`${JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'ping' })}\n`);
+        input2.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'ping' })}\n`);
+        await new Promise((r) => setTimeout(r, 150));
+        rl2.close();
+        expect(JSON.parse(errLines[0]).error.code).toBe(-32000);
+        expect(JSON.parse(errLines[1]).id).toBeNull();
+      } finally {
+        await server.close();
+        db.close();
+      }
+
+      // Invalid JSON response branch
+      const https = await import('node:https');
+      const rawServer = https.createServer(
+        {
+          key: fs.readFileSync(serverCert.keyPath),
+          cert: fs.readFileSync(serverCert.certPath),
+          ca: fs.readFileSync(ca.certPath),
+          requestCert: true,
+          rejectUnauthorized: true
+        },
+        (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('not-json');
+        }
+      );
+      await new Promise<void>((r) => rawServer.listen(0, '127.0.0.1', r));
+      const rawPort = (rawServer.address() as { port: number }).port;
+      try {
+        const badBridge = new MtlsMcpBridge({
+          serverUrl: `https://127.0.0.1:${rawPort}`,
+          caCertPath: ca.certPath,
+          clientCertPath: pcClient.certPath,
+          clientKeyPath: pcClient.keyPath,
+          unlockKeyPath: unlockPath
+        });
+        await expect(badBridge.forward({ jsonrpc: '2.0', id: 1, method: 'ping' })).rejects.toThrow(/Invalid JSON/);
+      } finally {
+        await new Promise<void>((r) => rawServer.close(() => r()));
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

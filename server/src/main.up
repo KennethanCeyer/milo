@@ -1,0 +1,57 @@
+##! CLI entrypoint for Milo's uplift-powered HTTP, SSE, OpenAPI, and SPA web server.
+
+import os
+import io
+import loadMiloConfigFromEnv from config
+import buildMiloApp from server
+
+func main() {
+    cfg = loadMiloConfigFromEnv()
+    args = os.args()
+    i = 1
+    while i < len(args) {
+        a = args[i]
+        if a == "--host" && i + 1 < len(args) {
+            i += 1
+            cfg.host = args[i]
+        } else if a == "--port" && i + 1 < len(args) {
+            i += 1
+            cfg.port = args[i].toInt()
+        } else if a == "--workers" && i + 1 < len(args) {
+            i += 1
+            cfg.workers = args[i].toInt()
+        } else if a == "--upstream-host" && i + 1 < len(args) {
+            i += 1
+            cfg.upstreamHost = args[i]
+        } else if a == "--upstream-port" && i + 1 < len(args) {
+            i += 1
+            cfg.upstreamPort = args[i].toInt()
+        } else if a == "--static" && i + 1 < len(args) {
+            i += 1
+            cfg.staticDir = args[i]
+        } else if a == "--fallback-static" && i + 1 < len(args) {
+            i += 1
+            cfg.fallbackStaticDir = args[i]
+        } else if a == "--proxy-secret" && i + 1 < len(args) {
+            i += 1
+            cfg.trustedProxySecret = args[i]
+        }
+        i += 1
+    }
+
+    if cfg.validate() != "" {
+        io.eprintln("error: invalid config: " + cfg.validate())
+        os.exit(1)
+    }
+    app = buildMiloApp(cfg)
+    port = app.bind(cfg.host, cfg.port)
+    if port < 0 {
+        io.eprintln("error: failed to bind milo uplift server on " + cfg.host + ":" + str(cfg.port))
+        app.release()
+        os.exit(1)
+    }
+    print("{\"msg\":\"Milo uplift web server listening\",\"host\":\"" + cfg.host + "\",\"port\":" + str(port) + ",\"workers\":" + str(cfg.workers) + ",\"upstream\":\"" + cfg.upstreamHost + ":" + str(cfg.upstreamPort) + "\"}")
+    io.flush()
+    app.serveBlocking(true)
+    app.release()
+}
