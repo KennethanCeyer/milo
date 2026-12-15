@@ -1,7 +1,8 @@
 <p align="center">
-  <img src="./docs/assets/logo_dark.svg#gh-dark-mode-only" width="520" alt="milo logo" />
-  <img src="./docs/assets/logo_light.svg#gh-light-mode-only" width="520" alt="milo logo" />
+  <img src="./docs/logo.png" width="128" alt="milo logo" />
 </p>
+
+<h1 align="center">milo</h1>
 
 <p align="center">
   Always-on personal Antigravity and Codex agent daemon with an <a href="https://github.com/KennethanCeyer/uplift">uplift</a> mTLS edge server, certificate-bound key vault, MCP bridge, and monochrome iOS client.
