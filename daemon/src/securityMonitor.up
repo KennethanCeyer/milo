@@ -1,0 +1,265 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DaemonDatabase } from './db/database.js';
+import type { CompletionPush, SecurityAlertCategory } from './push.js';
+
+export interface SecurityMonitorOptions {
+  db: DaemonDatabase;
+  push?: CompletionPush;
+  dataDir: string;
+  pollIntervalMs?: number;
+  inboxPaths?: string[];
+}
+
+interface FileCursor {
+  offset: number;
+  partial: string;
+}
+
+const SENSITIVE_REASONS = [
+  'sensitive_file_or_pii',
+  'sensitive_directory',
+  'pii_or_financial_exfil',
+  'read_file_pii_or_financial_exfil',
+  'read_file_secret_or_key_exfil',
+  'read_file_ssh_or_passkey_theft'
+];
+
+func sanitizeToken(raw: unknown, fallback = 'unknown'): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/[^a-zA-Z0-9._:/-]/g, '_').slice(0, 64);
+  return cleaned || fallback;
+}
+
+func classifyFederationReason(reason: string): {
+  category: SecurityAlertCategory;
+  title: string;
+  severity: 'high' | 'critical';
+} {
+  const low = reason.toLowerCase();
+  if (SENSITIVE_REASONS.includes(low) || low.includes('sensitive') || low.includes('pii') || low.startsWith('read_file_')) {
+    return {
+      category: 'sensitive_access',
+      title: '[보안 차단] 민감 파일·PII 접근 차단',
+      severity: 'critical'
+    };
+  }
+  return {
+    category: 'federation_attack',
+    title: '[보안 차단] 페더레이션 공격 시도 감지',
+    severity: 'critical'
+  };
+}
+
+export class SecurityMonitor {
+  private timer: NodeJS.Timeout | null = null;
+  private cursors = new Map<string, FileCursor>();
+  private authFailTimestamps: number[] = [];
+  private rateLimitTimestamps: number[] = [];
+  private fedMsgTimestamps: number[] = [];
+  private readonly inboxPaths: string[];
+
+  constructor(private opts: SecurityMonitorOptions) {
+    this.inboxPaths = opts.inboxPaths ?? [
+      path.join(opts.dataDir, '.local', 'state', 'milo-federation', 'hub-home', '.upcom', 'inbox.jsonl'),
+      path.join(opts.dataDir, '.upcom', 'inbox.jsonl')
+    ];
+  }
+
+  start(): void {
+    if (this.timer) return;
+    # Initialize cursors at current EOF so daemon restart does not replay historical alerts.
+    for (const p of this.inboxPaths) {
+      try {
+        if (fs.existsSync(p)) {
+          const st = fs.statSync(p);
+          this.cursors.set(p, { offset: st.size, partial: '' });
+        } else {
+          this.cursors.set(p, { offset: 0, partial: '' });
+        }
+      } catch {
+        this.cursors.set(p, { offset: 0, partial: '' });
+      }
+    }
+    const intervalMs = Math.max(1000.0, this.opts.pollIntervalMs ?? 2000.0);
+    this.timer = setInterval(() => this.pollInboxFiles(), intervalMs);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  pollInboxFiles(): void {
+    for (const filePath of this.inboxPaths) {
+      try {
+        if (!fs.existsSync(filePath)) continue;
+        const st = fs.statSync(filePath);
+        const cur = this.cursors.get(filePath) ?? { offset: 0, partial: '' };
+        if (st.size < cur.offset) {
+          cur.offset = 0;
+          cur.partial = '';
+        }
+        if (st.size === cur.offset) continue;
+        const toRead = Math.min(st.size - cur.offset, 262_144);
+        const fd = fs.openSync(filePath, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(toRead);
+          const bytesRead = fs.readSync(fd, buf, 0, toRead, cur.offset);
+          cur.offset += bytesRead;
+          const chunk = cur.partial + buf.subarray(0, bytesRead).toString('utf8');
+          const lines = chunk.split('\n');
+          cur.partial = lines.pop() ?? '';
+          this.cursors.set(filePath, cur);
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed) this.processFederationLine(trimmed);
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        # ignore transient read/rotate errors
+      }
+    }
+  }
+
+  processFederationLine(line: string): void {
+    const now = Date.now();
+    this.fedMsgTimestamps = this.fedMsgTimestamps.filter((t) => now - t < 60_000.0);
+    this.fedMsgTimestamps.push(now);
+    if (this.fedMsgTimestamps.length >= 40) {
+      this.emitAlert({
+        category: 'anomaly_pattern',
+        severity: 'high',
+        title: '[이상 패턴] 페더레이션 비정상 트래픽 폭주',
+        body: `최근 60초 내 페더레이션 메시지 ${this.fedMsgTimestamps.length}건이 감지되었습니다.`,
+        source: 'federation-hub',
+        reason: 'federation_message_burst',
+        dedupeKey: 'anomaly:federation_burst'
+      });
+    }
+
+    let env: { from?: string; body?: string };
+    try {
+      env = JSON.parse(line) as { from?: string; body?: string };
+    } catch {
+      return;
+    }
+    if (typeof env.body !== 'string' || !env.body.startsWith('{')) return;
+
+    let msg: { type?: string; id?: string; from?: string; peer?: string; reason?: string; ok?: boolean };
+    try {
+      msg = JSON.parse(env.body) as {
+        type?: string;
+        id?: string;
+        from?: string;
+        peer?: string;
+        reason?: string;
+        ok?: boolean;
+      };
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'security_rejected') {
+      const reason = sanitizeToken(msg.reason, 'attack_guard_blocked');
+      const peer = sanitizeToken(msg.peer ?? env.from, 'federation-peer');
+      const attacker = sanitizeToken(msg.from, 'unknown-sender');
+      const reqId = sanitizeToken(msg.id, 'none');
+      const cls = classifyFederationReason(reason);
+      this.emitAlert({
+        category: cls.category,
+        severity: cls.severity,
+        title: cls.title,
+        body: `노드 ${peer}에서 ${attacker}의 요청(${reqId})을 차단했습니다. 사유: ${reason}`,
+        source: peer,
+        reason,
+        dedupeKey: `${cls.category}:${peer}:${reason}`
+      });
+    }
+  }
+
+  recordAuthFailure(method: string, pathname: string, reason: string, remoteAddr?: string): void {
+    const now = Date.now();
+    this.authFailTimestamps = this.authFailTimestamps.filter((t) => now - t < 60_000.0);
+    this.authFailTimestamps.push(now);
+
+    const safePath = sanitizeToken(pathname, '/');
+    const safeReason = sanitizeToken(reason, 'unauthorized');
+    const safeRemote = sanitizeToken(remoteAddr, 'unknown');
+
+    this.emitAlert({
+      category: 'unauthorized_access',
+      severity: 'critical',
+      title: '[비정상 접근] 미인가 mTLS·프록시 접근 차단',
+      body: `${method.toUpperCase()} ${safePath} 요청이 차단되었습니다. 사유: ${safeReason} (${safeRemote})`,
+      source: 'milo-http-gate',
+      reason: safeReason,
+      dedupeKey: `unauth:${safeReason}:${safePath}`
+    });
+
+    if (this.authFailTimestamps.length >= 5) {
+      this.emitAlert({
+        category: 'anomaly_pattern',
+        severity: 'critical',
+        title: '[이상 패턴] 반복 인증 거절 감지',
+        body: `최근 60초 내 ${this.authFailTimestamps.length}회의 비정상 인증 시도가 차단되었습니다.`,
+        source: 'milo-http-gate',
+        reason: 'repeated_auth_failures',
+        dedupeKey: 'anomaly:repeated_auth_failures'
+      });
+    }
+  }
+
+  recordRateLimitHit(fingerprint: string, method: string, pathname: string): void {
+    const now = Date.now();
+    this.rateLimitTimestamps = this.rateLimitTimestamps.filter((t) => now - t < 60_000.0);
+    this.rateLimitTimestamps.push(now);
+
+    if (this.rateLimitTimestamps.length >= 3) {
+      const fpShort = sanitizeToken(fingerprint, 'client').slice(0, 12);
+      const safePath = sanitizeToken(pathname, '/');
+      this.emitAlert({
+        category: 'anomaly_pattern',
+        severity: 'high',
+        title: '[이상 패턴] 비정상 요청 폭주 차단',
+        body: `클라이언트 ${fpShort}에서 ${method.toUpperCase()} ${safePath} 요청 한도 초과가 ${this.rateLimitTimestamps.length}회 반복되었습니다.`,
+        source: 'milo-rate-limit',
+        reason: 'rate_limit_burst',
+        dedupeKey: `anomaly:rate_limit:${fpShort}`
+      });
+    }
+  }
+
+  private emitAlert(alert: {
+    category: SecurityAlertCategory;
+    severity: 'high' | 'critical';
+    title: string;
+    body: string;
+    source: string;
+    reason: string;
+    dedupeKey: string;
+  }): void {
+    const sent = this.opts.push?.notifySecurityAlert(alert) ?? false;
+    if (sent || !this.opts.push) {
+      try {
+        this.opts.db.logAudit('security-monitor', alert.source, alert.category, `${alert.reason}: ${alert.body}`);
+        this.opts.db.upsertHostAction({
+          dedupeKey: `sec-${alert.dedupeKey.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64)}`,
+          project: 'milo',
+          category: 'security',
+          title: alert.title,
+          reason: alert.body,
+          instructions: `Inspect federation audit logs and Nginx/Milo security logs for source=${alert.source}, reason=${alert.reason}.`,
+          priority: alert.severity
+        });
+      } catch {
+        # never crash security monitor on audit DB errors
+      }
+    }
+  }
+}

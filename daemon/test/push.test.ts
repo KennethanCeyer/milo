@@ -7,6 +7,7 @@ import webpush from 'web-push';
 import { DaemonDatabase } from '../src/db/database.js';
 import { createEncryptedVault, RuntimeKeyVault } from '../src/crypto/vault.js';
 import { CompletionPush } from '../src/push.js';
+import { SecurityMonitor } from '../src/securityMonitor.js';
 import { buildNotificationPreview, buildTaskNotificationPreview } from '../src/notificationSummary.js';
 
 it('scopes encrypted notifications to the requesting certificate, includes rich summary and media, and drops expired endpoints', async () => {
@@ -114,5 +115,62 @@ it('summarizes only the final response after the last tool call in multi-turn ta
     expect(preview!.body).toBe('All services are healthy. Uptime is 12 days with 0 errors.');
   } finally {
     db.close();
+  }
+});
+
+it('pushes visual security alerts for federation attacks, sensitive file blocks, unauthorized access, and anomaly bursts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-secpush-'));
+  const inboxFile = path.join(dir, 'inbox.jsonl');
+  fs.writeFileSync(inboxFile, '');
+  const fingerprint = 'c'.repeat(64);
+  const { vault } = createEncryptedVault('gemini-key', [{ label: 'iphone', fingerprint }]);
+  const runtime = new RuntimeKeyVault(vault);
+  const db = new DaemonDatabase(':memory:');
+  try {
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const send = vi.fn(async (_sub, payload) => {
+      sentPayloads.push(JSON.parse(String(payload)));
+      return { statusCode: 201, body: '', headers: {} };
+    });
+    const push = new CompletionPush(db, runtime, dir, 'https://milo.example', send);
+    const keys = { p256dh: webpush.generateVAPIDKeys().publicKey, auth: crypto.randomBytes(16).toString('base64url') };
+    push.subscribe(fingerprint, { endpoint: 'https://web.push.apple.com/sec-test', keys });
+
+    const monitor = new SecurityMonitor({ db, push, dataDir: dir, inboxPaths: [inboxFile], pollIntervalMs: 60_000 });
+    monitor.start();
+
+    // 1. Federation attack & sensitive file block via inbox.jsonl
+    const evAttack = JSON.stringify({
+      from: 'mac-runner',
+      body: JSON.stringify({ type: 'security_rejected', id: 'atk1', from: 'rogue', peer: 'mac-runner', reason: 'secret_or_key_exfil', ok: false })
+    });
+    const evSensitive = JSON.stringify({
+      from: 'win-runner',
+      body: JSON.stringify({ type: 'security_rejected', id: 'pii1', from: 'wsl-coordinator', peer: 'win-runner', reason: 'sensitive_file_or_pii', ok: false })
+    });
+    fs.appendFileSync(inboxFile, evAttack + '\n' + evSensitive + '\n');
+    monitor.pollInboxFiles();
+
+    // 2. Unauthorized access + repeated failure anomaly burst
+    for (let i = 0; i < 5; i += 1) {
+      monitor.recordAuthFailure('GET', '/api/projects', 'mtls_or_proxy_rejected', '203.0.113.9');
+    }
+    await push.drain();
+    monitor.stop();
+
+    const byCategory = new Map(sentPayloads.map((p) => [p.category, p]));
+    expect(byCategory.get('federation_attack')?.image).toBe('/alerts/federation-attack.png');
+    expect(byCategory.get('sensitive_access')?.image).toBe('/alerts/sensitive-access.png');
+    expect(byCategory.get('unauthorized_access')?.image).toBe('/alerts/unauthorized-access.png');
+    expect(byCategory.get('anomaly_pattern')?.image).toBe('/alerts/anomaly-pattern.png');
+    expect(String(byCategory.get('federation_attack')?.title)).toContain('페더레이션 공격');
+    expect(String(byCategory.get('sensitive_access')?.body)).toContain('sensitive_file_or_pii');
+    // Deduplication cooldown prevented 5 identical unauthorized_access pushes
+    expect(sentPayloads.filter((p) => p.category === 'unauthorized_access').length).toBe(1);
+    // Security host actions recorded for in-app triage
+    expect(db.listHostActions({ category: 'security' }).length).toBeGreaterThanOrEqual(4);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

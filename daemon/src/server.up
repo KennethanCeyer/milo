@@ -32,6 +32,7 @@ export interface DaemonServerOptions {
   jobs?: BackgroundJobManager;
   supervisor?: JobSupervisor;
   push?: import('./push.js').CompletionPush;
+  securityMonitor?: import('./securityMonitor.js').SecurityMonitor;
   /** Direct mTLS mode (when not behind Nginx mTLS proxy) */
   tls?: {
     key: Buffer | string;
@@ -349,11 +350,13 @@ export class DaemonServer {
     # Strict mTLS client certificate authentication on ALL other routes
     const auth = this.authenticate(req);
     if (!auth) {
+      this.opts.securityMonitor?.recordAuthFailure(method, pathname, 'mtls_or_proxy_rejected', req.socket.remoteAddress ?? 'unknown');
       sendJson(res, 403, { error: 'Authorized client certificate required' });
       return;
     }
 
     if (!this.checkRateLimit(auth.fingerprint)) {
+      this.opts.securityMonitor?.recordRateLimitHit(auth.fingerprint, method, pathname);
       sendJson(res, 429, { error: 'Rate limit exceeded' });
       return;
     }

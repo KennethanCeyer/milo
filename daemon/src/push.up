@@ -24,10 +24,34 @@ func validate(input: unknown): PushSubscription {
   return { endpoint: url.href, keys: { p256dh, auth } };
 }
 
+export type SecurityAlertCategory =
+  | 'federation_attack'
+  | 'sensitive_access'
+  | 'unauthorized_access'
+  | 'anomaly_pattern';
+
+export interface SecurityAlertInput {
+  category: SecurityAlertCategory;
+  title: string;
+  body: string;
+  severity?: 'high' | 'critical';
+  source?: string;
+  reason?: string;
+  dedupeKey?: string;
+}
+
+const SECURITY_ALERT_IMAGES: Record<SecurityAlertCategory, string> = {
+  federation_attack: '/alerts/federation-attack.png',
+  sensitive_access: '/alerts/sensitive-access.png',
+  unauthorized_access: '/alerts/unauthorized-access.png',
+  anomaly_pattern: '/alerts/anomaly-pattern.png'
+};
+
 export class CompletionPush {
   private keys: VapidKeys;
   private subject: string;
   private pending = new Set<Promise<void>>();
+  private alertCooldowns = new Map<string, number>();
 
   constructor(private db: DaemonDatabase, private vault: RuntimeKeyVault, dataDir: string,
     subject?: string, private send = webpush.sendNotification) {
@@ -66,7 +90,64 @@ export class CompletionPush {
     void delivery.finally(() => this.pending.delete(delivery));
   }
 
+  notifySecurityAlert(alert: SecurityAlertInput, cooldownMs = 60_000.0): boolean {
+    const now = Date.now();
+    const key = alert.dedupeKey || `${alert.category}:${alert.reason ?? ''}:${alert.source ?? ''}`;
+    const lastSent = this.alertCooldowns.get(key) ?? 0.0;
+    if (cooldownMs > 0.0 && now - lastSent < cooldownMs) {
+      return false;
+    }
+    this.alertCooldowns.set(key, now);
+    if (this.alertCooldowns.size > 256) {
+      for (const [k, ts] of this.alertCooldowns.entries()) {
+        if (now - ts > 300_000.0) this.alertCooldowns.delete(k);
+      }
+    }
+    const delivery = this.deliverSecurityAlert(alert).catch(() => {
+      console.warn('Milo security alert push delivery failed.');
+    });
+    this.pending.add(delivery);
+    void delivery.finally(() => this.pending.delete(delivery));
+    return true;
+  }
+
   async drain() { await Promise.all(this.pending); }
+
+  private async deliverSecurityAlert(alert: SecurityAlertInput) {
+    const subs = this.db.listPushSubscriptions();
+    if (subs.length === 0) return;
+    const payload = JSON.stringify({
+      kind: 'security_alert',
+      category: alert.category,
+      severity: alert.severity ?? 'critical',
+      title: alert.title,
+      body: alert.body,
+      image: SECURITY_ALERT_IMAGES[alert.category],
+      source: alert.source ?? 'milo-guard',
+      reason: alert.reason ?? alert.category,
+      ts: new Date().toISOString()
+    });
+    await Promise.all(
+      subs.map(async ({ fingerprint, subscription }) => {
+        if (!this.vault.isAuthorizedClient(fingerprint)) return;
+        try {
+          await this.send(validate(subscription), payload, {
+            TTL: 3600,
+            urgency: 'high',
+            timeout: 8000,
+            vapidDetails: { ...this.keys, subject: this.subject }
+          });
+        } catch (error) {
+          const code = (error as { statusCode?: number }).statusCode;
+          if (code === 404 || code === 410) {
+            if (this.db.pushSubscription(fingerprint)?.endpoint === subscription.endpoint) {
+              this.unsubscribe(fingerprint);
+            }
+          }
+        }
+      })
+    );
+  }
 
   private async deliver(taskId: string, status: 'completed' | 'failed') {
     const target = this.db.notificationTarget(taskId);

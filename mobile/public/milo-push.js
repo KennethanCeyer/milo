@@ -30,14 +30,22 @@ self.addEventListener('push', event => {
     } else if (payload.mediaKind === 'audio' && !body.startsWith('[Audio]')) {
       body = '[Audio] ' + body;
     }
+    const isSecurityAlert = payload.kind === 'security_alert';
     const notifOpts = {
       body,
       icon: '/icon-192.png',
-      tag: 'milo-' + (payload.taskId || 'response'),
-      data: { sessionId: payload.sessionId },
-      ...(visible ? { silent: true } : { vibrate: [35] })
+      tag: isSecurityAlert
+        ? 'milo-security-' + (typeof payload.category === 'string' ? payload.category : 'alert')
+        : 'milo-' + (payload.taskId || 'response'),
+      data: { sessionId: payload.sessionId, kind: payload.kind || 'task' },
+      ...(isSecurityAlert
+        ? { requireInteraction: true, vibrate: [90, 45, 90] }
+        : (visible ? { silent: true } : { vibrate: [35] }))
     };
-    if (typeof payload.image === 'string' && payload.image.startsWith('/api/files/content?')) {
+    if (
+      typeof payload.image === 'string' &&
+      (payload.image.startsWith('/api/files/content?') || /^\/alerts\/[a-z0-9-]+\.png$/i.test(payload.image))
+    ) {
       notifOpts.image = payload.image;
     }
     await self.registration.showNotification(title, notifOpts);

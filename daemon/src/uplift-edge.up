@@ -57,15 +57,15 @@ export class UpliftEdgeProcess {
       '--upstream-host',
       opts.upstreamHost,
       '--upstream-port',
-      String(opts.upstreamPort),
-      '--proxy-secret',
-      opts.trustedProxySecret
+      String(opts.upstreamPort)
     ];
     if (opts.staticDir) args.push('--static', opts.staticDir);
     if (opts.fallbackStaticDir) args.push('--fallback-static', opts.fallbackStaticDir);
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      MILO_TRUSTED_PROXY_SECRET: opts.trustedProxySecret,
+      AGY_TRUSTED_PROXY_SECRET: opts.trustedProxySecret,
       MILO_RATE_LIMIT_PER_MIN: String(opts.rateLimitPerMinute ?? 300),
       AGY_RATE_LIMIT_PER_MIN: String(opts.rateLimitPerMinute ?? 300)
     };

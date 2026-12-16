@@ -668,6 +668,23 @@ export class DaemonDatabase {
     return row ? JSON.parse(String(row.subscription)) : undefined;
   }
 
+  listPushSubscriptions(): Array<{ fingerprint: string; subscription: import('web-push').PushSubscription }> {
+    const rows = this.db.prepare('SELECT fingerprint, subscription FROM push_subscriptions').all() as Array<{
+      fingerprint?: string;
+      subscription?: string;
+    }>;
+    const out: Array<{ fingerprint: string; subscription: import('web-push').PushSubscription }> = [];
+    for (const row of rows) {
+      if (typeof row.fingerprint !== 'string' || typeof row.subscription !== 'string') continue;
+      try {
+        out.push({ fingerprint: row.fingerprint, subscription: JSON.parse(row.subscription) });
+      } catch {
+        # skip corrupted subscription row
+      }
+    }
+    return out;
+  }
+
   savePush(fp: string, sub: import('web-push').PushSubscription | null) {
     if (sub) { this.db.prepare('INSERT OR REPLACE INTO push_subscriptions VALUES (?, ?)').run(fp, JSON.stringify(sub)); }
     else { this.db.prepare('DELETE FROM push_subscriptions WHERE fingerprint = ?').run(fp); }
