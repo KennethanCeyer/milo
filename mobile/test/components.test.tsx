@@ -283,7 +283,7 @@ describe('Milo App Components & Project/Session Flows', () => {
     expect(onOpen).toHaveBeenCalledWith('src/app.ts');
 
     await user.click(screen.getByRole('button', { name: /Copy/i }));
-    expect(screen.getByTestId('error-card')).toHaveTextContent('모델 요청 형식 오류');
+    expect(screen.getByTestId('error-card')).toHaveTextContent('Invalid model request format');
     await user.click(screen.getByRole('button', { name: /Details/i }));
     expect(screen.getByTestId('error-detail')).toHaveTextContent('thought_signature');
 
@@ -485,15 +485,15 @@ describe('Milo App Components & Project/Session Flows', () => {
     await user.click(await screen.findByText('Workspace Audit'));
     await user.selectOptions(screen.getByLabelText('Model'), 'codex:gpt-6.3-astra');
     const input = screen.getByLabelText('Message input');
-    fireEvent.change(input, { target: { value: '코드 검토' } });
+    fireEvent.change(input, { target: { value: 'Review code' } });
     fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
     fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
     expect(api.enqueueTask).not.toHaveBeenCalled();
     const send = screen.getByRole('button', { name: 'Send' });
     await user.click(send);
     expect(await screen.findByText('Please reconnect')).toBeInTheDocument();
-    expect(input).toHaveValue('코드 검토');
-    expect(api.enqueueTask).toHaveBeenCalledWith('코드 검토', 'codex:gpt-6.3-astra', undefined, 'ses_1', 'medium', undefined, false);
+    expect(input).toHaveValue('Review code');
+    expect(api.enqueueTask).toHaveBeenCalledWith('Review code', 'codex:gpt-6.3-astra', undefined, 'ses_1', 'medium', undefined, false);
     await user.click(send);
     expect(input).toHaveValue('');
     await user.click(screen.getByLabelText('Stop response'));

@@ -364,7 +364,7 @@ export func App({ apiClient }: AppProps) {
   };
 
   const handleSubmitComposer = async () => {
-    const text = composerText.trim() || (!steerMode && files.length ? '첨부 파일을 확인해 주세요.' : '');
+    const text = composerText.trim() || (!steerMode && files.length ? 'Please review the attached files.' : '');
     if (!text || !activeSession || sendingRef.current || modelUnavailable) return;
     sendingRef.current = true;
     setSending(true);

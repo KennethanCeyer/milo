@@ -9,17 +9,17 @@ self.addEventListener('push', event => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const visible = windows.some(client => client.focused && client.visibilityState === 'visible');
     const failed = payload.status === 'failed';
-    let body = failed ? '요청을 마치지 못했습니다. 대화에서 확인하세요.' : '응답이 완료되었습니다.';
+    let body = failed ? 'Request failed. Open the conversation for details.' : 'Response ready.';
     if (payload.kind === 'job_checkin') {
       const reason = payload.wakeReason;
       if (failed) {
-        body = '장기 작업 점검 중 오류가 발생했습니다. 대화에서 확인하세요.';
+        body = 'Background job check failed. Open the conversation for details.';
       } else if (reason === 'error_pattern' || reason === 'process_failed' || reason === 'stalled') {
-        body = '장기 작업에서 이상이 감지되어 조치했습니다. 대화에서 확인하세요.';
+        body = 'An issue was detected in a background job. Open the conversation for details.';
       } else if (reason === 'process_exited') {
-        body = '장기 작업이 종료되어 결과를 보고했습니다.';
+        body = 'Background job finished and reported results.';
       } else {
-        body = '장기 작업 정기 점검 보고가 도착했습니다.';
+        body = 'Scheduled background job check-in arrived.';
       }
     }
     await self.registration.showNotification('Milo', {

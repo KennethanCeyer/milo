@@ -13,7 +13,7 @@ final class MiloMtlsStore {
     static let shared = MiloMtlsStore()
 
     private let lock = NSLock()
-    private let service = "dev.milo.remote.mtls"
+    private let service = miloMtlsKeychainService()
     private let keyCaDer = "ca_cert_der"
     private let keyP12Data = "client_p12_data"
     private let keyP12Password = "client_p12_password"
@@ -357,24 +357,29 @@ final class MiloHapticsEngine {
 
     func trigger(_ kind: String) {
         DispatchQueue.main.async {
-            switch kind {
-            case "step":
+            let spec = resolveMiloHaptic(kind, self.selecting)
+            if spec.suppressed { return }
+            switch spec.channel {
+            case "selection":
                 self.selectionGenerator.selectionChanged()
                 self.selectionGenerator.prepare()
-            case "text":
-                if self.selecting { return }
-                self.softImpact.impactOccurred(intensity: 0.42)
+            case "soft":
+                self.softImpact.impactOccurred(intensity: CGFloat(spec.intensity))
                 self.softImpact.prepare()
-            case "start":
-                self.lightImpact.impactOccurred(intensity: 0.72)
+            case "light":
+                if spec.intensity < 1.0 {
+                    self.lightImpact.impactOccurred(intensity: CGFloat(spec.intensity))
+                } else {
+                    self.lightImpact.impactOccurred()
+                }
                 self.lightImpact.prepare()
-            case "complete":
+            case "notif_success":
                 self.notificationGenerator.notificationOccurred(.success)
                 self.notificationGenerator.prepare()
-            case "error":
+            case "notif_error":
                 self.notificationGenerator.notificationOccurred(.error)
                 self.notificationGenerator.prepare()
-            case "warning":
+            case "notif_warning":
                 self.notificationGenerator.notificationOccurred(.warning)
                 self.notificationGenerator.prepare()
             case "heavy":
@@ -395,7 +400,7 @@ final class MiloHapticsEngine {
 
 final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate {
     static let shared = MiloNotificationManager()
-    static let bgRefreshIdentifier = "dev.milo.remote.refresh"
+    static let bgRefreshIdentifier = miloBgRefreshIdentifier()
 
     private let enabledKey = "milo_native_notif_enabled_v1"
     private let seenTaskIdsKey = "milo_native_seen_task_ids_v1"
@@ -456,7 +461,7 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
             default:
                 perm = "prompt"
             }
-            let effectiveEnabled = self.isEnabled && perm == "granted"
+            let effectiveEnabled = miloNotifEffectiveEnabled(self.isEnabled, perm)
             completion([
                 "supported": true,
                 "permission": perm,
@@ -504,7 +509,11 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         DispatchQueue.main.async {
             let appState = UIApplication.shared.applicationState
             self.stateLock.lock()
-            let viewingSameSession = (appState == .active) && (self.activeSessionId != nil) && (self.activeSessionId == sessionId)
+            let viewingSameSession = miloShouldUseForegroundHaptic(
+                appState == .active,
+                self.activeSessionId ?? "",
+                sessionId ?? ""
+            )
             self.stateLock.unlock()
 
             if viewingSameSession {
@@ -533,11 +542,11 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         incrementBadge: Bool
     ) {
         let content = UNMutableNotificationContent()
-        content.title = title ?? "Milo"
-        content.body = body ?? (failed ? "요청을 마치지 못했습니다. 대화에서 확인하세요." : "응답이 완료되었습니다.")
+        content.title = miloDefaultNotifTitle(title ?? "")
+        content.body = miloDefaultNotifBody(body ?? "", failed)
         content.sound = .default
         content.interruptionLevel = .timeSensitive
-        content.threadIdentifier = sessionId ?? "milo-responses"
+        content.threadIdentifier = miloNotifThreadId(sessionId ?? "")
         var info: [String: Any] = ["taskId": taskId, "status": failed ? "failed" : "completed"]
         if let sid = sessionId, !sid.isEmpty {
             info["sessionId"] = sid
@@ -549,7 +558,7 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         }
 
         let request = UNNotificationRequest(
-            identifier: "milo-task-\(taskId)",
+            identifier: miloNotifIdentifier(taskId),
             content: content,
             trigger: nil
         )
@@ -643,9 +652,9 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
             for item in tasks {
                 guard let id = item["id"] as? String,
                       let status = item["status"] as? String else { continue }
-                if status == "running" || status == "queued" {
+                if miloIsPendingTaskStatus(status) {
                     stillPending += 1
-                } else if status == "completed" || status == "failed" {
+                } else if miloIsTerminalTaskStatus(status) {
                     if self.markTaskIfUnseen(id) {
                         let sid = item["sessionId"] as? String
                         DispatchQueue.main.async {
@@ -678,34 +687,22 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
     private func markTaskIfUnseen(_ taskId: String) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        var seen = UserDefaults.standard.stringArray(forKey: seenTaskIdsKey) ?? []
-        if seen.contains(taskId) {
+        let seen = UserDefaults.standard.stringArray(forKey: seenTaskIdsKey) ?? []
+        let tracker = MiloSeenTaskTracker(maxTrackedTaskIds, seen)
+        guard tracker.recordIfUnseen(taskId) else {
             return false
         }
-        seen.append(taskId)
-        if seen.count > maxTrackedTaskIds {
-            seen.removeFirst(seen.count - maxTrackedTaskIds)
-        }
-        UserDefaults.standard.set(seen, forKey: seenTaskIdsKey)
+        UserDefaults.standard.set(tracker.items, forKey: seenTaskIdsKey)
         return true
     }
 
     private func markTasksSeen(_ taskIds: [String]) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        var seen = UserDefaults.standard.stringArray(forKey: seenTaskIdsKey) ?? []
-        var existing = Set(seen)
-        var changed = false
-        for id in taskIds where !id.isEmpty && !existing.contains(id) {
-            seen.append(id)
-            existing.insert(id)
-            changed = true
-        }
-        guard changed else { return }
-        if seen.count > maxTrackedTaskIds {
-            seen.removeFirst(seen.count - maxTrackedTaskIds)
-        }
-        UserDefaults.standard.set(seen, forKey: seenTaskIdsKey)
+        let seen = UserDefaults.standard.stringArray(forKey: seenTaskIdsKey) ?? []
+        let tracker = MiloSeenTaskTracker(maxTrackedTaskIds, seen)
+        guard tracker.recordBatch(taskIds) else { return }
+        UserDefaults.standard.set(tracker.items, forKey: seenTaskIdsKey)
     }
 
     // MARK: UNUserNotificationCenterDelegate
@@ -750,8 +747,7 @@ final class MiloQrPairingService {
     }
 
     func parsePairingURL(_ url: URL) -> PairingRequest? {
-        guard url.scheme?.lowercased() == "milo",
-              url.host?.lowercased() == "pair",
+        guard miloIsPairingURLParts(url.scheme ?? "", url.host ?? ""),
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let items = comps.queryItems else {
             return nil
@@ -759,8 +755,7 @@ final class MiloQrPairingService {
         guard let uStr = items.first(where: { $0.name == "u" })?.value,
               let kStr = items.first(where: { $0.name == "k" })?.value,
               let endpoint = URL(string: uStr),
-              let scheme = endpoint.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
+              miloIsValidHttpScheme(endpoint.scheme ?? ""),
               let keyData = Self.decodeBase64URL(kStr),
               keyData.count == 32 else {
             return nil
@@ -770,7 +765,7 @@ final class MiloQrPairingService {
 
     func pair(from url: URL, completion: @escaping (Result<URL, Error>) -> Void) {
         guard let req = parsePairingURL(url) else {
-            completion(.failure(NSError(domain: "MiloQrPair", code: 1, userInfo: [NSLocalizedDescriptionKey: "올바르지 않은 Milo QR 코드입니다."])))
+            completion(.failure(NSError(domain: "MiloQrPair", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid Milo QR code."])))
             return
         }
 
@@ -786,19 +781,19 @@ final class MiloQrPairingService {
         session.dataTask(with: httpReq) { data, response, error in
             defer { session.finishTasksAndInvalidate() }
             if let error = error {
-                completion(.failure(NSError(domain: "MiloQrPair", code: 2, userInfo: [NSLocalizedDescriptionKey: "PC에 연결할 수 없습니다. 아이폰과 PC가 같은 Wi-Fi인지 확인해 주세요. (\(error.localizedDescription))"])))
+                completion(.failure(NSError(domain: "MiloQrPair", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not reach your computer. Check that both devices share the same Wi-Fi network. (\(error.localizedDescription))"])))
                 return
             }
             guard let http = response as? HTTPURLResponse else {
-                completion(.failure(NSError(domain: "MiloQrPair", code: 3, userInfo: [NSLocalizedDescriptionKey: "PC 응답을 읽지 못했습니다."])))
+                completion(.failure(NSError(domain: "MiloQrPair", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not read response from your computer."])))
                 return
             }
             if http.statusCode == 410 {
-                completion(.failure(NSError(domain: "MiloQrPair", code: 4, userInfo: [NSLocalizedDescriptionKey: "이미 사용되었거나 만료된 QR 코드입니다. PC에서 QR을 다시 띄워주세요."])))
+                completion(.failure(NSError(domain: "MiloQrPair", code: 4, userInfo: [NSLocalizedDescriptionKey: miloPairingHttpError(http.statusCode)])))
                 return
             }
             guard http.statusCode == 200, let blob = data, blob.count > 28 else {
-                completion(.failure(NSError(domain: "MiloQrPair", code: 5, userInfo: [NSLocalizedDescriptionKey: "페어링 데이터를 받지 못했습니다 (HTTP \(http.statusCode))."])))
+                completion(.failure(NSError(domain: "MiloQrPair", code: 5, userInfo: [NSLocalizedDescriptionKey: miloPairingHttpError(http.statusCode)])))
                 return
             }
             do {
@@ -808,7 +803,7 @@ final class MiloQrPairingService {
                 let targetURL = try MiloMtlsStore.shared.importMobileConfigData(plaintext)
                 completion(.success(targetURL))
             } catch {
-                completion(.failure(NSError(domain: "MiloQrPair", code: 6, userInfo: [NSLocalizedDescriptionKey: "프로필 복호화 또는 검증에 실패했습니다: \(error.localizedDescription)"])))
+                completion(.failure(NSError(domain: "MiloQrPair", code: 6, userInfo: [NSLocalizedDescriptionKey: "Failed to decrypt or verify profile: \(error.localizedDescription)"])))
             }
         }.resume()
     }
@@ -817,9 +812,9 @@ final class MiloQrPairingService {
         var b64 = input
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4
-        if rem != 0 {
-            b64.append(String(repeating: "=", count: 4 - rem))
+        let pad = miloBase64PaddingNeeded(b64.count)
+        if pad > 0 {
+            b64.append(String(repeating: "=", count: pad))
         }
         return Data(base64Encoded: b64)
     }
@@ -863,12 +858,12 @@ final class MiloQrScannerViewController: UIViewController, AVCaptureMetadataOutp
                     if granted {
                         self?.configureCaptureSession()
                     } else {
-                        self?.showCameraError("카메라 권한이 거부되었습니다. 아이폰 설정 → Milo에서 카메라를 허용해 주세요.")
+                        self?.showCameraError("Camera access was denied. Enable Camera for Milo in iOS Settings.")
                     }
                 }
             }
         default:
-            showCameraError("카메라 권한이 필요합니다. 아이폰 설정 → Milo에서 카메라를 허용해 주세요.")
+            showCameraError("Camera access is required. Enable Camera for Milo in iOS Settings.")
         }
     }
 
@@ -876,14 +871,14 @@ final class MiloQrScannerViewController: UIViewController, AVCaptureMetadataOutp
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               captureSession.canAddInput(input) else {
-            showCameraError("이 기기에서 카메라를 시작할 수 없습니다.")
+            showCameraError("Could not start the camera on this device.")
             return
         }
         captureSession.addInput(input)
 
         let metadataOutput = AVCaptureMetadataOutput()
         guard captureSession.canAddOutput(metadataOutput) else {
-            showCameraError("QR 스캐너를 초기화할 수 없습니다.")
+            showCameraError("Could not initialize the QR scanner.")
             return
         }
         captureSession.addOutput(metadataOutput)
@@ -927,7 +922,7 @@ final class MiloQrScannerViewController: UIViewController, AVCaptureMetadataOutp
 
         let hintLabel = UILabel()
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
-        hintLabel.text = "PC 화면의 Milo QR 코드를 네모 안에 비춰주세요"
+        hintLabel.text = "Point the camera at the Milo QR code on your computer"
         hintLabel.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
         hintLabel.textColor = .white
         hintLabel.textAlignment = .center
@@ -937,7 +932,7 @@ final class MiloQrScannerViewController: UIViewController, AVCaptureMetadataOutp
 
         let closeBtn = UIButton(type: .system)
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
-        closeBtn.setTitle("닫기", for: .normal)
+        closeBtn.setTitle("Close", for: .normal)
         closeBtn.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
         closeBtn.setTitleColor(.white, for: .normal)
         closeBtn.backgroundColor = UIColor(white: 0.12, alpha: 0.85)
@@ -969,8 +964,8 @@ final class MiloQrScannerViewController: UIViewController, AVCaptureMetadataOutp
     }
 
     private func showCameraError(_ message: String) {
-        let alert = UIAlertController(title: "QR 스캔 불가", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "확인", style: .default) { _ in
+        let alert = UIAlertController(title: "QR Scan Unavailable", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
             self.dismiss(animated: true)
         })
         present(alert, animated: true)
@@ -1137,7 +1132,7 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func handleIncomingPairingURL(_ url: URL) {
         loadViewIfNeeded()
         dismissSplashCover()
-        showSetupOverlay(statusMessage: "PC에서 암호화된 Milo 연결 정보를 안전하게 가져오는 중...")
+        showSetupOverlay(statusMessage: "Fetching encrypted Milo profile from your computer...")
         MiloQrPairingService.shared.pair(from: url) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -1362,7 +1357,7 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
             if self.setupOverlay == nil {
                 self.buildSetupOverlay()
             }
-            self.statusLabel?.text = statusMessage ?? "PC 화면의 QR 코드를 한 번만 찍으면 인증서와 알림 설정이 자동으로 끝납니다."
+            self.statusLabel?.text = statusMessage ?? "Scan the QR code on your computer to import your certificate and configure alerts."
             self.retryButton?.isHidden = !MiloMtlsStore.shared.isConfigured
             self.setupOverlay?.isHidden = false
             if let overlay = self.setupOverlay {
@@ -1428,13 +1423,13 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
         guideStack.translatesAutoresizingMaskIntoConstraints = false
 
         let step1 = UILabel()
-        step1.text = "1. PC 터미널에서 npm run pair:iphone 실행"
+        step1.text = "1. Run npm run pair:iphone on your computer"
         step1.font = UIFont.systemFont(ofSize: 13.5, weight: .medium)
         step1.textColor = UIColor(white: 0.90, alpha: 1.0)
         step1.numberOfLines = 0
 
         let step2 = UILabel()
-        step2.text = "2. 아래 버튼으로 QR 코드 스캔 → 알림 허용하면 끝!"
+        step2.text = "2. Scan the QR code below and allow notifications"
         step2.font = UIFont.systemFont(ofSize: 13.5, weight: .medium)
         step2.textColor = UIColor(white: 0.90, alpha: 1.0)
         step2.numberOfLines = 0
@@ -1450,7 +1445,7 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
         ])
 
         let qrBtn = UIButton(type: .system)
-        qrBtn.setTitle("QR 코드로 1초 연결", for: .normal)
+        qrBtn.setTitle("Pair via QR Code", for: .normal)
         qrBtn.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .bold)
         qrBtn.backgroundColor = .white
         qrBtn.setTitleColor(.black, for: .normal)
@@ -1459,7 +1454,7 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
         qrBtn.addTarget(self, action: #selector(openQrScanner), for: .touchUpInside)
 
         let importBtn = UIButton(type: .system)
-        importBtn.setTitle("프로필 파일(.mobileconfig) 직접 선택", for: .normal)
+        importBtn.setTitle("Import Profile (.mobileconfig)", for: .normal)
         importBtn.titleLabel?.font = UIFont.systemFont(ofSize: 14.5, weight: .semibold)
         importBtn.backgroundColor = UIColor(white: 1.0, alpha: 0.10)
         importBtn.setTitleColor(.white, for: .normal)
@@ -1468,7 +1463,7 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
         importBtn.addTarget(self, action: #selector(openProfilePicker), for: .touchUpInside)
 
         let retryBtn = UIButton(type: .system)
-        retryBtn.setTitle("다시 연결 시도", for: .normal)
+        retryBtn.setTitle("Retry Connection", for: .normal)
         retryBtn.titleLabel?.font = UIFont.systemFont(ofSize: 14.5, weight: .medium)
         retryBtn.backgroundColor = UIColor(white: 1.0, alpha: 0.08)
         retryBtn.setTitleColor(UIColor(white: 0.82, alpha: 1.0), for: .normal)
@@ -1596,8 +1591,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Generous URLCache for Vite immutable JS/CSS/font bundles on disk
         URLCache.shared = URLCache(
-            memoryCapacity: 64 * 1024 * 1024,
-            diskCapacity: 256 * 1024 * 1024,
+            memoryCapacity: miloUrlCacheMemoryBytes(),
+            diskCapacity: miloUrlCacheDiskBytes(),
             directory: nil
         )
         MiloMtlsStore.shared.prewarm()
@@ -1616,13 +1611,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
-        if url.scheme?.lowercased() == "milo", url.host?.lowercased() == "pair" {
+        let kind = miloClassifyIncomingURL(url.scheme ?? "", url.host ?? "", url.isFileURL, url.pathExtension)
+        if kind == "pair" {
             if let root = window?.rootViewController as? MiloViewController {
                 root.handleIncomingPairingURL(url)
                 return true
             }
         }
-        if url.isFileURL, url.pathExtension.lowercased() == "mobileconfig" {
+        if kind == "mobileconfig" {
             if let root = window?.rootViewController as? MiloViewController {
                 root.handleIncomingProfileURL(url)
                 return true

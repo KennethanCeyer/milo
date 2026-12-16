@@ -1,0 +1,215 @@
+# Milo iOS Native Core Logic authored in `up`
+# Transpiled to Swift 5.9 via `uptrans emit-swift` and unit-tested natively via `up test`.
+
+func miloNativeVersion() -> str {
+    return "1.0.0"
+}
+
+func miloBgRefreshIdentifier() -> str {
+    return "dev.milo.remote.refresh"
+}
+
+func miloMtlsKeychainService() -> str {
+    return "dev.milo.remote.mtls"
+}
+
+func miloUrlCacheMemoryBytes() -> int {
+    return 64 * 1024 * 1024
+}
+
+func miloUrlCacheDiskBytes() -> int {
+    return 256 * 1024 * 1024
+}
+
+class MiloHapticSpec {
+    channel: str
+    intensity: float
+    suppressed: bool
+
+    func init(channel: str, intensity: float, suppressed: bool) {
+        this.channel = channel
+        this.intensity = intensity
+        this.suppressed = suppressed
+    }
+}
+
+func resolveMiloHaptic(kind: str, isSelecting: bool) -> MiloHapticSpec {
+    if kind == "step" {
+        return MiloHapticSpec("selection", 1.0, false)
+    }
+    if kind == "text" {
+        return MiloHapticSpec("soft", 0.42, isSelecting)
+    }
+    if kind == "start" {
+        return MiloHapticSpec("light", 0.72, false)
+    }
+    if kind == "complete" {
+        return MiloHapticSpec("notif_success", 1.0, false)
+    }
+    if kind == "error" {
+        return MiloHapticSpec("notif_error", 1.0, false)
+    }
+    if kind == "warning" {
+        return MiloHapticSpec("notif_warning", 1.0, false)
+    }
+    if kind == "heavy" {
+        return MiloHapticSpec("heavy", 1.0, false)
+    }
+    if kind == "medium" {
+        return MiloHapticSpec("medium", 1.0, false)
+    }
+    return MiloHapticSpec("light", 1.0, false)
+}
+
+func miloDefaultNotifTitle(title: str) -> str {
+    if len(title) > 0 {
+        return title
+    }
+    return "Milo"
+}
+
+func miloDefaultNotifBody(body: str, failed: bool) -> str {
+    if len(body) > 0 {
+        return body
+    }
+    if failed {
+        return "Request failed. Open the conversation for details."
+    }
+    return "Response ready."
+}
+
+func miloNotifIdentifier(taskId: str) -> str {
+    return `milo-task-{taskId}`
+}
+
+func miloNotifThreadId(sessionId: str) -> str {
+    if len(sessionId) > 0 {
+        return sessionId
+    }
+    return "milo-responses"
+}
+
+func miloShouldUseForegroundHaptic(appIsActive: bool, activeSessionId: str, targetSessionId: str) -> bool {
+    if !appIsActive {
+        return false
+    }
+    if len(activeSessionId) == 0 || len(targetSessionId) == 0 {
+        return false
+    }
+    return activeSessionId == targetSessionId
+}
+
+func miloNotifEffectiveEnabled(userEnabled: bool, permission: str) -> bool {
+    return userEnabled && permission == "granted"
+}
+
+func miloIsPendingTaskStatus(status: str) -> bool {
+    return status == "running" || status == "queued"
+}
+
+func miloIsTerminalTaskStatus(status: str) -> bool {
+    return status == "completed" || status == "failed"
+}
+
+func miloIsPairingURLParts(scheme: str, host: str) -> bool {
+    return scheme.toLower() == "milo" && host.toLower() == "pair"
+}
+
+func miloIsValidHttpScheme(scheme: str) -> bool {
+    s = scheme.toLower()
+    return s == "http" || s == "https"
+}
+
+func miloClassifyIncomingURL(scheme: str, host: str, isFileURL: bool, pathExt: str) -> str {
+    if miloIsPairingURLParts(scheme, host) {
+        return "pair"
+    }
+    if isFileURL && pathExt.toLower() == "mobileconfig" {
+        return "mobileconfig"
+    }
+    return "unknown"
+}
+
+func miloPairingHttpError(statusCode: int) -> str {
+    if statusCode == 410 {
+        return "This QR code has expired or was already used. Generate a new QR code on your computer."
+    }
+    return `Failed to fetch pairing data (HTTP {statusCode}).`
+}
+
+func miloBase64PaddingNeeded(length: int) -> int {
+    rem = length % 4
+    if rem == 0 {
+        return 0
+    }
+    return 4 - rem
+}
+
+class MiloSeenTaskTracker {
+    maxTracked: int
+    items: List<str> = []
+
+    func init(maxTracked: int, initial: List<str>) {
+        this.maxTracked = maxTracked > 0 ? maxTracked : 250
+        this.items = []
+        for id in initial {
+            if len(id) > 0 && !this.contains(id) {
+                this.items.push(id)
+            }
+        }
+        this.trimToMax()
+    }
+
+    func contains(taskId: str) -> bool {
+        for existing in this.items {
+            if existing == taskId {
+                return true
+            }
+        }
+        return false
+    }
+
+    func recordIfUnseen(taskId: str) -> bool {
+        if len(taskId) == 0 || this.contains(taskId) {
+            return false
+        }
+        this.items.push(taskId)
+        this.trimToMax()
+        return true
+    }
+
+    func recordBatch(taskIds: List<str>) -> bool {
+        changed = false
+        for id in taskIds {
+            if len(id) > 0 && !this.contains(id) {
+                this.items.push(id)
+                changed = true
+            }
+        }
+        if changed {
+            this.trimToMax()
+        }
+        return changed
+    }
+
+    func trimToMax() -> nil {
+        total = len(this.items)
+        if total <= this.maxTracked {
+            return
+        }
+        start = total - this.maxTracked
+        kept: List<str> = []
+        idx = 0
+        for id in this.items {
+            if idx >= start {
+                kept.push(id)
+            }
+            idx += 1
+        }
+        this.items = kept
+    }
+
+    func count() -> int {
+        return len(this.items)
+    }
+}

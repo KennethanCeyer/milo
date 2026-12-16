@@ -1,0 +1,107 @@
+import miloNativeVersion, miloBgRefreshIdentifier, miloMtlsKeychainService, miloUrlCacheMemoryBytes, miloUrlCacheDiskBytes, MiloHapticSpec, resolveMiloHaptic, miloDefaultNotifTitle, miloDefaultNotifBody, miloNotifIdentifier, miloNotifThreadId, miloShouldUseForegroundHaptic, miloNotifEffectiveEnabled, miloIsPendingTaskStatus, miloIsTerminalTaskStatus, miloIsPairingURLParts, miloIsValidHttpScheme, miloClassifyIncomingURL, miloPairingHttpError, miloBase64PaddingNeeded, MiloSeenTaskTracker from milo_ios_core
+
+test "milo iOS constants" {
+    assertEq(miloNativeVersion(), "1.0.0")
+    assertEq(miloBgRefreshIdentifier(), "dev.milo.remote.refresh")
+    assertEq(miloMtlsKeychainService(), "dev.milo.remote.mtls")
+    assertEq(miloUrlCacheMemoryBytes(), 67108864)
+    assertEq(miloUrlCacheDiskBytes(), 268435456)
+}
+
+test "milo iOS haptic routing" {
+    step = resolveMiloHaptic("step", false)
+    assertEq(step.channel, "selection")
+    assertFalse(step.suppressed)
+
+    textNormal = resolveMiloHaptic("text", false)
+    assertEq(textNormal.channel, "soft")
+    assertEq(textNormal.intensity, 0.42)
+    assertFalse(textNormal.suppressed)
+
+    textSelecting = resolveMiloHaptic("text", true)
+    assertEq(textSelecting.channel, "soft")
+    assertTrue(textSelecting.suppressed)
+
+    start = resolveMiloHaptic("start", false)
+    assertEq(start.channel, "light")
+    assertEq(start.intensity, 0.72)
+
+    done = resolveMiloHaptic("complete", false)
+    assertEq(done.channel, "notif_success")
+
+    err = resolveMiloHaptic("error", false)
+    assertEq(err.channel, "notif_error")
+
+    fallback = resolveMiloHaptic("unknown", false)
+    assertEq(fallback.channel, "light")
+    assertEq(fallback.intensity, 1.0)
+}
+
+test "milo iOS notification policies" {
+    assertEq(miloDefaultNotifTitle(""), "Milo")
+    assertEq(miloDefaultNotifTitle("Custom"), "Custom")
+    assertEq(miloDefaultNotifBody("", false), "Response ready.")
+    assertEq(miloDefaultNotifBody("", true), "Request failed. Open the conversation for details.")
+    assertEq(miloNotifIdentifier("abc"), "milo-task-abc")
+    assertEq(miloNotifThreadId(""), "milo-responses")
+    assertEq(miloNotifThreadId("s-1"), "s-1")
+
+    assertTrue(miloShouldUseForegroundHaptic(true, "s1", "s1"))
+    assertFalse(miloShouldUseForegroundHaptic(false, "s1", "s1"))
+    assertFalse(miloShouldUseForegroundHaptic(true, "s1", "s2"))
+    assertFalse(miloShouldUseForegroundHaptic(true, "", "s1"))
+
+    assertTrue(miloNotifEffectiveEnabled(true, "granted"))
+    assertFalse(miloNotifEffectiveEnabled(true, "denied"))
+    assertFalse(miloNotifEffectiveEnabled(false, "granted"))
+
+    assertTrue(miloIsPendingTaskStatus("running"))
+    assertTrue(miloIsPendingTaskStatus("queued"))
+    assertFalse(miloIsPendingTaskStatus("completed"))
+    assertTrue(miloIsTerminalTaskStatus("completed"))
+    assertTrue(miloIsTerminalTaskStatus("failed"))
+    assertFalse(miloIsTerminalTaskStatus("running"))
+}
+
+test "milo iOS pairing and incoming URL classification" {
+    assertTrue(miloIsPairingURLParts("MILO", "PAIR"))
+    assertFalse(miloIsPairingURLParts("https", "pair"))
+    assertTrue(miloIsValidHttpScheme("HTTPS"))
+    assertTrue(miloIsValidHttpScheme("http"))
+    assertFalse(miloIsValidHttpScheme("ftp"))
+
+    assertEq(miloClassifyIncomingURL("milo", "pair", false, ""), "pair")
+    assertEq(miloClassifyIncomingURL("file", "", true, "MOBILECONFIG"), "mobileconfig")
+    assertEq(miloClassifyIncomingURL("https", "example.com", false, ""), "unknown")
+
+    assertEq(miloBase64PaddingNeeded(4), 0)
+    assertEq(miloBase64PaddingNeeded(5), 3)
+    assertEq(miloBase64PaddingNeeded(6), 2)
+    assertEq(miloBase64PaddingNeeded(7), 1)
+
+    assertEq(miloPairingHttpError(410), "This QR code has expired or was already used. Generate a new QR code on your computer.")
+    assertEq(miloPairingHttpError(500), "Failed to fetch pairing data (HTTP 500).")
+}
+
+test "milo iOS seen task tracker deduplication and eviction" {
+    seed: List<str> = ["t1", "t2", "t2"]
+    tracker = MiloSeenTaskTracker(3, seed)
+    assertEq(tracker.count(), 2)
+    assertFalse(tracker.recordIfUnseen("t1"))
+    assertTrue(tracker.recordIfUnseen("t3"))
+    assertEq(tracker.count(), 3)
+    assertTrue(tracker.recordIfUnseen("t4"))
+    assertEq(tracker.count(), 3)
+    assertFalse(tracker.contains("t1"))
+    assertTrue(tracker.contains("t2"))
+    assertTrue(tracker.contains("t3"))
+    assertTrue(tracker.contains("t4"))
+
+    batch: List<str> = ["t4", "t5", ""]
+    assertTrue(tracker.recordBatch(batch))
+    assertEq(tracker.count(), 3)
+    assertFalse(tracker.contains("t2"))
+    assertTrue(tracker.contains("t5"))
+    dup: List<str> = ["t5"]
+    assertFalse(tracker.recordBatch(dup))
+}

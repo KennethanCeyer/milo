@@ -9,6 +9,9 @@
   ],
   "scripts": {
     "build:server": "mkdir -p server/dist && UP_PATH=server/src:../uplift/src up build -O3 -o server/dist/milo-server server/src/main.up",
+    "build:ios-core": "uptrans emit-swift mobile/ios/src/milo_ios_core.up -o mobile/ios/App/App/MiloIosCore.swift --module MiloIosCore",
+    "test:ios-core": "UP_PATH=mobile/ios/src up test --no-cache mobile/ios/tests/milo_ios_core_test.up",
+    "patch:iphone": "mkdir -p mobile/ios/dist && up build -O2 -o mobile/ios/dist/patch-iphone mobile/ios/scripts/patch_iphone.up && mobile/ios/dist/patch-iphone patch",
     "test:server": "UP_PATH=server/src:../uplift/src up test --coverage --no-cache server/tests/milo_server_test.up",
     "test:infra": "bash infra/gcp/test-deploy-release.sh",
     "lint:server": "up lint server/src/ server/tests/",

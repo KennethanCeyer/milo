@@ -22,15 +22,15 @@ describe('formatErrorMessage', () => {
       }
     });
     const res1 = formatErrorMessage(nested);
-    expect(res1.summary).toContain('모델 요청 형식 오류');
+    expect(res1.summary).toContain('Invalid model request format');
     expect(res1.detail).toContain('thought_signature');
 
-    expect(formatErrorMessage('Vault is locked (403)').summary).toContain('인증서 또는 키 잠금 해제');
-    expect(formatErrorMessage('Rate limit 429 exceeded').summary).toContain('요청 한도');
-    expect(formatErrorMessage('Cancelled by user').summary).toContain('취소');
-    expect(formatErrorMessage('Failed to fetch').summary).toContain('연결');
+    expect(formatErrorMessage('Vault is locked (403)').summary).toContain('Certificate or key unlock required');
+    expect(formatErrorMessage('Rate limit 429 exceeded').summary).toContain('Rate limit exceeded');
+    expect(formatErrorMessage('Cancelled by user').summary).toContain('Task was cancelled');
+    expect(formatErrorMessage('Failed to fetch').summary).toContain('Network connection interrupted');
     expect(formatErrorMessage('Short custom error').summary).toBe('Short custom error');
-    expect(formatErrorMessage(JSON.stringify({ message: 'x'.repeat(120) })).summary).toContain('오류가 발생');
+    expect(formatErrorMessage(JSON.stringify({ message: 'x'.repeat(120) })).summary).toContain('An error occurred');
   });
 });
 
@@ -61,7 +61,7 @@ describe('fileLinks utilities', () => {
     expect(tokens.some((t) => t.kind === 'code' && t.value === 'const x = 1')).toBe(true);
     expect(tokens.some((t) => t.kind === 'external_link' && t.href === 'https://google.com')).toBe(true);
 
-    const mdTokens = parseInlineTokens('**루트 파일 ([main.go](workspace://repos/up/main.go)):** *italic* ~~old~~ __strong2__');
+    const mdTokens = parseInlineTokens('**Root file ([main.go](workspace://repos/up/main.go)):** *italic* ~~old~~ __strong2__');
     expect(mdTokens[0].kind).toBe('strong');
     expect(mdTokens.some((t) => t.kind === 'em')).toBe(true);
     expect(mdTokens.some((t) => t.kind === 'del')).toBe(true);

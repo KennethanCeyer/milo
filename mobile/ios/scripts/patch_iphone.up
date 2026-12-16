@@ -1,0 +1,329 @@
+##! Native `up` CLI to transpile Milo iOS core via `uptrans emit-swift`,
+##! verify Apple signing & USB iPhone connection, build signed `Milo.app`,
+##! and patch it directly onto a USB-connected iPhone via `xcrun devicectl`.
+
+import os
+import file
+import process
+
+func shQuote(s: str) -> str {
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+}
+
+func resolveRepoRoot() -> str {
+    cwd = os.cwd()
+    if file.exists(cwd + "/mobile/ios/src/milo_ios_core.up") {
+        return cwd
+    }
+    if file.exists(cwd + "/../mobile/ios/src/milo_ios_core.up") {
+        return cwd + "/.."
+    }
+    if file.exists(cwd + "/../../mobile/ios/src/milo_ios_core.up") {
+        return cwd + "/../.."
+    }
+    if file.exists(cwd + "/../../../mobile/ios/src/milo_ios_core.up") {
+        return cwd + "/../../.."
+    }
+    return cwd
+}
+
+func splitWs(line: str) -> List<str> {
+    tokens: List<str> = []
+    cur = ""
+    i = 0
+    while i < len(line) {
+        ch = line.slice(i, i + 1)
+        if ch == " " || ch == "\t" || ch == "\r" {
+            if len(cur) > 0 {
+                tokens.push(cur)
+                cur = ""
+            }
+        } else {
+            cur = cur + ch
+        }
+        i += 1
+    }
+    if len(cur) > 0 {
+        tokens.push(cur)
+    }
+    return tokens
+}
+
+class UsbDevice {
+    name: str = ""
+    udid: str = ""
+    coreId: str = ""
+    found: bool = false
+}
+
+func detectUsbIphone() -> UsbDevice {
+    dev = UsbDevice()
+    out = process.capture("xcrun devicectl list devices 2>/dev/null")
+    lines = out.split("\n")
+    for line in lines {
+        if line.contains(".coredevice.local") && (line.contains("connected") || line.contains("available")) {
+            toks = splitWs(line)
+            if len(toks) >= 3 {
+                dev.name = toks[0]
+                dev.coreId = toks[2]
+                details = process.capture("xcrun devicectl device info details --device " + shQuote(dev.coreId) + " 2>/dev/null")
+                dlines = details.split("\n")
+                for dl in dlines {
+                    trimmed = dl.trim()
+                    if trimmed.contains("udid:") {
+                        pos = trimmed.indexOf("udid:")
+                        if pos >= 0 {
+                            dev.udid = trimmed.slice(pos + 5, len(trimmed)).trim()
+                            break
+                        }
+                    }
+                }
+                if dev.udid == "" {
+                    host = toks[1]
+                    if host.endsWith(".coredevice.local") {
+                        dev.udid = host.replace(".coredevice.local", "")
+                    }
+                }
+                dev.found = true
+                return dev
+            }
+        }
+    }
+    return dev
+}
+
+func detectSigningTeam() -> str {
+    subj = process.capture("security find-certificate -c 'Apple Development' -p 2>/dev/null | openssl x509 -noout -subject 2>/dev/null")
+    parts = subj.split(",")
+    for part in parts {
+        p = part.trim()
+        if p.startsWith("OU=") || p.startsWith("OU =") {
+            eq = p.indexOf("=")
+            if eq >= 0 {
+                return p.slice(eq + 1, len(p)).trim()
+            }
+        }
+    }
+    return ""
+}
+
+func detectInstalledMiloBundleId(coreId: str) -> str {
+    if coreId == "" { return "" }
+    out = process.capture("xcrun devicectl device info apps --device " + shQuote(coreId) + " 2>/dev/null")
+    lines = out.split("\n")
+    for line in lines {
+        if line.contains("dev.milo.remote") {
+            toks = splitWs(line)
+            for t in toks {
+                if t.startsWith("dev.milo.remote") {
+                    return t.trim()
+                }
+            }
+        }
+    }
+    return ""
+}
+
+func runUptransAndTest(root: str) -> int {
+    print("=== [1/4] uptrans emit-swift (milo_ios_core.up -> MiloIosCore.swift) ===")
+    srcFile = root + "/mobile/ios/src/milo_ios_core.up"
+    outFile = root + "/mobile/ios/App/App/MiloIosCore.swift"
+    rc = process.exec("uptrans emit-swift " + shQuote(srcFile) + " -o " + shQuote(outFile) + " --module MiloIosCore")
+    if rc != 0 {
+        return rc
+    }
+    print("=== [2/4] up test (mobile/ios/tests/milo_ios_core_test.up) ===")
+    testCmd = "UP_PATH=" + shQuote(root + "/mobile/ios/src") +
+        " up test --no-cache " + shQuote(root + "/mobile/ios/tests/milo_ios_core_test.up")
+    return process.exec(testCmd)
+}
+
+func printUsage() {
+    print("Usage: patch-iphone <command> [options]")
+    print("")
+    print("Commands:")
+    print("  status       Check USB iPhone, Apple signing identities, and uptrans")
+    print("  uptrans      Transpile milo_ios_core.up -> MiloIosCore.swift and run up test")
+    print("  build        Run uptrans + xcodebuild (pass --unsigned for unsigned IPA build)")
+    print("  patch        Full pipeline: uptrans -> signed xcodebuild -> USB iPhone install")
+    print("")
+    print("Options:")
+    print("  --team <ID>        Apple Development Team ID (auto-detected from keychain if omitted)")
+    print("  --bundle-id <ID>   Override PRODUCT_BUNDLE_IDENTIFIER (default: dev.milo.remote)")
+    print("  --device <UUID>    Override CoreDevice identifier")
+    print("  --udid <UDID>      Override hardware UDID for xcodebuild -destination")
+    print("  --unsigned         Build unsigned Release iphoneos app (for CI/sideloading)")
+    print("  --launch           Launch Milo on iPhone right after install")
+    print("  --open-xcode       Open App.xcodeproj in Xcode when signing cert is missing")
+    print("  -h, --help         Show this help")
+}
+
+func main() {
+    args = os.args()
+    cmd = "patch"
+    idx = 1
+    if len(args) > 1 && !args[1].startsWith("-") {
+        cmd = args[1]
+        idx = 2
+    }
+
+    team = ""
+    bundleId = ""
+    coreId = ""
+    udid = ""
+    unsignedBuild = false
+    launchAfter = false
+    openXcode = false
+
+    while idx < len(args) {
+        a = args[idx]
+        if a == "-h" || a == "--help" {
+            printUsage()
+            os.exit(0)
+        } else if a == "--team" && idx + 1 < len(args) {
+            team = args[idx + 1]
+            idx += 2
+        } else if a == "--bundle-id" && idx + 1 < len(args) {
+            bundleId = args[idx + 1]
+            idx += 2
+        } else if a == "--device" && idx + 1 < len(args) {
+            coreId = args[idx + 1]
+            idx += 2
+        } else if a == "--udid" && idx + 1 < len(args) {
+            udid = args[idx + 1]
+            idx += 2
+        } else if a == "--unsigned" {
+            unsignedBuild = true
+            idx += 1
+        } else if a == "--launch" {
+            launchAfter = true
+            idx += 1
+        } else if a == "--open-xcode" {
+            openXcode = true
+            idx += 1
+        } else {
+            print("Unknown argument: " + a)
+            printUsage()
+            os.exit(1)
+        }
+    }
+
+    root = resolveRepoRoot()
+    projDir = root + "/mobile/ios/App"
+    derivedData = "/tmp/milo-ios-build"
+
+    if cmd == "status" {
+        print("=== USB iPhone ===")
+        dev = detectUsbIphone()
+        if dev.found {
+            print("Connected: " + dev.name + " (UDID: " + dev.udid + ", CoreDevice: " + dev.coreId + ")")
+        } else {
+            print("No available paired iPhone detected over USB.")
+        }
+        print("=== Apple Code Signing Identities ===")
+        print(process.capture("security find-identity -v -p codesigning 2>&1").trim())
+        detectedTeam = detectSigningTeam()
+        if detectedTeam != "" {
+            print("Detected Development Team: " + detectedTeam)
+        } else {
+            print("No valid Apple Development certificate in Keychain.")
+        }
+        os.exit(0)
+    }
+
+    if cmd == "uptrans" {
+        rc = runUptransAndTest(root)
+        os.exit(rc)
+    }
+
+    rc = runUptransAndTest(root)
+    if rc != 0 {
+        os.exit(rc)
+    }
+
+    if cmd == "build" && unsignedBuild {
+        print("=== [3/3] xcodebuild (unsigned Release iphoneos) ===")
+        buildCmd = "cd " + shQuote(projDir) +
+            " && xcodebuild -project App.xcodeproj -scheme App -configuration Release -sdk iphoneos" +
+            " CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO" +
+            " -derivedDataPath " + shQuote(derivedData) + " build"
+        os.exit(process.exec(buildCmd))
+    }
+
+    dev = detectUsbIphone()
+    if coreId == "" && dev.found {
+        coreId = dev.coreId
+    }
+    if udid == "" && dev.found {
+        udid = dev.udid
+    }
+    if cmd == "patch" && (coreId == "" || udid == "") {
+        print("ERROR: No paired USB iPhone detected. Unlock your iPhone and trust this Mac.")
+        os.exit(2)
+    }
+
+    if team == "" {
+        team = detectSigningTeam()
+    }
+    if team == "" {
+        print("")
+        print("ERROR: No valid Apple Development certificate found in macOS Keychain.")
+        print("Refresh your signing certificate in Xcode first:")
+        print("  1. Xcode > Settings (Cmd+,) > Accounts -> sign in with Apple ID")
+        print("  2. Click 'Manage Certificates...' -> '+' -> Apple Development")
+        print("  3. Re-run this command to build & patch over USB.")
+        if openXcode {
+            process.exec("open " + shQuote(projDir + "/App.xcodeproj"))
+        }
+        os.exit(2)
+    }
+
+    if bundleId == "" && coreId != "" {
+        installed = detectInstalledMiloBundleId(coreId)
+        if installed != "" {
+            bundleId = installed
+            print("Detected existing iPhone bundle ID: " + bundleId)
+        }
+    }
+    if bundleId == "" {
+        bundleId = "dev.milo.remote." + team
+    }
+
+    print("=== [3/4] xcodebuild (signed Release for Team " + team + ", Bundle " + bundleId + ") ===")
+    destFlag = "-sdk iphoneos"
+    if udid != "" {
+        destFlag = "-destination " + shQuote("id=" + udid)
+    }
+    extraFlags = " DEVELOPMENT_TEAM=" + shQuote(team) + " -allowProvisioningUpdates"
+    if bundleId != "" {
+        extraFlags = extraFlags + " PRODUCT_BUNDLE_IDENTIFIER=" + shQuote(bundleId)
+    }
+    buildCmd = "cd " + shQuote(projDir) +
+        " && xcodebuild -project App.xcodeproj -scheme App -configuration Release " +
+        destFlag + extraFlags +
+        " -derivedDataPath " + shQuote(derivedData) + " build"
+    rc = process.exec(buildCmd)
+    if rc != 0 {
+        os.exit(rc)
+    }
+
+    appPath = derivedData + "/Build/Products/Release-iphoneos/Milo.app"
+    if cmd == "build" {
+        print("Built signed app: " + appPath)
+        os.exit(0)
+    }
+
+    print("=== [4/4] Installing Milo.app onto USB iPhone (" + coreId + ") ===")
+    installCmd = "xcrun devicectl device install app --device " + shQuote(coreId) + " " + shQuote(appPath)
+    rc = process.exec(installCmd)
+    if rc != 0 {
+        os.exit(rc)
+    }
+
+    if launchAfter {
+        targetBundle = bundleId != "" ? bundleId : "dev.milo.remote"
+        print("=== Launching " + targetBundle + " on iPhone ===")
+        process.exec("xcrun devicectl device process launch --device " + shQuote(coreId) + " " + shQuote(targetBundle))
+    }
+    print("SUCCESS: Milo iOS app patched onto USB iPhone!")
+}

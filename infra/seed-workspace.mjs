@@ -54,11 +54,11 @@ def next_item(items: list[QueueItem]) -> QueueItem | None:
     path.join(workspaceDir, 'docs', 'guide.md'),
     `# Antigravity Remote Workspace
 
-24시간 무중단 원격 에이전트 워크스페이스입니다.
+Always-on remote agent workspace.
 
-- mTLS 클라이언트 인증서로 보호됩니다.
-- GEMINI_API_KEY는 암호화되어 저장되며 요청 인증서로만 복호화됩니다.
-- 코드 편집은 [server.ts](workspace://src/server.ts)에서 바로 확인할 수 있습니다.
+- Protected by mTLS client certificates.
+- GEMINI_API_KEY is stored encrypted and decrypted only for authenticated requests.
+- Edit source code directly in [server.ts](workspace://src/server.ts).
 `,
     'utf8'
   );

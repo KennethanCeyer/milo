@@ -84,11 +84,11 @@ async function main() {
   const provider = {
     async *streamTurn(params) {
       if (params.history.at(-1)?.role !== 'tool') {
-        yield { kind: 'thought', text: '프로젝트에서 서버 설정과 미디어 파일을 확인하고 있습니다.' };
+        yield { kind: 'thought', text: 'Checking server configuration and media files in the project.' };
         yield { kind: 'function_call', name: 'read_file', args: { path: 'src/server.ts' } };
         return;
       }
-      yield { kind: 'thought', text: '서버 경로와 참조된 파일을 대조하고 있습니다.' };
+      yield { kind: 'thought', text: 'Cross-checking server paths and referenced files.' };
       if (holdQueueTask) {
         await new Promise((r) => {
           releaseHold = r;
@@ -96,7 +96,7 @@ async function main() {
       }
       yield {
         kind: 'text',
-        text: `**작업 완료:** 핵심 서버 코드는 [server.ts](workspace://src/server.ts)에서 편집할 수 있고, 미디어는 \`media/preview.png\`와 [demo.mp4](workspace://media/demo.mp4)에서 확인하세요.`
+        text: `**Completed:** Edit the server code in [server.ts](workspace://src/server.ts), and view media in \`media/preview.png\` and [demo.mp4](workspace://media/demo.mp4).`
       };
     }
   };
@@ -199,14 +199,14 @@ async function main() {
     await page.fill('#project-name-input', 'Core Server');
     await page.click('[data-testid="create-project-btn"]');
     await page.waitForSelector('[data-testid="start-session-btn"]');
-    await page.fill('#session-title-input', 'API 및 보안 점검');
+    await page.fill('#session-title-input', 'API and security audit');
     await page.click('[data-testid="start-session-btn"]');
     await page.waitForSelector('[data-testid="agent-stream"]');
 
     // 3. Send prompt in session -> real-time Think Fold View & clickable file links
     await page.setInputFiles('input[type=file]', { name: 'audit.txt', mimeType: 'text/plain', buffer: Buffer.from('fixture') });
     await page.waitForSelector('[aria-label="Remove audit.txt"]');
-    await page.fill('textarea[aria-label="Message input"]', '서버 파일과 미디어 구성을 점검해줘');
+    await page.fill('textarea[aria-label="Message input"]', 'Check the server files and media configuration');
     await page.click('[aria-label="Send"]');
     await page.waitForSelector('[data-testid="llm-file-link"]', { timeout: 10000 });
 
@@ -225,13 +225,13 @@ async function main() {
 
     // Queue 2 more tasks to showcase inline queue pill & full-width docked composer
     holdQueueTask = true;
-    await page.fill('textarea[aria-label="Message input"]', '모노크롬 토큰 적용 범위 검토');
+    await page.fill('textarea[aria-label="Message input"]', 'Review monochrome token coverage');
     await page.click('[aria-label="Send"]');
     const liveToggle = page.locator('.think-toggle').last();
     await page.waitForSelector('.think-toggle [data-testid="live-indicator-running"]');
     await page.waitForFunction(() => document.querySelector('.think-toggle .live-indicator')?.closest('.think-toggle')?.textContent.includes('3 steps'));
     assert.equal(await liveToggle.getAttribute('aria-expanded'), 'false');
-    await page.fill('textarea[aria-label="Message input"]', '최종 테스트 결과 요약');
+    await page.fill('textarea[aria-label="Message input"]', 'Summarize final test results');
     await page.click('[aria-label="Send"]');
     await page.waitForSelector('[data-testid="queue-banner"]');
     await page.waitForSelector('.queue-preview');
@@ -341,7 +341,7 @@ async function main() {
     await page.click('[data-testid="confirm-directory-btn"]');
     await page.fill('#project-name-input', 'Documentation');
     await page.click('[data-testid="create-project-btn"]');
-    await page.fill('#session-title-input', '가이드 문서 정리');
+    await page.fill('#session-title-input', 'Documentation cleanup');
     await page.click('[data-testid="start-session-btn"]');
     await page.click('[aria-label="Back to sessions"]');
     await page.waitForSelector('[data-testid="sessions-home"]');
@@ -356,7 +356,7 @@ async function main() {
     await page.click('[aria-label="Toggle theme"]');
 
     // 6. Open session -> click LLM file link -> Code Editor
-    await page.locator('.session-row-main').filter({ hasText: 'API 및 보안 점검' }).tap();
+    await page.locator('.session-row-main').filter({ hasText: 'API and security audit' }).tap();
     await page.waitForSelector('[data-testid="llm-file-link"]');
     await page.locator('[data-testid="llm-file-link"]').first().click();
     await page.waitForSelector('[data-testid="code-editor"]');

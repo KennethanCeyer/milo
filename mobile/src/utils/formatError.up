@@ -35,18 +35,18 @@ export interface FormattedError {
 }
 
 export const MILO_ERROR_MESSAGES = {
-  invalidRequest: '모델 요청 형식 오류가 발생했습니다.',
-  authRequired: '인증서 또는 키 잠금 해제가 필요합니다.',
-  rateLimited: '요청 한도를 초과했습니다. 잠시 후 다시 시도해 주세요.',
-  cancelled: '작업이 취소되었습니다.',
-  network: '네트워크 연결이 일시적으로 끊겼습니다. 다시 시도해 주세요.',
-  emptyResponse: '모델이 최종 응답을 생성하지 못했습니다. 다시 시도해 주세요.',
-  generic: '작업 처리 중 오류가 발생했습니다.'
+  invalidRequest: 'Invalid model request format.',
+  authRequired: 'Certificate or key unlock required.',
+  rateLimited: 'Rate limit exceeded. Try again shortly.',
+  cancelled: 'Task was cancelled.',
+  network: 'Network connection interrupted. Try again.',
+  emptyResponse: 'The model did not return a final response. Try again.',
+  generic: 'An error occurred while processing the task.'
 };
 
 /**
  * Delegates nested JSON / HTTP error unwrapping to wrapup's generalized
- * formatErrorMessage with Milo's localized Korean messages.
+ * formatErrorMessage with Milo's error messages.
  */
 export func formatErrorMessage(raw: string): FormattedError {
   const res = formatWrapupError(raw, { messages: MILO_ERROR_MESSAGES });

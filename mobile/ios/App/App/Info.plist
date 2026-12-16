@@ -63,9 +63,9 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>PC 화면에 표시된 Milo 연결 QR 코드를 스캔하기 위해 카메라 권한이 필요합니다.</string>
+	<string>Camera access is used to scan the Milo pairing QR code shown on your computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>같은 Wi-Fi의 PC에서 암호화된 Milo 연결 프로필을 1회 안전하게 받기 위해 로컬 네트워크 접근이 필요합니다.</string>
+	<string>Local network access is used to download your encrypted Milo profile once over Wi-Fi.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
