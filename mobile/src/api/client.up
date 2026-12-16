@@ -76,6 +76,29 @@ export interface DaemonStatusResponse {
   vault: VaultStatus;
   activeTaskId: string | null;
   activeTaskIds?: string[];
+  pendingHostActions?: number;
+}
+
+export type HostActionStatus = 'pending' | 'done' | 'dismissed';
+export type HostActionPriority = 'low' | 'normal' | 'high' | 'critical';
+
+export interface HostActionRecord {
+  id: string;
+  dedupeKey: string | null;
+  sessionId: string | null;
+  taskId: string | null;
+  project: string;
+  category: string;
+  title: string;
+  reason: string;
+  instructions: string;
+  command: string | null;
+  priority: HostActionPriority;
+  status: HostActionStatus;
+  resolutionNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
 }
 
 export type FileKind = 'directory' | 'code' | 'image' | 'audio' | 'video' | 'text' | 'binary';
@@ -332,17 +355,56 @@ export class DaemonApiClient {
     });
   }
 
+  listHostActions(status?: HostActionStatus | 'all'): Promise<{ actions: HostActionRecord[]; pendingCount: number }> {
+    const q = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request(`/api/host-actions${q}`);
+  }
+
+  recordHostAction(input: {
+    title: string;
+    reason: string;
+    instructions: string;
+    command?: string | null;
+    project?: string;
+    category?: string;
+    priority?: HostActionPriority;
+    dedupeKey?: string | null;
+  }): Promise<{ action: HostActionRecord; pendingCount: number }> {
+    return this.request('/api/host-actions', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+  }
+
+  updateHostAction(
+    id: string,
+    patch: { status?: HostActionStatus; resolutionNote?: string | null }
+  ): Promise<{ action: HostActionRecord; pendingCount: number }> {
+    return this.request(`/api/host-actions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch)
+    });
+  }
+
+  deleteHostAction(id: string): Promise<{ deleted: string; pendingCount: number }> {
+    return this.request(`/api/host-actions/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    });
+  }
+
   subscribeEvents(handlers: {
     onSnapshot?: (data: {
       projects?: ProjectRecord[];
       sessions?: SessionRecord[];
       tasks: TaskRecord[];
+      hostActions?: HostActionRecord[];
       vault: VaultStatus;
       activeTaskId: string | null;
       activeTaskIds?: string[];
     }) => void;
     onQueueUpdated?: (data: { tasks: TaskRecord[] }) => void;
     onSessionsUpdated?: (data: { projects: ProjectRecord[]; sessions: SessionRecord[] }) => void;
+    onHostActionsUpdated?: (data: { actions: HostActionRecord[]; pendingCount: number }) => void;
     onTaskEvent?: (data: { taskId: string; event: TaskEventRecord }) => void;
     onVaultStatus?: (data: VaultStatus) => void;
     onConnectionChange?: (connected: boolean) => void;
@@ -364,6 +426,9 @@ export class DaemonApiClient {
     });
     es.addEventListener('sessions_updated', (e) => {
       handlers.onSessionsUpdated?.(JSON.parse((e as MessageEvent).data));
+    });
+    es.addEventListener('host_actions_updated', (e) => {
+      handlers.onHostActionsUpdated?.(JSON.parse((e as MessageEvent).data));
     });
     es.addEventListener('task_event', (e) => {
       handlers.onTaskEvent?.(JSON.parse((e as MessageEvent).data));

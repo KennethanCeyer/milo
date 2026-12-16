@@ -1,0 +1,147 @@
+import { useState } from 'react';
+import { BottomSheet, EmptyState, SegmentedControl, StatusBadge } from 'wrapup';
+import type { HostActionRecord, HostActionStatus } from '../api/client';
+import { pulse } from '../utils/haptics';
+
+interface HostActionsSheetProps {
+  open: boolean;
+  actions: HostActionRecord[];
+  onClose: () => void;
+  onUpdateStatus: (id: string, status: HostActionStatus) => Promise<void>;
+  onCopyCommand: (command: string) => void;
+}
+
+func priorityTone(priority: HostActionRecord['priority']): 'failed' | 'running' | 'neutral' {
+  if (priority === 'critical' || priority === 'high') return 'failed';
+  if (priority === 'normal') return 'running';
+  return 'neutral';
+}
+
+export func HostActionsSheet({
+  open,
+  actions,
+  onClose,
+  onUpdateStatus,
+  onCopyCommand
+}: HostActionsSheetProps) {
+  const [filter, setFilter] = useState<'pending' | 'all'>('pending');
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const visible = filter === 'pending' ? actions.filter((a) => a.status === 'pending') : actions;
+  const pendingCount = actions.filter((a) => a.status === 'pending').length;
+
+  const handleStatus = async (id: string, status: HostActionStatus) => {
+    setBusyId(id);
+    try {
+      await onUpdateStatus(id, status);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title={`Host Actions (${pendingCount})`}
+      ariaLabel="External host operator actions"
+      closeLabel="Close"
+      testId="host-actions-sheet"
+    >
+      <div className="field-group">
+        <SegmentedControl
+          ariaLabel="Filter host actions"
+          value={filter}
+          onChange={(next) => setFilter(next === 'all' ? 'all' : 'pending')}
+          onTapFeedback={() => pulse('step')}
+          options={[
+            { value: 'pending', label: `Pending (${pendingCount})` },
+            { value: 'all', label: `All (${actions.length})` }
+          ]}
+        />
+      </div>
+
+      {visible.length === 0 ? (
+        <EmptyState
+          icon="ri-checkbox-circle-line"
+          title={filter === 'pending' ? 'No pending host actions' : 'No host actions recorded'}
+          subtitle="Sandbox-external operator tasks will appear here automatically."
+          testId="host-actions-empty"
+        />
+      ) : (
+        <div className="host-action-list" data-testid="host-action-list">
+          {visible.map((item) => (
+            <article key={item.id} className="host-action-card" data-testid={`host-action-${item.id}`}>
+              <div className="host-action-head">
+                <div className="host-action-meta">
+                  <StatusBadge
+                    tone={item.status === 'done' ? 'completed' : item.status === 'dismissed' ? 'neutral' : priorityTone(item.priority)}
+                    label={item.status === 'pending' ? item.priority : item.status}
+                  />
+                  {item.project ? <span className="mono host-action-tag">{item.project}</span> : null}
+                  <span className="mono host-action-tag">{item.category}</span>
+                </div>
+                <span className="mono host-action-id">{item.id}</span>
+              </div>
+
+              <h3 className="host-action-title">{item.title}</h3>
+              <p className="host-action-reason">{item.reason}</p>
+              <p className="host-action-instructions">{item.instructions}</p>
+
+              {item.command ? (
+                <div className="host-action-cmd-wrap">
+                  <pre className="mono host-action-cmd"><code>{item.command}</code></pre>
+                  <button
+                    type="button"
+                    className="secondary-btn host-action-copy"
+                    onClick={() => onCopyCommand(item.command!)}
+                  >
+                    <i className="ri-file-copy-line" aria-hidden="true" />
+                    <span>Copy command</span>
+                  </button>
+                </div>
+              ) : null}
+
+              <div className="host-action-footer">
+                {item.status === 'pending' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleStatus(item.id, 'done')}
+                    >
+                      <i className="ri-check-line" aria-hidden="true" />
+                      <span>Mark Done</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleStatus(item.id, 'dismissed')}
+                    >
+                      <i className="ri-close-line" aria-hidden="true" />
+                      <span>Dismiss</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    disabled={busyId === item.id}
+                    onClick={() => void handleStatus(item.id, 'pending')}
+                  >
+                    <i className="ri-refresh-line" aria-hidden="true" />
+                    <span>Reopen</span>
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </BottomSheet>
+  );
+}

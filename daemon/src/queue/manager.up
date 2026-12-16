@@ -108,6 +108,13 @@ export class QueueManager extends EventEmitter {
     this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
   }
 
+  notifyHostActionsChanged(): void {
+    this.broadcast('host_actions_updated', {
+      actions: this.db.listHostActions({ limit: 200 }),
+      pendingCount: this.db.countPendingHostActions()
+    });
+  }
+
   getTaskDetail(id: string): TaskDetail | null {
     return this.db.getTaskDetail(id);
   }
@@ -255,6 +262,11 @@ export class QueueManager extends EventEmitter {
         liveSearch: task.liveSearch,
         attachments: task.attachments,
         projectDirectory: session?.projectDirectory,
+        projectName: session?.projectName,
+        sessionId: task.sessionId,
+        taskId: task.id,
+        db: this.db,
+        onHostActionsChanged: () => this.notifyHostActionsChanged(),
         priorTurns,
         signal: controller.signal,
         callbacks: {

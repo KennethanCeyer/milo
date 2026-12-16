@@ -1,6 +1,7 @@
 import type { QueueManager } from '../queue/manager.js';
 import type { WorkspaceManager } from '../files/workspace.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
+import type { DaemonDatabase } from '../db/database.js';
 import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
 
 export interface JsonRpcRequest {
@@ -172,6 +173,50 @@ export const MCP_TOOLS = [
         forceNativeRebuild: { type: 'boolean', description: 'Force rebuilding Tier 1/2 Rust base binaries even when cached (default false)' }
       }
     }
+  },
+  {
+    name: 'host_actions_list',
+    description: 'List external host/operator actions stored in Milo SQLite host_actions table (pending by default).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', description: 'Filter by status: pending (default), done, dismissed, or all' },
+        project: { type: 'string', description: 'Optional project name filter' },
+        category: { type: 'string', description: 'Optional category filter' },
+        limit: { type: 'number', description: 'Maximum actions to return (default 100)' }
+      }
+    }
+  },
+  {
+    name: 'host_actions_record',
+    description: 'Create or upsert an external host/operator action in Milo SQLite host_actions table.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Short action title' },
+        reason: { type: 'string', description: 'Why external host intervention is needed' },
+        instructions: { type: 'string', description: 'Step-by-step operator instructions' },
+        command: { type: 'string', description: 'Optional copy-pasteable shell command' },
+        project: { type: 'string', description: 'Optional repository or project name' },
+        category: { type: 'string', description: 'Category tag (gcp-iam, cloudflare, deploy, workstation, hardware, security, ops)' },
+        priority: { type: 'string', description: 'Priority: low, normal, high, or critical' },
+        dedupeKey: { type: 'string', description: 'Stable slug to avoid duplicate entries' }
+      },
+      required: ['title', 'reason', 'instructions']
+    }
+  },
+  {
+    name: 'host_actions_update',
+    description: 'Update status (pending, done, dismissed) and optional resolution note for a host action.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Host action ID (hst_...)' },
+        status: { type: 'string', description: 'New status: pending, done, or dismissed' },
+        resolutionNote: { type: 'string', description: 'Optional resolution note' }
+      },
+      required: ['id', 'status']
+    }
   }
 ];
 
@@ -179,16 +224,19 @@ export class McpHandler {
   private queue: QueueManager;
   private workspace: WorkspaceManager;
   private vault: RuntimeKeyVault;
+  private db?: DaemonDatabase;
   private startedAt: string;
 
   constructor(deps: {
     queue: QueueManager;
     workspace: WorkspaceManager;
     vault: RuntimeKeyVault;
+    db?: DaemonDatabase;
   }) {
     this.queue = deps.queue;
     this.workspace = deps.workspace;
     this.vault = deps.vault;
+    this.db = deps.db;
     this.startedAt = new Date().toISOString();
   }
 
@@ -347,6 +395,46 @@ export class McpHandler {
           deployToInternal: args.deployToInternal === true,
           forceNativeRebuild: args.forceNativeRebuild === true
         });
+      }
+      case 'host_actions_list': {
+        if (!this.db) throw new Error('Host actions database is unavailable');
+        const statusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'pending';
+        return {
+          actions: this.db.listHostActions({
+            status: statusRaw,
+            project: typeof args.project === 'string' ? args.project : undefined,
+            category: typeof args.category === 'string' ? args.category : undefined,
+            limit: typeof args.limit === 'number' ? args.limit : 100
+          }),
+          pendingCount: this.db.countPendingHostActions()
+        };
+      }
+      case 'host_actions_record': {
+        if (!this.db) throw new Error('Host actions database is unavailable');
+        const action = this.db.upsertHostAction({
+          title: String(args.title ?? ''),
+          reason: String(args.reason ?? ''),
+          instructions: String(args.instructions ?? ''),
+          command: typeof args.command === 'string' ? args.command : null,
+          project: typeof args.project === 'string' ? args.project : '',
+          category: typeof args.category === 'string' ? args.category : 'ops',
+          priority: typeof args.priority === 'string' ? args.priority : 'normal',
+          dedupeKey: typeof args.dedupeKey === 'string' ? args.dedupeKey : null
+        });
+        this.queue.notifyHostActionsChanged();
+        return { action, pendingCount: this.db.countPendingHostActions() };
+      }
+      case 'host_actions_update': {
+        if (!this.db) throw new Error('Host actions database is unavailable');
+        const id = String(args.id ?? '').trim();
+        if (!id) throw new Error('id is required');
+        const updated = this.db.updateHostAction(id, {
+          status: String(args.status ?? 'done'),
+          resolutionNote: typeof args.resolutionNote === 'string' ? args.resolutionNote : undefined
+        });
+        if (!updated) throw new Error('Host action not found');
+        this.queue.notifyHostActionsChanged();
+        return { action: updated, pendingCount: this.db.countPendingHostActions() };
       }
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

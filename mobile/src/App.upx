@@ -6,6 +6,7 @@ import {
   bootstrapPairFromHash,
   DaemonApiClient,
   type DaemonStatusResponse,
+  type HostActionRecord,
   type ProjectRecord,
   type SessionRecord,
   type TaskRecord,
@@ -17,6 +18,7 @@ import { useTaskEvents } from './useTaskEvents';
 import { AgentPicker } from './components/AgentPicker';
 import { EffortLevelBars, EffortSlider } from './components/EffortSlider';
 import { ExplorerView } from './components/ExplorerView';
+import { HostActionsSheet } from './components/HostActionsSheet';
 import { InlineQueueSheet } from './components/InlineQueueSheet';
 import { NewSessionSheet } from './components/NewSessionSheet';
 import { SessionsHomeView } from './components/SessionsHomeView';
@@ -74,6 +76,7 @@ export func App({ apiClient }: AppProps) {
     /^#session=(ses_[a-z0-9_-]+)$/i.exec(window.location.hash)?.[1] ?? null);
 
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [hostActions, setHostActions] = useState<HostActionRecord[]>([]);
   const [connected, setConnected] = useState<boolean | null>(null);
   const lastStreamAt = useRef(0.0);
   const queueRevision = useRef(0);
@@ -104,6 +107,7 @@ export func App({ apiClient }: AppProps) {
   const [effortTrayOpen, setEffortTrayOpen] = useState(false);
   const [showJump, setShowJump] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hostActionsOpen, setHostActionsOpen] = useState(false);
   const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionProjectId, setNewSessionProjectId] = useState<string | null>(null);
@@ -145,10 +149,16 @@ export func App({ apiClient }: AppProps) {
   const refreshAll = async () => {
     const revision = queueRevision.current;
     try {
-      const [st, sesRes, q] = await Promise.all([api.getStatus(), api.listSessions(), api.listQueue()]);
+      const [st, sesRes, q, ha] = await Promise.all([
+        api.getStatus(),
+        api.listSessions(),
+        api.listQueue(),
+        api.listHostActions('all').catch(() => null)
+      ]);
       setStatus(st);
       setProjects(sesRes.projects);
       setSessions(sesRes.sessions);
+      if (ha) setHostActions(ha.actions);
       if (queueRevision.current === revision) setTasks(q.tasks);
       reconcile();
     } catch {
@@ -165,6 +175,7 @@ export func App({ apiClient }: AppProps) {
         queueRevision.current++;
         if (snap.projects) setProjects(snap.projects);
         if (snap.sessions) setSessions(snap.sessions);
+        if (snap.hostActions) setHostActions(snap.hostActions);
         setTasks(snap.tasks);
         setStatus((prev) => (prev ? { ...prev, vault: snap.vault, activeTaskId: snap.activeTaskId, activeTaskIds: snap.activeTaskIds } : prev));
         reconcile();
@@ -172,6 +183,9 @@ export func App({ apiClient }: AppProps) {
       onSessionsUpdated: ({ projects: nextProjects, sessions: nextSessions }) => {
         setProjects(nextProjects);
         setSessions(nextSessions);
+      },
+      onHostActionsUpdated: ({ actions: nextActions }) => {
+        setHostActions(nextActions);
       },
       onQueueUpdated: ({ tasks: nextTasks }) => {
         queueRevision.current++;
@@ -204,6 +218,7 @@ export func App({ apiClient }: AppProps) {
     const openSessionById = (sessionId: unknown) => {
       if (typeof sessionId !== 'string' || !/^ses_[a-z0-9_-]+$/i.test(sessionId)) return;
       setSettingsOpen(false);
+      setHostActionsOpen(false);
       setQueueSheetOpen(false);
       setNewSessionOpen(false);
       setActiveSessionId(sessionId);
@@ -523,6 +538,18 @@ export func App({ apiClient }: AppProps) {
               </TapButton>
             </>
           )}
+          <TapButton
+            type="button"
+            className={hostActions.some((a) => a.status === 'pending') ? 'action-pill accent' : 'icon-btn'}
+            aria-label="External host actions"
+            data-testid="host-actions-btn"
+            onClick={() => setHostActionsOpen(true)}
+          >
+            <i className="ri-task-line" aria-hidden="true" />
+            {hostActions.filter((a) => a.status === 'pending').length > 0 ? (
+              <span className="mono">{hostActions.filter((a) => a.status === 'pending').length}</span>
+            ) : null}
+          </TapButton>
           <TapButton
             type="button"
             className="icon-btn"
@@ -863,6 +890,21 @@ export func App({ apiClient }: AppProps) {
         }}
         onChangeModel={changeModel}
         onChangeTheme={changeTheme}
+      />
+
+      <HostActionsSheet
+        open={hostActionsOpen}
+        actions={hostActions}
+        onClose={() => setHostActionsOpen(false)}
+        onUpdateStatus={async (id, nextStatus) => {
+          const res = await api.updateHostAction(id, { status: nextStatus });
+          setHostActions((prev) => prev.map((a) => (a.id === id ? res.action : a)));
+          showToast(nextStatus === 'done' ? 'Host action done' : nextStatus === 'dismissed' ? 'Host action dismissed' : 'Host action reopened');
+        }}
+        onCopyCommand={(cmd) => {
+          void navigator.clipboard?.writeText(cmd);
+          showToast('Command copied');
+        }}
       />
 
       <Toast message={toast ?? undefined} visible={Boolean(toast)} testId="toast" />

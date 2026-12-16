@@ -27,6 +27,14 @@ async func main(): Promise<void> {
   const vault = RuntimeKeyVault.fromFile(vaultPath);
   const db = new DaemonDatabase(dbPath);
   const workspace = new WorkspaceManager(workspaceDir);
+  try {
+    const imported = db.importHostActionsFromFile(path.join(workspaceDir, '.milo', 'host-actions-seed.json'));
+    if (imported > 0) {
+      console.log(JSON.stringify({ msg: 'Imported host actions seed', imported }));
+    }
+  } catch (err) {
+    console.warn('Host actions seed import skipped:', err instanceof Error ? err.message : String(err));
+  }
   const jobs = new BackgroundJobManager(jobsDir);
   const runner = new AgentRunner({ workspace, jobs });
   const queue = new QueueManager({

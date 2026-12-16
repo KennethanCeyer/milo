@@ -5,6 +5,7 @@ import path from 'node:path';
 import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
 import type { WorkspaceManager } from '../files/workspace.js';
 import type { CodexCredential } from '../crypto/vault.js';
+import type { DaemonDatabase } from '../db/database.js';
 import { geminiThinking, isCodex } from './models.js';
 import { loadAttachments, saveGeneratedImage, type Attachment } from '../files/attachments.js';
 import { runCodex } from './codex.js';
@@ -208,14 +209,59 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       },
       required: ['repoPath', 'branch', 'title', 'body']
     }
+  },
+  {
+    name: 'record_host_action',
+    description: 'Record or update an external host/operator action in the internal host_actions SQLite table whenever a task requires action outside the Milo sandbox (GCP IAM/WIF, Cloudflare DNS/SSL, local workstation deploy, hardware setup, external admin console).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Short action title for the operator' },
+        reason: { type: Type.STRING, description: 'Why this cannot be completed inside the sandbox' },
+        instructions: { type: Type.STRING, description: 'Clear step-by-step instructions for the external host operator' },
+        command: { type: Type.STRING, description: 'Optional copy-pasteable shell command to execute on the host' },
+        project: { type: Type.STRING, description: 'Optional repository or project name (defaults to active project)' },
+        category: { type: Type.STRING, description: 'Category tag: gcp-iam, cloudflare, deploy, workstation, hardware, security, or ops' },
+        priority: { type: Type.STRING, description: 'Priority level: low, normal, high, or critical' },
+        dedupeKey: { type: Type.STRING, description: 'Stable slug to avoid duplicate rows when recording the same action again' }
+      },
+      required: ['title', 'reason', 'instructions']
+    }
+  },
+  {
+    name: 'list_host_actions',
+    description: 'List recorded external host/operator actions from the internal host_actions SQLite table.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: { type: Type.STRING, description: 'Filter by status: pending (default), done, dismissed, or all' },
+        project: { type: Type.STRING, description: 'Optional project filter' },
+        category: { type: Type.STRING, description: 'Optional category filter' },
+        limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 100)' }
+      }
+    }
+  },
+  {
+    name: 'update_host_action',
+    description: 'Update the status (pending, done, dismissed) and optional resolution note of an existing host action.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        id: { type: Type.STRING, description: 'Host action ID (hst_...)' },
+        status: { type: Type.STRING, description: 'New status: pending, done, or dismissed' },
+        resolutionNote: { type: Type.STRING, description: 'Optional note explaining how or why it was resolved' }
+      },
+      required: ['id', 'status']
+    }
   }
 ];
 
 export const DEFAULT_SYSTEM_INSTRUCTION = `You are Milo, a personal AI agent running 24/7 inside a secure workspace.
-You have tools to list, read, write, edit, delete, search files, run shell commands (run_command), manage detached long-running background processes (start_background_job, check_background_job, stop_background_job, list_background_jobs, wait_seconds), pull git repositories (git_pull), and push branches / open GitHub pull requests (git_create_pr).
+You have tools to list, read, write, edit, delete, search files, run shell commands (run_command), manage detached long-running background processes (start_background_job, check_background_job, stop_background_job, list_background_jobs, wait_seconds), pull git repositories (git_pull), push branches / open GitHub pull requests (git_create_pr), and manage the external host operator queue (record_host_action, list_host_actions, update_host_action).
 User repositories are cloned under repos/ (e.g. repos/up and repos/dst-mods/<mod-name>).
 For long-running commands (builds, tests, servers, training, benchmarks taking more than ~2 minutes), use start_background_job, choose a sensible check interval with wait_seconds, inspect output with check_background_job, share brief progress updates with the user, and stop/restart if stalled or failing.
 Never delete or modify live daemon runtime files outside the workspace (such as /var/lib/agy-daemon/mobile-dist, daemon.sqlite, or vault.json).
+Whenever any required step cannot be performed inside the sandbox (GCP IAM/WIF bindings, Cloudflare DNS/SSL, local workstation deploy, hardware setup, external admin dashboards), ALWAYS record it using record_host_action with a stable dedupeKey, clear reason, instructions, and copy-pasteable command; when you verify a previously pending host action is complete, mark it done with update_host_action.
 Whenever you mention or modify a file in your response, format it as a clickable workspace markdown link like [filename.ext](workspace://relative/path/filename.ext) so the mobile app opens it directly in the Explorer Viewer.
 Always give brief progress updates during multi-step work and end every task with a clear final summary of what succeeded, failed, or remains.`;
 
@@ -645,6 +691,11 @@ export interface AgentRunCallbacks {
 
 export interface ToolExecutionContext {
   jobs?: BackgroundJobManager;
+  db?: DaemonDatabase;
+  sessionId?: string | null;
+  taskId?: string;
+  projectName?: string;
+  onHostActionsChanged?: () => void;
   signal?: AbortSignal;
   hasPendingSteerings?: () => boolean;
 }
@@ -839,6 +890,46 @@ export async func executeWorkspaceTool(
           stderr: res.stderr.slice(-4000)
         };
       }
+      case 'record_host_action': {
+        if (!ctx?.db) return { ok: false, error: 'Host actions database is unavailable' };
+        const action = ctx.db.upsertHostAction({
+          title: String(args.title ?? ''),
+          reason: String(args.reason ?? ''),
+          instructions: String(args.instructions ?? ''),
+          command: typeof args.command === 'string' ? args.command : null,
+          project: typeof args.project === 'string' && args.project.trim() ? args.project.trim() : (ctx.projectName ?? ''),
+          category: typeof args.category === 'string' ? args.category : 'ops',
+          priority: typeof args.priority === 'string' ? args.priority : 'normal',
+          dedupeKey: typeof args.dedupeKey === 'string' ? args.dedupeKey : null,
+          sessionId: ctx.sessionId ?? null,
+          taskId: ctx.taskId ?? null
+        });
+        ctx.onHostActionsChanged?.();
+        return { ok: true, action, pendingCount: ctx.db.countPendingHostActions() };
+      }
+      case 'list_host_actions': {
+        if (!ctx?.db) return { ok: false, error: 'Host actions database is unavailable' };
+        const statusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'pending';
+        const actions = ctx.db.listHostActions({
+          status: statusRaw,
+          project: typeof args.project === 'string' ? args.project : undefined,
+          category: typeof args.category === 'string' ? args.category : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : 100
+        });
+        return { ok: true, actions, pendingCount: ctx.db.countPendingHostActions() };
+      }
+      case 'update_host_action': {
+        if (!ctx?.db) return { ok: false, error: 'Host actions database is unavailable' };
+        const id = String(args.id ?? '').trim();
+        if (!id) return { ok: false, error: 'id is required' };
+        const updated = ctx.db.updateHostAction(id, {
+          status: String(args.status ?? 'done'),
+          resolutionNote: typeof args.resolutionNote === 'string' ? args.resolutionNote : undefined
+        });
+        if (!updated) return { ok: false, error: `Host action not found: ${id}` };
+        ctx.onHostActionsChanged?.();
+        return { ok: true, action: updated, pendingCount: ctx.db.countPendingHostActions() };
+      }
       default:
         return { ok: false, error: `Unknown tool: ${name}` };
     }
@@ -979,6 +1070,11 @@ export class AgentRunner {
     effort?: string;
     liveSearch?: boolean;
     projectDirectory?: string;
+    projectName?: string;
+    sessionId?: string | null;
+    taskId?: string;
+    db?: DaemonDatabase;
+    onHostActionsChanged?: () => void;
     priorTurns?: Array<{ prompt: string; answer: string }>;
     signal: AbortSignal;
     callbacks: AgentRunCallbacks;
@@ -1081,6 +1177,11 @@ export class AgentRunner {
             params.callbacks.onFileRef,
             {
               jobs: this.jobs,
+              db: params.db,
+              sessionId: params.sessionId,
+              taskId: params.taskId,
+              projectName: params.projectName,
+              onHostActionsChanged: params.onHostActionsChanged,
               signal: params.signal,
               hasPendingSteerings: params.callbacks.hasPendingSteerings
             }

@@ -75,6 +75,76 @@ export interface TaskDetail extends TaskRecord {
   steerings: SteeringRecord[];
 }
 
+export type HostActionStatus = 'pending' | 'done' | 'dismissed';
+export type HostActionPriority = 'low' | 'normal' | 'high' | 'critical';
+
+export interface HostActionRecord {
+  id: string;
+  dedupeKey: string | null;
+  sessionId: string | null;
+  taskId: string | null;
+  project: string;
+  category: string;
+  title: string;
+  reason: string;
+  instructions: string;
+  command: string | null;
+  priority: HostActionPriority;
+  status: HostActionStatus;
+  resolutionNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+}
+
+export interface UpsertHostActionInput {
+  dedupeKey?: string | null;
+  sessionId?: string | null;
+  taskId?: string | null;
+  project?: string;
+  category?: string;
+  title: string;
+  reason: string;
+  instructions: string;
+  command?: string | null;
+  priority?: string;
+}
+
+export interface HostActionFilter {
+  status?: string;
+  project?: string;
+  category?: string;
+  limit?: number;
+}
+
+export interface UpdateHostActionPatch {
+  status?: string;
+  resolutionNote?: string | null;
+  title?: string;
+  reason?: string;
+  instructions?: string;
+  command?: string | null;
+  priority?: string;
+  category?: string;
+  project?: string;
+}
+
+func normalizeHostActionPriority(raw?: string): HostActionPriority {
+  const clean = (raw ?? 'normal').trim().toLowerCase();
+  if (clean === 'critical') return 'critical';
+  if (clean === 'high') return 'high';
+  if (clean === 'low') return 'low';
+  return 'normal';
+}
+
+func normalizeHostActionStatus(raw?: string): HostActionStatus {
+  const clean = (raw ?? 'pending').trim().toLowerCase();
+  if (clean === 'pending') return 'pending';
+  if (clean === 'done') return 'done';
+  if (clean === 'dismissed') return 'dismissed';
+  throw new Error(`Invalid host action status: ${raw ?? ''}`);
+}
+
 export class DaemonDatabase {
   private db: DatabaseSync;
 
@@ -152,6 +222,27 @@ export class DaemonDatabase {
         detail TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS host_actions (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT UNIQUE,
+        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+        project TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'ops',
+        title TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        command TEXT,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        status TEXT NOT NULL DEFAULT 'pending',
+        resolution_note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_host_actions_status ON host_actions(status, priority, updated_at);
     `);
 
     # Safe migration for existing databases created before session_id existed
@@ -581,6 +672,219 @@ export class DaemonDatabase {
       detail: String(r.detail),
       createdAt: String(r.created_at)
     }));
+  }
+
+  # ---- Host Actions (external operator queue) ----
+
+  private resolveExistingSessionId(sessionId?: string | null): string | null {
+    const clean = (sessionId ?? '').trim();
+    if (!clean) return null;
+    const row = this.db.prepare(`SELECT id FROM sessions WHERE id = ?`).get(clean) as { id?: string } | undefined;
+    return row?.id ? String(row.id) : null;
+  }
+
+  private resolveExistingTaskId(taskId?: string | null): string | null {
+    const clean = (taskId ?? '').trim();
+    if (!clean) return null;
+    const row = this.db.prepare(`SELECT id FROM tasks WHERE id = ?`).get(clean) as { id?: string } | undefined;
+    return row?.id ? String(row.id) : null;
+  }
+
+  upsertHostAction(input: UpsertHostActionInput): HostActionRecord {
+    const title = input.title.trim();
+    const reason = input.reason.trim();
+    const instructions = input.instructions.trim();
+    if (!title) throw new Error('Host action title cannot be empty');
+    if (!reason) throw new Error('Host action reason cannot be empty');
+    if (!instructions) throw new Error('Host action instructions cannot be empty');
+
+    const dedupeKey = input.dedupeKey ? input.dedupeKey.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-') : null;
+    const project = (input.project ?? '').trim();
+    const category = (input.category ?? 'ops').trim().toLowerCase() || 'ops';
+    const command = input.command && input.command.trim() ? input.command.trim() : null;
+    const priority = normalizeHostActionPriority(input.priority);
+    const sessionId = this.resolveExistingSessionId(input.sessionId);
+    const taskId = this.resolveExistingTaskId(input.taskId);
+    const now = new Date().toISOString();
+
+    if (dedupeKey) {
+      const existing = this.getHostActionByDedupeKey(dedupeKey);
+      if (existing) {
+        this.db
+          .prepare(`
+            UPDATE host_actions
+            SET session_id = COALESCE(?, session_id),
+                task_id = COALESCE(?, task_id),
+                project = ?,
+                category = ?,
+                title = ?,
+                reason = ?,
+                instructions = ?,
+                command = ?,
+                priority = ?,
+                status = 'pending',
+                resolution_note = NULL,
+                resolved_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+          `)
+          .run(sessionId, taskId, project, category, title, reason, instructions, command, priority, now, existing.id);
+        return this.getHostAction(existing.id)!;
+      }
+    }
+
+    const id = `hst_${crypto.randomBytes(6).toString('hex')}`;
+    this.db
+      .prepare(`
+        INSERT INTO host_actions (
+          id, dedupe_key, session_id, task_id, project, category, title, reason, instructions,
+          command, priority, status, resolution_note, created_at, updated_at, resolved_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL)
+      `)
+      .run(id, dedupeKey, sessionId, taskId, project, category, title, reason, instructions, command, priority, now, now);
+    return this.getHostAction(id)!;
+  }
+
+  getHostAction(id: string): HostActionRecord | null {
+    const row = this.db.prepare(`SELECT * FROM host_actions WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapHostAction(row) : null;
+  }
+
+  getHostActionByDedupeKey(dedupeKey: string): HostActionRecord | null {
+    const row = this.db.prepare(`SELECT * FROM host_actions WHERE dedupe_key = ?`).get(dedupeKey) as Record<string, unknown> | undefined;
+    return row ? this.mapHostAction(row) : null;
+  }
+
+  listHostActions(filter?: HostActionFilter): HostActionRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.status && filter.status !== 'all') {
+      clauses.push(`status = ?`);
+      params.push(String(normalizeHostActionStatus(filter.status)));
+    }
+    if (filter?.project && filter.project.trim()) {
+      clauses.push(`project = ?`);
+      params.push(filter.project.trim());
+    }
+    if (filter?.category && filter.category.trim()) {
+      clauses.push(`category = ?`);
+      params.push(filter.category.trim().toLowerCase());
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
+      ? Math.max(1.0, Math.min(500.0, Math.trunc(filter.limit)))
+      : 200.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM host_actions
+        ${where}
+        ORDER BY
+          CASE status WHEN 'pending' THEN 0 WHEN 'done' THEN 1 ELSE 2 END ASC,
+          CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+          updated_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHostAction(r));
+  }
+
+  updateHostAction(id: string, patch: UpdateHostActionPatch): HostActionRecord | null {
+    const existing = this.getHostAction(id);
+    if (!existing) return null;
+
+    const status = patch.status !== undefined ? normalizeHostActionStatus(patch.status) : existing.status;
+    const now = new Date().toISOString();
+    const resolvedAt = status === 'pending' ? null : (existing.resolvedAt ?? now);
+    const resolutionNote =
+      patch.resolutionNote !== undefined
+        ? (patch.resolutionNote && patch.resolutionNote.trim() ? patch.resolutionNote.trim() : null)
+        : (status === 'pending' ? null : existing.resolutionNote);
+    const title = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
+    const reason = patch.reason !== undefined ? patch.reason.trim() || existing.reason : existing.reason;
+    const instructions = patch.instructions !== undefined ? patch.instructions.trim() || existing.instructions : existing.instructions;
+    const command =
+      patch.command !== undefined
+        ? (patch.command && patch.command.trim() ? patch.command.trim() : null)
+        : existing.command;
+    const priority = patch.priority !== undefined ? normalizeHostActionPriority(patch.priority) : existing.priority;
+    const category = patch.category !== undefined ? (patch.category.trim().toLowerCase() || existing.category) : existing.category;
+    const project = patch.project !== undefined ? patch.project.trim() : existing.project;
+
+    this.db
+      .prepare(`
+        UPDATE host_actions
+        SET status = ?,
+            resolution_note = ?,
+            resolved_at = ?,
+            title = ?,
+            reason = ?,
+            instructions = ?,
+            command = ?,
+            priority = ?,
+            category = ?,
+            project = ?,
+            updated_at = ?
+        WHERE id = ?
+      `)
+      .run(status, resolutionNote, resolvedAt, title, reason, instructions, command, priority, category, project, now, id);
+    return this.getHostAction(id);
+  }
+
+  deleteHostAction(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM host_actions WHERE id = ?`).run(id);
+    return Number(info.changes) > 0.0;
+  }
+
+  countPendingHostActions(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM host_actions WHERE status = 'pending'`)
+      .get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  importHostActionsFromFile(seedPath: string): int {
+    if (!fs.existsSync(seedPath)) return 0;
+    const raw = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as { actions?: UpsertHostActionInput[] };
+    const items = Array.isArray(raw.actions) ? raw.actions : [];
+    let imported = 0;
+    for (const item of items) {
+      if (!item || typeof item.title !== 'string' || typeof item.reason !== 'string' || typeof item.instructions !== 'string') {
+        continue;
+      }
+      const dedupeKey = item.dedupeKey ? item.dedupeKey.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-') : null;
+      if (dedupeKey && this.getHostActionByDedupeKey(dedupeKey)) {
+        continue;
+      }
+      this.upsertHostAction({ ...item, dedupeKey });
+      imported += 1;
+    }
+    return imported;
+  }
+
+  private mapHostAction(r: Record<string, unknown>): HostActionRecord {
+    return {
+      id: String(r.id),
+      dedupeKey: r.dedupe_key ? String(r.dedupe_key) : null,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      taskId: r.task_id ? String(r.task_id) : null,
+      project: String(r.project ?? ''),
+      category: String(r.category ?? 'ops'),
+      title: String(r.title),
+      reason: String(r.reason),
+      instructions: String(r.instructions),
+      command: r.command ? String(r.command) : null,
+      priority: normalizeHostActionPriority(String(r.priority ?? 'normal')),
+      status: normalizeHostActionStatus(String(r.status ?? 'pending')),
+      resolutionNote: r.resolution_note ? String(r.resolution_note) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : null
+    };
   }
 
   private mapProject(r: Record<string, unknown>): ProjectRecord {

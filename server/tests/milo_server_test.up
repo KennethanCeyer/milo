@@ -273,6 +273,10 @@ test "milo in-process route groups openapi 3.1 schema and auth policy with mock 
     assertEq(app.handle(withMiloAuth(TestRequest("PUT", "/api/files/content"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/files/mkdir"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/files"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/host-actions"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/host-actions"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PATCH", "/api/host-actions/hst_1"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/host-actions/hst_1"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("POST", "/mcp"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
 
     # 405 Method Not Allowed & 404 Not Found

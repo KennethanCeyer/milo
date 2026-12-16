@@ -113,7 +113,8 @@ export class DaemonServer {
     this.mcp = new McpHandler({
       queue: opts.queue,
       workspace: opts.workspace,
-      vault: opts.vault
+      vault: opts.vault,
+      db: opts.db
     });
 
     const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -352,6 +353,7 @@ export class DaemonServer {
           vault: this.opts.vault.getStatus(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
+          pendingHostActions: this.opts.db.countPendingHostActions(),
           clients: this.opts.vault.listClients()
         });
         return;
@@ -391,6 +393,7 @@ export class DaemonServer {
           projects: this.opts.db.listProjects(),
           sessions: this.opts.db.listSessions(),
           tasks: this.opts.queue.listTasks(100),
+          hostActions: this.opts.db.listHostActions({ limit: 200 }),
           vault: this.opts.vault.getStatus(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds()
@@ -676,6 +679,83 @@ export class DaemonServer {
       if (pathname === '/api/audit' && method === 'GET') {
         sendJson(res, 200, { logs: this.opts.db.getAuditLogs(50) });
         return;
+      }
+
+      # Host Actions API (external operator action queue)
+      if (pathname === '/api/host-actions' && method === 'GET') {
+        const statusParam = url.searchParams.get('status') ?? undefined;
+        const projectParam = url.searchParams.get('project') ?? undefined;
+        const categoryParam = url.searchParams.get('category') ?? undefined;
+        const limitParam = url.searchParams.get('limit');
+        const limit = limitParam ? Number(limitParam) : 200;
+        const actions = this.opts.db.listHostActions({
+          status: statusParam ? statusParam : 'all',
+          project: projectParam,
+          category: categoryParam,
+          limit: Number.isFinite(limit) ? limit : 200
+        });
+        sendJson(res, 200, { actions, pendingCount: this.opts.db.countPendingHostActions() });
+        return;
+      }
+
+      if (pathname === '/api/host-actions' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const action = this.opts.db.upsertHostAction({
+          dedupeKey: typeof body.dedupeKey === 'string' ? body.dedupeKey : null,
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
+          taskId: typeof body.taskId === 'string' ? body.taskId : null,
+          project: typeof body.project === 'string' ? body.project : '',
+          category: typeof body.category === 'string' ? body.category : 'ops',
+          title: String(body.title ?? ''),
+          reason: String(body.reason ?? ''),
+          instructions: String(body.instructions ?? ''),
+          command: typeof body.command === 'string' ? body.command : null,
+          priority: typeof body.priority === 'string' ? body.priority : 'normal'
+        });
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_record', `${action.id}:${action.title.slice(0, 60)}`);
+        this.opts.queue.notifyHostActionsChanged();
+        sendJson(res, 201, { action, pendingCount: this.opts.db.countPendingHostActions() });
+        return;
+      }
+
+      const hostActionMatch = /^\/api\/host-actions\/([^/]+)$/.exec(pathname);
+      if (hostActionMatch) {
+        const actionId = decodeURIComponent(hostActionMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const updated = this.opts.db.updateHostAction(actionId, {
+            status: typeof body.status === 'string' ? body.status : undefined,
+            resolutionNote: body.resolutionNote === null
+              ? null
+              : (typeof body.resolutionNote === 'string' ? body.resolutionNote : undefined),
+            title: typeof body.title === 'string' ? body.title : undefined,
+            reason: typeof body.reason === 'string' ? body.reason : undefined,
+            instructions: typeof body.instructions === 'string' ? body.instructions : undefined,
+            command: body.command === null ? null : (typeof body.command === 'string' ? body.command : undefined),
+            priority: typeof body.priority === 'string' ? body.priority : undefined,
+            category: typeof body.category === 'string' ? body.category : undefined,
+            project: typeof body.project === 'string' ? body.project : undefined
+          });
+          if (!updated) {
+            sendJson(res, 404, { error: 'Host action not found' });
+            return;
+          }
+          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_update', `${actionId}:${updated.status}`);
+          this.opts.queue.notifyHostActionsChanged();
+          sendJson(res, 200, { action: updated, pendingCount: this.opts.db.countPendingHostActions() });
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = this.opts.db.deleteHostAction(actionId);
+          if (!deleted) {
+            sendJson(res, 404, { error: 'Host action not found' });
+            return;
+          }
+          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_delete', actionId);
+          this.opts.queue.notifyHostActionsChanged();
+          sendJson(res, 200, { deleted: actionId, pendingCount: this.opts.db.countPendingHostActions() });
+          return;
+        }
       }
 
       # Static Mobile App Serving (behind mTLS!)
