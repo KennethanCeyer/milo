@@ -85,4 +85,15 @@ describe('Mobile CSS & layout regression guards (no badge wrapping, no stretched
     expect(tag!.className).toContain('wu-status-tag');
     expect(tag!.className).toContain('mono');
   });
+
+  it('prevents top-bar, usage dimension bar, and federation summary header from overflowing on 320px-390px screens', () => {
+    expect(css).toMatch(/@media\s*\(max-width:\s*360px\)\s*\{[\s\S]*?\.top-bar\s+\.icon-btn[\s\S]*?width:\s*29px/);
+    expect(css).toMatch(/@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?\.usage-dimension-bar\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    const fedHeadBlock = /\.federation-summary-head\s*\{([\s\S]*?)\}/.exec(css);
+    expect(fedHeadBlock).not.toBeNull();
+    expect(fedHeadBlock![1]).toContain('flex-wrap: wrap');
+    const fedMetricsBlock = /\.federation-summary-metrics\s*\{([\s\S]*?)\}/.exec(css);
+    expect(fedMetricsBlock).not.toBeNull();
+    expect(fedMetricsBlock![1]).toContain('flex-wrap: wrap');
+  });
 });

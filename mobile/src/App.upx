@@ -321,7 +321,7 @@ export func App({ apiClient }: AppProps) {
         setTasks(snap.tasks);
         setStatus((prev) => (prev ? {
           ...prev,
-          vault: snap.vault,
+          vault: snap.vault ?? prev.vault,
           concurrency: snap.concurrency ?? prev.concurrency,
           federation: snap.federation ?? prev.federation,
           activeTaskId: snap.activeTaskId,
@@ -1324,7 +1324,7 @@ export func App({ apiClient }: AppProps) {
         open={vaultModalOpen}
         onClose={() => setVaultModalOpen(false)}
         api={api}
-        hasPassphrase={Boolean(status?.vault.hasPassphrase ?? authSession?.vault.hasPassphrase)}
+        hasPassphrase={Boolean(status?.vault?.hasPassphrase ?? authSession?.vault?.hasPassphrase)}
         onUnlocked={(nextVault) => {
           setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev));
           void selection.refresh(true);
