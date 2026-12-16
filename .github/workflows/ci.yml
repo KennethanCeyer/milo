@@ -81,6 +81,7 @@ jobs:
           tar -czf /tmp/milo-release-bundle/milo-update.tar.gz \
             server/dist/milo-server \
             daemon/dist \
+            daemon/package.json \
             mobile/dist \
             infra/gcp/blue-green-reload.sh \
             infra/gcp/deploy-release.sh \

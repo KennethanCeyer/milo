@@ -18,6 +18,8 @@ set -euo pipefail
 #   MILO_GRACEFUL_CHECKPOINT_SWAP (default: 1; use checkpoint-resume + RAM vault handoff when live slot supports it)
 #   MILO_IDLE_SETTLE_SEC          (default: 3; settle wait when running=0 & queued>0)
 #   MILO_SKIP_CHOWN               (default: 0; set to 1 in non-root unit tests)
+#   MILO_SKIP_NPM_INSTALL         (default: 0; set to 1 to skip daemon npm install in unit tests)
+#   MILO_NPM_CMD                  (default: npm; override for testing dependency sync)
 
 if [ "$#" -lt 1 ]; then
   echo "Usage: $0 <archive.tar.gz> [checksum.sha256] [commit-sha]" >&2
@@ -38,6 +40,8 @@ FORCE_RELOAD="${MILO_FORCE_RELOAD:-0}"
 GRACEFUL_CHECKPOINT_SWAP="${MILO_GRACEFUL_CHECKPOINT_SWAP:-1}"
 IDLE_SETTLE_SEC="${MILO_IDLE_SETTLE_SEC:-3}"
 SKIP_CHOWN="${MILO_SKIP_CHOWN:-0}"
+SKIP_NPM_INSTALL="${MILO_SKIP_NPM_INSTALL:-0}"
+NPM_CMD="${MILO_NPM_CMD:-npm}"
 
 log() {
   echo "[milo-deploy-release] $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"
@@ -201,6 +205,9 @@ if [ -d "${OPT_DIR}/daemon/dist" ]; then
   cp -a "${OPT_DIR}/daemon/dist" "${ROLLBACK_DIR}/daemon/dist"
   HAD_DAEMON=1
 fi
+if [ -f "${OPT_DIR}/daemon/package.json" ]; then
+  cp -a "${OPT_DIR}/daemon/package.json" "${ROLLBACK_DIR}/daemon/package.json"
+fi
 if [ -f "${STATIC_DIR}/index.html" ]; then
   cp -a "${STATIC_DIR}/." "${ROLLBACK_DIR}/mobile-dist/"
   HAD_MOBILE=1
@@ -218,6 +225,9 @@ restore_rollback() {
     cp -a "${ROLLBACK_DIR}/daemon/dist" "${OPT_DIR}/daemon/dist.rollback"
     rm -rf "${OPT_DIR}/daemon/dist"
     mv "${OPT_DIR}/daemon/dist.rollback" "${OPT_DIR}/daemon/dist"
+  fi
+  if [ -f "${ROLLBACK_DIR}/daemon/package.json" ]; then
+    cp -a "${ROLLBACK_DIR}/daemon/package.json" "${OPT_DIR}/daemon/package.json"
   fi
   if [ "$HAD_MOBILE" -eq 1 ] && [ -f "${ROLLBACK_DIR}/mobile-dist/index.html" ]; then
     local tmp_mobile="${STATIC_DIR}.rollback.$$"
@@ -242,6 +252,22 @@ rm -rf "${OPT_DIR}/daemon/dist.next"
 cp -a "${STAGE_DIR}/daemon/dist" "${OPT_DIR}/daemon/dist.next"
 rm -rf "${OPT_DIR}/daemon/dist"
 mv "${OPT_DIR}/daemon/dist.next" "${OPT_DIR}/daemon/dist"
+
+# Sync daemon production npm dependencies whenever daemon/package.json changed (or node_modules missing)
+if [ -f "${STAGE_DIR}/daemon/package.json" ]; then
+  NEW_PKG_SHA="$(sha256sum "${STAGE_DIR}/daemon/package.json" | awk '{print $1}')"
+  OLD_PKG_SHA="$(cat "${OPT_DIR}/daemon/.deps-sha256" 2>/dev/null || true)"
+  cp -a "${STAGE_DIR}/daemon/package.json" "${OPT_DIR}/daemon/package.json"
+  if [ "$SKIP_NPM_INSTALL" != "1" ] && { [ "$NEW_PKG_SHA" != "$OLD_PKG_SHA" ] || [ ! -d "${OPT_DIR}/daemon/node_modules" ]; }; then
+    log "daemon/package.json changed (${OLD_PKG_SHA:-none} -> ${NEW_PKG_SHA:0:12}); syncing production dependencies..."
+    if ! (cd "${OPT_DIR}/daemon" && "$NPM_CMD" install --omit=dev --no-audit --no-fund); then
+      echo "ERROR: Failed to sync daemon production dependencies; rolling back." >&2
+      restore_rollback
+      exit 1
+    fi
+    printf "%s\n" "$NEW_PKG_SHA" > "${OPT_DIR}/daemon/.deps-sha256"
+  fi
+fi
 
 TMP_STATIC="${STATIC_DIR}.next.$$"
 rm -rf "$TMP_STATIC"

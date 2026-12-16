@@ -283,4 +283,54 @@ assert_contains "${STATIC_DIR}/index.html" "milo v4.0.0"
 assert_contains "${OPT_DIR}/.last-release" "commit=v4handoff"
 echo "  PASS immediate checkpoint-handoff promotion while tasks are active"
 
+echo "=== 9. Syncs daemon/package.json production dependencies only when manifest changes ==="
+NPM_LOG="${TMP_ROOT}/npm-calls.log"
+MOCK_NPM="${TMP_ROOT}/mock-npm.sh"
+cat > "$MOCK_NPM" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${NPM_LOG}"
+mkdir -p node_modules
+EOF
+chmod +x "$MOCK_NPM"
+
+PKG_SRC="${TMP_ROOT}/bundle-v5"
+rm -rf "$PKG_SRC"
+mkdir -p "${PKG_SRC}/server/dist" "${PKG_SRC}/daemon/dist" "${PKG_SRC}/mobile/dist" "${PKG_SRC}/infra/gcp"
+printf '#!/bin/sh\necho "milo-server v5"\n' > "${PKG_SRC}/server/dist/milo-server"
+chmod +x "${PKG_SRC}/server/dist/milo-server"
+printf 'export const VERSION = "v5.0.0";\n' > "${PKG_SRC}/daemon/dist/index.js"
+printf '{"name":"@milo/daemon","dependencies":{"qrcode":"^1.5.4"}}\n' > "${PKG_SRC}/daemon/package.json"
+printf '<!doctype html><title>milo v5.0.0</title>\n' > "${PKG_SRC}/mobile/dist/index.html"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${PKG_SRC}/infra/gcp/blue-green-reload.sh"
+tar -czf "${TMP_ROOT}/v5.tar.gz" -C "$PKG_SRC" .
+sha256sum "${TMP_ROOT}/v5.tar.gz" > "${TMP_ROOT}/v5.tar.gz.sha256"
+
+# Reset task to completed for clean deploy
+node -e '
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(process.argv[1]);
+  db.prepare("UPDATE tasks SET status=? WHERE id=?").run("completed", "tsk_live_1");
+  db.close();
+' "$TEST_DB"
+
+MILO_OPT_DIR="$OPT_DIR" MILO_STATIC_DIR="$STATIC_DIR" MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_RELOAD_CMD="$RELOAD_TRACK" MILO_DB_PATH="$TEST_DB" MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_NPM_CMD="$MOCK_NPM" MILO_IDLE_SETTLE_SEC=0 MILO_SKIP_CHOWN=1 \
+  bash "${SCRIPT_DIR}/deploy-release.sh" "${TMP_ROOT}/v5.tar.gz" "${TMP_ROOT}/v5.tar.gz.sha256" "v5deps"
+
+assert_contains "${OPT_DIR}/daemon/package.json" "qrcode"
+assert_contains "$NPM_LOG" "install --omit=dev --no-audit --no-fund"
+CALL_COUNT_1="$(wc -l < "$NPM_LOG" | tr -d ' ')"
+test "$CALL_COUNT_1" -eq 1
+
+# Second deploy with identical package.json must skip npm install
+MILO_OPT_DIR="$OPT_DIR" MILO_STATIC_DIR="$STATIC_DIR" MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_RELOAD_CMD="$RELOAD_TRACK" MILO_DB_PATH="$TEST_DB" MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_NPM_CMD="$MOCK_NPM" MILO_IDLE_SETTLE_SEC=0 MILO_SKIP_CHOWN=1 \
+  bash "${SCRIPT_DIR}/deploy-release.sh" "${TMP_ROOT}/v5.tar.gz" "${TMP_ROOT}/v5.tar.gz.sha256" "v5deps-repeat"
+
+CALL_COUNT_2="$(wc -l < "$NPM_LOG" | tr -d ' ')"
+test "$CALL_COUNT_2" -eq 1
+echo "  PASS daemon/package.json production dependency sync & idempotent caching"
+
 echo "All infra/gcp deploy & rollback tests passed!"
