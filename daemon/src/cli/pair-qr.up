@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -5,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import QRCode from 'qrcode';
+import { generateMobileConfig, pemToDerBase64 } from '../crypto/pki.js';
 
 export interface EncryptedPairingPayload {
   key: Buffer;
@@ -60,13 +62,169 @@ export func detectLanAddress(): string {
   return candidates[0]?.addr ?? '127.0.0.1';
 }
 
-export func findDefaultProfilePath(homeDir = os.homedir()): string | null {
-  const candidates = [
-    path.join(homeDir, '.agy-remote', 'clients', 'milo-iphone.mobileconfig'),
-    path.join(homeDir, '.agy-remote', 'clients', 'antigravity-iphone.mobileconfig')
+export func findDefaultProfilePath(homeDir = os.homedir(), provisionDir = ''): string | null {
+  const dirs = [
+    provisionDir,
+    process.env.MILO_PROVISION_DIR,
+    path.join(homeDir, '.milo'),
+    path.join(homeDir, '.agy-remote')
+  ].filter((d): d is string => Boolean(d && d.trim()));
+
+  for (const dir of dirs) {
+    for (const name of ['milo-iphone.mobileconfig', 'antigravity-iphone.mobileconfig']) {
+      const candidate = path.join(dir, 'clients', name);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+func stripEnvQuotes(val: string): string {
+  const trimmed = val.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+export func parseDeployEnvServerUrl(envText: string): string | null {
+  let host = '';
+  let port = '8443';
+  for (const rawLine of envText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const cleaned = line.startsWith('export ') ? line.slice(7).trim() : line;
+    const eq = cleaned.indexOf('=');
+    if (eq <= 0) continue;
+    const key = cleaned.slice(0, eq).trim();
+    const val = stripEnvQuotes(cleaned.slice(eq + 1));
+    if (key === 'MILO_SERVER_URL' && val) return val.replace(/\/+$/, '');
+    if (key === 'MILO_HOST' && val) host = val;
+    if (key === 'MILO_PORT' && val) port = val;
+  }
+  if (!host) return null;
+  if (host.startsWith('http://') || host.startsWith('https://')) {
+    return host.replace(/\/+$/, '');
+  }
+  return `https://${host}:${port}`;
+}
+
+export func resolveServerUrl(opts: { serverUrl?: string; cwd?: string; homeDir?: string } = {}): string | null {
+  if (opts.serverUrl?.trim()) return opts.serverUrl.trim().replace(/\/+$/, '');
+  if (process.env.MILO_SERVER_URL?.trim()) return process.env.MILO_SERVER_URL.trim().replace(/\/+$/, '');
+  if (process.env.MILO_HOST?.trim()) {
+    const h = process.env.MILO_HOST.trim();
+    const p = process.env.MILO_PORT?.trim() || '8443';
+    return (h.startsWith('http://') || h.startsWith('https://')) ? h.replace(/\/+$/, '') : `https://${h}:${p}`;
+  }
+  const cwd = opts.cwd ?? process.cwd();
+  const homeDir = opts.homeDir ?? os.homedir();
+  const deployEnvCandidates = [
+    path.resolve(cwd, '../milo-deploy/config/deploy.env'),
+    path.resolve(cwd, 'config/deploy.env'),
+    path.join(homeDir, 'workspace', 'milo-deploy', 'config', 'deploy.env')
   ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
+  for (const candidate of deployEnvCandidates) {
+    if (fs.existsSync(candidate)) {
+      const parsed = parseDeployEnvServerUrl(fs.readFileSync(candidate, 'utf8'));
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+export interface SynthesizedProfile {
+  profileData: Buffer;
+  clientName: string;
+  serverUrl: string;
+  provisionDir: string;
+}
+
+/**
+ * Synthesizes an in-memory .mobileconfig on any enrolled federated node using
+ * its local CA certificate, client cert/key/unlock key, and Milo server URL.
+ */
+export func synthesizeProfileFromClientCredentials(opts: {
+  provisionDir?: string;
+  clientName?: string;
+  serverUrl?: string;
+  homeDir?: string;
+  cwd?: string;
+} = {}): SynthesizedProfile | null {
+  const homeDir = opts.homeDir ?? os.homedir();
+  const dirs = [
+    opts.provisionDir,
+    process.env.MILO_PROVISION_DIR,
+    path.join(homeDir, '.milo'),
+    path.join(homeDir, '.agy-remote')
+  ].filter((d): d is string => Boolean(d && d.trim()));
+
+  const serverUrl = resolveServerUrl({ serverUrl: opts.serverUrl, cwd: opts.cwd, homeDir });
+  if (!serverUrl) return null;
+
+  for (const dir of dirs) {
+    const caCertPath = path.join(dir, 'ca', 'ca.crt');
+    const clientsDir = path.join(dir, 'clients');
+    if (!fs.existsSync(caCertPath) || !fs.existsSync(clientsDir)) continue;
+
+    const preferredNames = [
+      opts.clientName,
+      process.env.MILO_CLIENT_NAME,
+      'iphone',
+      'pc-mcp'
+    ].filter((n): n is string => Boolean(n && n.trim()));
+
+    const discovered = fs
+      .readdirSync(clientsDir)
+      .filter((f) => f.endsWith('.crt'))
+      .map((f) => f.slice(0, -4));
+    const names = Array.from(new Set([...preferredNames, ...discovered]));
+
+    for (const name of names) {
+      const certPath = path.join(clientsDir, `${name}.crt`);
+      const keyPath = path.join(clientsDir, `${name}.key`);
+      const unlockPath = path.join(clientsDir, `${name}.unlock`);
+      if (!fs.existsSync(certPath) || !fs.existsSync(keyPath) || !fs.existsSync(unlockPath)) continue;
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-pair-p12-'));
+      fs.chmodSync(tmpDir, 0o700);
+      try {
+        const p12Path = path.join(tmpDir, `${name}.p12`);
+        const p12Password = crypto.randomBytes(12).toString('base64url');
+        execFileSync(
+          'openssl',
+          [
+            'pkcs12', '-export',
+            '-inkey', keyPath,
+            '-in', certPath,
+            '-certfile', caCertPath,
+            '-out', p12Path,
+            '-passout', `pass:${p12Password}`,
+            '-name', `Milo ${name}`
+          ],
+          { stdio: 'pipe' }
+        );
+        const caCertDerBase64 = pemToDerBase64(fs.readFileSync(caCertPath, 'utf8'));
+        const clientP12Base64 = fs.readFileSync(p12Path).toString('base64');
+        const unlockKey = fs.readFileSync(unlockPath, 'utf8').trim();
+        const xml = generateMobileConfig({
+          caCertDerBase64,
+          clientP12Base64,
+          p12Password,
+          serverUrl,
+          unlockKey,
+          appName: 'Milo'
+        });
+        return {
+          profileData: Buffer.from(xml, 'utf8'),
+          clientName: name,
+          serverUrl,
+          provisionDir: dir
+        };
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
   }
   return null;
 }
@@ -160,13 +318,27 @@ export async func startQrPairingServer(opts: {
 
 async func runCli(argv: string[]): Promise<void> {
   let profilePath = '';
+  let provisionDir: string | undefined;
+  let clientName: string | undefined;
+  let serverUrl: string | undefined;
+  let qrPngPath: string | undefined;
   let host: string | undefined;
   let port: number | undefined;
   let ttlSec: number = 180.0;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--host' && argv[i + 1]) {
+    if (arg === '--profile' && argv[i + 1]) {
+      profilePath = argv[++i];
+    } else if (arg === '--provision-dir' && argv[i + 1]) {
+      provisionDir = argv[++i];
+    } else if (arg === '--client' && argv[i + 1]) {
+      clientName = argv[++i];
+    } else if (arg === '--server-url' && argv[i + 1]) {
+      serverUrl = argv[++i];
+    } else if (arg === '--qr-png' && argv[i + 1]) {
+      qrPngPath = argv[++i];
+    } else if (arg === '--host' && argv[i + 1]) {
       host = argv[++i];
     } else if (arg === '--port' && argv[i + 1]) {
       port = Number(argv[++i]);
@@ -177,15 +349,42 @@ async func runCli(argv: string[]): Promise<void> {
     }
   }
 
-  const resolved = profilePath || findDefaultProfilePath() || '';
-  if (!resolved || !fs.existsSync(resolved)) {
-    console.error('Error: milo-iphone.mobileconfig not found.');
-    console.error('Usage: npm run pair:iphone -- <path/to/milo-iphone.mobileconfig> [--host <LAN_IP>]');
-    console.error('Default path: ~/.agy-remote/clients/milo-iphone.mobileconfig');
+  let profileData: Buffer | null = null;
+  let sourceSummary = '';
+
+  const resolved = (profilePath && fs.existsSync(profilePath))
+    ? profilePath
+    : (findDefaultProfilePath(os.homedir(), provisionDir ?? '') || '');
+
+  if (resolved && fs.existsSync(resolved)) {
+    profileData = fs.readFileSync(resolved);
+    sourceSummary = `profile file (${resolved})`;
+  } else {
+    const inferredProvDir = provisionDir || (profilePath ? path.resolve(path.dirname(profilePath), '..') : undefined);
+    const synthesized = synthesizeProfileFromClientCredentials({
+      provisionDir: inferredProvDir,
+      clientName,
+      serverUrl
+    });
+    if (synthesized) {
+      profileData = synthesized.profileData;
+      sourceSummary = `federated client credentials (${synthesized.clientName} -> ${synthesized.serverUrl})`;
+    }
+  }
+
+  if (!profileData) {
+    console.error('Error: milo-iphone.mobileconfig not found and no local federated client credentials were detected.');
+    console.error('Usage: npm run pair:iphone -- [--profile <path>] [--server-url <url>] [--client <name>] [--host <LAN_IP>]');
+    console.error('Default paths: ~/.milo/clients/ or ~/.agy-remote/clients/');
     process.exit(1);
   }
 
-  const profileData = fs.readFileSync(resolved);
+  const removeQrPng = () => {
+    if (qrPngPath) {
+      try { fs.rmSync(qrPngPath, { force: true }); } catch {}
+    }
+  };
+
   let handle: QrPairingServerHandle | null = null;
   handle = await startQrPairingServer({
     profileData,
@@ -193,6 +392,7 @@ async func runCli(argv: string[]): Promise<void> {
     port,
     ttlMs: ttlSec * 1000.0,
     onPaired: () => {
+      removeQrPng();
       console.log('\nEncrypted Milo profile delivered to iPhone. Closing one-time pairing server.');
       setTimeout(() => {
         void handle?.close().then(() => process.exit(0));
@@ -200,15 +400,29 @@ async func runCli(argv: string[]): Promise<void> {
     }
   });
 
+  if (qrPngPath) {
+    await QRCode.toFile(qrPngPath, handle.pairingUrl, {
+      width: 560,
+      margin: 3,
+      color: { dark: '#000000', light: '#FFFFFF' }
+    });
+    fs.chmodSync(qrPngPath, 0o600);
+  }
+
   const qrText = await QRCode.toString(handle.pairingUrl, { type: 'terminal', small: true });
   console.log('\n=== Milo iPhone QR Pairing ===');
+  console.log(`Source: ${sourceSummary}`);
   console.log(qrText);
+  if (qrPngPath) {
+    console.log(`QR image saved to: ${qrPngPath}`);
+  }
   console.log('1) Connect your iPhone and workstation to the same Wi-Fi network.');
   console.log('2) Scan the QR code with the iPhone Camera or the Milo app.');
   console.log(`   - LAN address: ${handle.host}:${handle.port} (one-time AES-256-GCM, expires in ${ttlSec}s)`);
   console.log('   - Press Ctrl+C to cancel.\n');
 
   const cleanup = () => {
+    removeQrPng();
     void handle?.close().then(() => process.exit(0));
   };
   process.on('SIGINT', cleanup);

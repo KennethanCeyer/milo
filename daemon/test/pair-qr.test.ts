@@ -1,10 +1,16 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   decryptPairingPayload,
   detectLanAddress,
   encryptPairingPayload,
-  startQrPairingServer
+  parseDeployEnvServerUrl,
+  startQrPairingServer,
+  synthesizeProfileFromClientCredentials
 } from '../src/cli/pair-qr.js';
+import { generateCA, generateClientCert } from '../src/crypto/pki.js';
 
 const SAMPLE_MOBILECONFIG = Buffer.from(
   `<?xml version="1.0" encoding="UTF-8"?>
@@ -56,6 +62,32 @@ describe('QR pairing CLI server & AES-256-GCM payload', () => {
       expect(second.status).toBe(410);
     } finally {
       await handle.close();
+    }
+  });
+
+  it('synthesizes an in-memory .mobileconfig on any federated node from local client credentials', () => {
+    expect(parseDeployEnvServerUrl('export MILO_HOST="10.0.0.5"\nexport MILO_PORT="8443"\n')).toBe('https://10.0.0.5:8443');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-fed-pair-'));
+    try {
+      const ca = generateCA(path.join(tmp, 'ca'));
+      const client = generateClientCert(path.join(tmp, 'clients'), ca.certPath, ca.keyPath, 'pc-mcp', false);
+      fs.writeFileSync(path.join(tmp, 'clients', 'pc-mcp.unlock'), 'test-unlock-key-1234', { mode: 0o600 });
+      expect(fs.existsSync(client.certPath)).toBe(true);
+
+      const synth = synthesizeProfileFromClientCredentials({
+        provisionDir: tmp,
+        clientName: 'pc-mcp',
+        serverUrl: 'https://milo.example.com:8443'
+      });
+      expect(synth).not.toBeNull();
+      expect(synth!.clientName).toBe('pc-mcp');
+      const xml = synth!.profileData.toString('utf8');
+      expect(xml).toContain('com.apple.security.root');
+      expect(xml).toContain('com.apple.security.pkcs12');
+      expect(xml).toContain('https://milo.example.com:8443/#pair=test-unlock-key-1234');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
