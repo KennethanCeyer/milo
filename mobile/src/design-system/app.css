@@ -1807,6 +1807,10 @@ button {
   font-size: var(--text-sm);
 }
 
+.picker-backdrop {
+  z-index: 60;
+}
+
 .picker-panel {
   height: 76dvh;
 }

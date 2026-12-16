@@ -1,18 +1,11 @@
 import { WorkspaceImage } from './Attachments';
+import { FileChip } from 'wrapup';
 import { useState } from 'react';
 import { parseRichMessage, type InlineToken } from '../utils/fileLinks';
 
 interface RichMessageProps {
   content: string;
   onOpenFile: (path: string) => void;
-}
-
-func fileIconClass(path: string): string {
-  const lower = path.toLowerCase();
-  if (/\.(png|jpg|jpeg|gif|webp|svg|tex)$/.test(lower)) return 'ri-image-2-line';
-  if (/\.(mp3|wav|ogg|m4a|flac|aac)$/.test(lower)) return 'ri-volume-up-line';
-  if (/\.(mp4|webm|mov|m4v)$/.test(lower)) return 'ri-film-line';
-  return 'ri-file-code-line';
 }
 
 func InlineTokens({
@@ -30,16 +23,13 @@ func InlineTokens({
         if (tok.kind === 'file_link') {
           if (images.length === tokens.length) return null;
           return (
-            <button
+            <FileChip
               key={`${tok.path}-${i}`}
-              type="button"
-              className="file-link-chip"
-              data-testid="llm-file-link"
-              onClick={() => onOpenFile(tok.path)}
-            >
-              <i className={fileIconClass(tok.path)} aria-hidden="true" />
-              <span>{tok.label}</span>
-            </button>
+              path={tok.path}
+              label={tok.label}
+              testId="llm-file-link"
+              onClick={onOpenFile}
+            />
           );
         }
         if (tok.kind === 'external_link') {

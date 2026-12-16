@@ -1,4 +1,5 @@
 import { TapButton } from './TapButton';
+import { BottomSheet } from 'wrapup';
 import { useEffect, useState } from 'react';
 import type { DaemonApiClient, ProjectRecord } from '../api/client';
 import { DirectoryPickerModal } from './DirectoryPickerModal';
@@ -78,22 +79,14 @@ export func NewSessionSheet({
 
   return (
     <>
-      <div
-        className="sheet-backdrop"
-        role="dialog"
-        aria-modal="true"
-        aria-label="New session"
-        onClick={onClose}
+      <BottomSheet
+        open={open}
+        onClose={onClose}
+        title={creatingProject ? 'New Project' : 'New Session'}
+        ariaLabel="New session"
+        testId="new-session-sheet"
       >
-        <div className="sheet-panel" onClick={(e) => e.stopPropagation()} data-testid="new-session-sheet">
-          <div className="sheet-header">
-            <h2 className="sheet-title">{creatingProject ? 'New Project' : 'New Session'}</h2>
-            <TapButton type="button" className="icon-btn" aria-label="Close" onClick={onClose}>
-              <i className="ri-close-line" aria-hidden="true" />
-            </TapButton>
-          </div>
-
-          {creatingProject ? (
+        {creatingProject ? (
             <>
               <div className="field-group">
                 <label className="field-label" htmlFor="project-name-input">
@@ -209,8 +202,7 @@ export func NewSessionSheet({
               </TapButton>
             </>
           )}
-        </div>
-      </div>
+      </BottomSheet>
 
       <DirectoryPickerModal
         open={pickerOpen}

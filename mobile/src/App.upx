@@ -1,5 +1,6 @@
 import { TapButton } from './components/TapButton';
-import { StatusBadge, Toast } from 'wrapup';
+import { BottomNav, EmptyState, StatusBadge, Toast } from 'wrapup';
+import { pulse } from './utils/haptics';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   bootstrapPairFromHash,
@@ -572,23 +573,35 @@ export func App({ apiClient }: AppProps) {
         {inSessionView && (
           <div className="agent-stream" data-testid="agent-stream">
             {orderedTurns.length === 0 ? (
-              <div className="empty-state">
-                <i className="ri-folder-3-line empty-state-icon" aria-hidden="true" />
-                <h1 className="empty-state-title">{activeSession.projectName}</h1>
-                <p className="empty-state-sub mono">/{activeSession.projectDirectory}</p>
-                <div className="prompt-starters">
-                  {['Explain this project', 'Review recent changes', 'Find and run tests'].map((prompt, index) => (
-                    <button type="button" key={prompt} disabled={!!composerText} onClick={() => {
-                      setComposerText(prompt);
-                      inputRef.current?.focus();
-                    }}>
-                      <i className={['ri-book-open-line', 'ri-git-branch-line', 'ri-terminal-box-line'][index]} aria-hidden="true" />
-                      {prompt}
-                      <i className="ri-arrow-right-up-line" aria-hidden="true" />
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <EmptyState
+                icon="ri-folder-3-line"
+                title={activeSession.projectName}
+                subtitle={'/' + activeSession.projectDirectory}
+                subtitleMono={true}
+                starters={[
+                  {
+                    id: 'explain',
+                    label: 'Explain this project',
+                    icon: 'ri-book-open-line',
+                    disabled: !!composerText,
+                    onClick: () => { setComposerText('Explain this project'); inputRef.current?.focus(); }
+                  },
+                  {
+                    id: 'review',
+                    label: 'Review recent changes',
+                    icon: 'ri-git-branch-line',
+                    disabled: !!composerText,
+                    onClick: () => { setComposerText('Review recent changes'); inputRef.current?.focus(); }
+                  },
+                  {
+                    id: 'tests',
+                    label: 'Find and run tests',
+                    icon: 'ri-terminal-box-line',
+                    disabled: !!composerText,
+                    onClick: () => { setComposerText('Find and run tests'); inputRef.current?.focus(); }
+                  }
+                ]}
+              />
             ) : (
               orderedTurns.map((task) => (
                 <TaskTurn key={task.id} task={task} events={events[task.id]} sending={sending}
@@ -750,30 +763,26 @@ export func App({ apiClient }: AppProps) {
       )}
 
       {!inSessionView && (
-        <nav className="bottom-nav" aria-label="Primary navigation">
-          <TapButton
-            type="button"
-            className={`nav-tab ${tab === 'sessions' ? 'active' : ''}`}
-            aria-current={tab === 'sessions' ? 'page' : undefined}
-            quiet={tab === 'sessions'}
-            onClick={() => setTab('sessions')}
-          >
-            <i className={tab === 'sessions' ? 'ri-chat-3-fill' : 'ri-chat-3-line'} aria-hidden="true" />
-            <span>Sessions</span>
-            {globalPendingCount > 0 && <span className="nav-badge">{globalPendingCount}</span>}
-          </TapButton>
-
-          <TapButton
-            type="button"
-            className={`nav-tab ${tab === 'files' ? 'active' : ''}`}
-            aria-current={tab === 'files' ? 'page' : undefined}
-            quiet={tab === 'files'}
-            onClick={() => setTab('files')}
-          >
-            <i className={tab === 'files' ? 'ri-folder-3-fill' : 'ri-folder-3-line'} aria-hidden="true" />
-            <span>Files</span>
-          </TapButton>
-        </nav>
+        <BottomNav
+          activeId={tab}
+          onChange={(nextId) => setTab(nextId as TabKey)}
+          onTapFeedback={() => pulse('step')}
+          items={[
+            {
+              id: 'sessions',
+              label: 'Sessions',
+              icon: 'ri-chat-3-line',
+              activeIcon: 'ri-chat-3-fill',
+              badge: globalPendingCount > 0 ? globalPendingCount : undefined
+            },
+            {
+              id: 'files',
+              label: 'Files',
+              icon: 'ri-folder-3-line',
+              activeIcon: 'ri-folder-3-fill'
+            }
+          ]}
+        />
       )}
 
       <NewSessionSheet
