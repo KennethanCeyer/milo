@@ -3,7 +3,7 @@ import { DOC_CHAPTERS } from '../data/docs.upx'
 
 export func Header({ route, navigate, theme, toggleTheme }) {
     return <SiteHeader
-        brand={{ name: "milo", href: "/", ariaLabel: "milo home", logoNode: <span>m</span> }}
+        brand={{ name: "milo", href: "/", ariaLabel: "milo home", logoNode: <img src="/logo.png" alt="milo logo" className="brand-logo-img" width="28" height="28" /> }}
         navItems={[
             { label: "Overview", href: "/" },
             { label: "Inspector", href: "/playground" },

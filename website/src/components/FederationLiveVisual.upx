@@ -32,23 +32,35 @@ export func FederationLiveVisual({ theme }) {
     useEffect(() => {
         if typeof window === "undefined" || paused { return }
         let rafId = 0
-        let last = performance.now()
+        let last = null
         const tick = (now) => {
-            const dt = now - last
-            last = now
-            setElapsed((prev) => (prev + dt) % CYCLE_MS)
+            if last === null {
+                last = now
+            } else {
+                const rawDt = now - last
+                last = now
+                const dt = rawDt > 0 ? Math.min(100, rawDt) : 0
+                if dt > 0 {
+                    setElapsed((prev) => {
+                        const next = prev + dt
+                        return ((next % CYCLE_MS) + CYCLE_MS) % CYCLE_MS
+                    })
+                }
+            }
             rafId = window.requestAnimationFrame(tick)
         }
         rafId = window.requestAnimationFrame(tick)
         return () => window.cancelAnimationFrame(rafId)
     }, [paused])
 
-    const phase = Math.floor(elapsed / PHASE_MS) % 4
-    const localT = (elapsed % PHASE_MS) / PHASE_MS
+    const safeElapsed = ((elapsed % CYCLE_MS) + CYCLE_MS) % CYCLE_MS
+    const phase = Math.max(0, Math.min(PHASES.length - 1, Math.floor(safeElapsed / PHASE_MS)))
+    const activePhase = PHASES[phase] || PHASES[0]
+    const localT = (safeElapsed % PHASE_MS) / PHASE_MS
     const travelT = easeInOut(Math.min(1, localT * 1.25))
     const barPct = phase === 1 ? Math.round(Math.min(100, localT * 115)) : (phase >= 2 ? 100 : 0)
-    const ringScale = 1 + 0.22 * ((elapsed % 1600) / 1600)
-    const ringOpacity = 0.38 * (1 - (elapsed % 1600) / 1600)
+    const ringScale = 1 + 0.22 * ((safeElapsed % 1600) / 1600)
+    const ringOpacity = 0.38 * (1 - (safeElapsed % 1600) / 1600)
 
     const isDark = theme === "dark"
     const bg = isDark ? "#000000" : "#FFFFFF"
@@ -277,7 +289,7 @@ export func FederationLiveVisual({ theme }) {
                 />
                 <circle cx="480" cy="210" r="62" fill={fg} />
                 <text x="480" y="206" textAnchor="middle" className="fed-sans" fontSize="18" fontWeight="800" letterSpacing="1.2" fill={fgInv}>MILO</text>
-                <text x="480" y="224" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="600" fill={fgInv} opacity="0.78">{PHASES[phase].hubSub}</text>
+                <text x="480" y="224" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="600" fill={fgInv} opacity="0.78">{activePhase.hubSub}</text>
             </g>
 
             {/* Traveling labeled packets */}
