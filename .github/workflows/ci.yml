@@ -70,6 +70,8 @@ jobs:
           npm install
           npm run build
           test -f dist/index.html
+          test -f dist/favicon.svg
+          test -f dist/og-image.png
           test -f dist/sitemap.xml
       - name: Package Blue-Green release bundle
         if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

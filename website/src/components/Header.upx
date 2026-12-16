@@ -1,9 +1,10 @@
 import { SiteHeader } from 'wrapup'
 import { DOC_CHAPTERS } from '../data/docs.upx'
+import { MiloMark } from './MiloMark.upx'
 
 export func Header({ route, navigate, theme, toggleTheme }) {
     return <SiteHeader
-        brand={{ name: "milo", href: "/", ariaLabel: "milo home", logoNode: <img src="/logo.png" alt="milo logo" className="brand-logo-img" width="28" height="28" /> }}
+        brand={{ name: "milo", href: "/", ariaLabel: "milo home", logoNode: <MiloMark /> }}
         navItems={[
             { label: "Overview", href: "/" },
             { label: "Inspector", href: "/playground" },

@@ -1,8 +1,7 @@
 <p align="center">
-  <img src="./docs/logo.png" width="120" alt="milo logo" />
+  <img src="./docs/assets/logo_dark.svg#gh-dark-mode-only" width="440" alt="milo logo" />
+  <img src="./docs/assets/logo_light.svg#gh-light-mode-only" width="440" alt="milo logo" />
 </p>
-
-<h1 align="center">milo</h1>
 
 <p align="center">
   Always-on personal multi-agent daemon and cross-OS federation across iOS, macOS, Windows, and Linux.

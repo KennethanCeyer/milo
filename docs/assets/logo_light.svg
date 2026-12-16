@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 524 132" width="524" height="132" role="img" aria-label="milo logo">
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@400;500;700&amp;display=swap');
+    .g { font-family: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; font-weight: 500; white-space: pre; }
+  </style>
+  <rect width="524" height="132" fill="#ffffff" />
+  <g transform="translate(26 20.4) scale(3.8)" fill="none">
+    <path d="M6.5 3H17.5C19.43 3 21 4.57 21 6.5V17.5C21 19.43 19.43 21 17.5 21H6.5C4.57 21 3 19.43 3 17.5V6.5C3 4.57 4.57 3 6.5 3Z" stroke="#0a0a0a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M7.25 14V7L12 11.75L16.75 7V14" stroke="#0a0a0a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M7.25 17.5H16.75" stroke="#6e6e6e" stroke-width="1.75" stroke-linecap="round" />
+  </g>
+  <text x="144" y="34.5" class="g" fill="#0a0a0a" xml:space="preserve">███    ███  ██████  ██       ▄█████▄ </text>
+  <text x="144" y="49.125" class="g" fill="#0a0a0a" xml:space="preserve">████  ████    ██    ██      ██▀   ▀██</text>
+  <text x="144" y="63.75" class="g" fill="#0a0a0a" xml:space="preserve">██ ████ ██    ██    ██      ██     ██</text>
+  <text x="144" y="78.375" class="g" fill="#0a0a0a" xml:space="preserve">██  ██  ██    ██    ██      ██     ██</text>
+  <text x="144" y="93" class="g" fill="#0a0a0a" xml:space="preserve">██      ██    ██    ██      ██▄   ▄██</text>
+  <text x="144" y="107.625" class="g" fill="#0a0a0a" xml:space="preserve">██      ██  ██████  ███████  ▀█████▀ </text>
+</svg>

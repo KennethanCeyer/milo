@@ -1,0 +1,104 @@
+name: Deploy Website to GCS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "scripts/gen-brand-assets.mjs"
+      - ".github/workflows/deploy-web.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-web-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "website/package-lock.json"
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Install uptrans compiler
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/KennethanCeyer/uptrans/releases/latest/download/uptrans-linux-x86_64" \
+            -o "$HOME/.local/bin/uptrans"
+          chmod +x "$HOME/.local/bin/uptrans"
+          echo "UPTRANS_BIN=$HOME/.local/bin/uptrans" >> "$GITHUB_ENV"
+          echo "UPX_BIN=$HOME/.local/bin/uptrans" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/uptrans" version
+
+      - name: Build static milo.uplang.dev site
+        working-directory: website
+        run: |
+          npm run build
+          test -f dist/index.html
+          test -f dist/favicon.svg
+          test -f dist/apple-touch-icon.png
+          test -f dist/og-image.png
+          test -f dist/sitemap.xml
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: "projects/273130293226/locations/global/workloadIdentityPools/github-actions-pool/providers/github-oidc"
+          service_account: "github-web-deploy@uplang-web-prod.iam.gserviceaccount.com"
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Sync dist/ to GCS bucket
+        run: |
+          gcloud storage rsync -r --delete-unmatched-destination-objects \
+            --project="uplang-web-prod" \
+            "website/dist" \
+            "gs://uplang-web-prod-sites/milo"
+
+      - name: Update deployment manifest
+        run: |
+          FILE_COUNT=$(find "website/dist" -type f | wc -l | tr -d ' ')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          DEPLOYED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat <<MANIFEST > /tmp/manifest.json
+          {
+            "id": "milo",
+            "domain": "milo.uplang.dev",
+            "project": "uplang-web-prod",
+            "bucket": "uplang-web-prod-sites",
+            "commit": "${SHORT_SHA}",
+            "files": ${FILE_COUNT},
+            "deployedAt": "${DEPLOYED_AT}",
+            "source": "github-actions"
+          }
+          MANIFEST
+          gcloud storage cp /tmp/manifest.json \
+            "gs://uplang-web-prod-sites/manifests/milo.json" \
+            --project="uplang-web-prod" \
+            --cache-control="no-cache"
+
+      - name: Verify live HTTPS endpoints and brand assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in "/" "/playground" "/install" "/docs" "/favicon.svg" "/apple-touch-icon.png" "/og-image.png"; do
+            curl -sfL --max-time 20 -o /dev/null -w "https://milo.uplang.dev${path} -> HTTP %{http_code} (%{time_total}s)\n" "https://milo.uplang.dev${path}"
+          done
+          HOME_HTML="$(curl -sfL --max-time 20 "https://milo.uplang.dev/")"
+          grep -Fq "https://milo.uplang.dev/og-image.png" <<< "$HOME_HTML"
+          grep -Fq "summary_large_image" <<< "$HOME_HTML"

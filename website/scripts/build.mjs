@@ -79,13 +79,17 @@ function injectMeta(templateHtml, route, ssrHtml, meta) {
     `<meta property="og:title" content="${escapeAttr(meta.title)}" />`,
     `<meta property="og:description" content="${escapeAttr(meta.description)}" />`,
     `<meta property="og:url" content="${escapeAttr(canonical)}" />`,
-    `<meta property="og:image" content="${SITE_URL}/logo.png" />`,
-    `<meta name="twitter:card" content="summary" />`,
+    `<meta property="og:image" content="${SITE_URL}/og-image.png" />`,
+    `<meta property="og:image:type" content="image/png" />`,
+    `<meta property="og:image:width" content="1200" />`,
+    `<meta property="og:image:height" content="630" />`,
+    `<meta property="og:image:alt" content="milo - Always-on personal multi-agent daemon and cross-OS federation" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
     `<meta name="twitter:title" content="${escapeAttr(meta.title)}" />`,
     `<meta name="twitter:description" content="${escapeAttr(meta.description)}" />`,
-    `<meta name="twitter:image" content="${SITE_URL}/logo.png" />`,
+    `<meta name="twitter:image" content="${SITE_URL}/og-image.png" />`,
   ].join("\n  ");
-  html = html.replace("<!--SEO_EXTRA-->", seoExtra);
+  html = html.replace(/<!--SEO_EXTRA_START-->[\s\S]*?<!--SEO_EXTRA_END-->/, seoExtra);
   html = html.replace("<!--SSR_OUTLET-->", ssrHtml);
   return html;
 }
