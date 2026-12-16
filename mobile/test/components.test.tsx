@@ -693,17 +693,28 @@ describe('Milo App Components & Project/Session Flows', () => {
 
   it('exercises SSE callbacks, empty projects state, RichMessage lists, and queued task actions', async () => {
     const user = userEvent.setup();
+    const onTableFileOpen = vi.fn();
     render(
       <RichMessage
         content={
-          '# Heading\n\n**Bold text** with *italic*, ~~old~~, [docs](https://example.com), [icon](workspace://modicon.tex)\n\n- See [pic](workspace://a.png), [aud](workspace://b.mp3), [vid](workspace://c.mp4) and `inlineCode`\n\n1. First item\n2. Second item'
+          '# Heading\n\n**Bold text** with *italic*, ~~old~~, [docs](https://example.com), [icon](workspace://modicon.tex)\n\n- See [pic](workspace://a.png), [aud](workspace://b.mp3), [vid](workspace://c.mp4) and `inlineCode`\n\n1. First item\n2. Second item\n\n| Platform | Status | Cost |\n| :--- | :---: | ---: |\n| **Linux** | OK<br>Ready | `$18` |\n| macOS | [cfg](workspace://src/app.ts) | $0 |\n\n---\n\n> Quoted summary'
         }
-        onOpenFile={() => {}}
+        onOpenFile={onTableFileOpen}
       />
     );
     expect(screen.getByText('inlineCode')).toBeInTheDocument();
     expect(screen.getByText('Bold text')).toBeInTheDocument();
     expect(screen.getByText('First item')).toBeInTheDocument();
+    const tableWrap = screen.getByTestId('rich-table');
+    expect(within(tableWrap).getByRole('table')).toBeInTheDocument();
+    expect(within(tableWrap).getByRole('columnheader', { name: 'Platform' })).toHaveStyle({ textAlign: 'left' });
+    expect(within(tableWrap).getByRole('columnheader', { name: 'Status' })).toHaveStyle({ textAlign: 'center' });
+    expect(within(tableWrap).getByRole('columnheader', { name: 'Cost' })).toHaveStyle({ textAlign: 'right' });
+    expect(within(tableWrap).getByText('$18')).toBeInTheDocument();
+    expect(tableWrap.querySelector('br')).not.toBeNull();
+    await user.click(within(tableWrap).getByTestId('llm-file-link'));
+    expect(onTableFileOpen).toHaveBeenCalledWith('src/app.ts');
+    expect(screen.getByText('Quoted summary')).toBeInTheDocument();
 
     const { CodeEditorView } = await import('../src/components/CodeEditorView');
     render(

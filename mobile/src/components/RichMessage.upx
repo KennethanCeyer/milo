@@ -62,6 +62,9 @@ func InlineTokens({
             </code>
           );
         }
+        if (tok.kind === 'line_break') {
+          return <br key={i} />;
+        }
         if (tok.kind === 'strong') {
           return (
             <strong key={i}>
@@ -156,6 +159,50 @@ export func RichMessage({ content, onOpenFile }: RichMessageProps) {
                 </li>
               ))}
             </ol>
+          );
+        }
+        if (block.kind === 'table') {
+          return (
+            <div key={idx} className="answer-table-wrap" data-testid="rich-table">
+              <table className="answer-table">
+                <thead>
+                  <tr>
+                    {block.headers.map((cell, cIdx) => (
+                      <th key={cIdx} style={{ textAlign: block.alignments[cIdx] ?? 'left' }}>
+                        <InlineTokens tokens={cell} onOpenFile={onOpenFile} />
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                {block.rows.length > 0 && (
+                  <tbody>
+                    {block.rows.map((row, rIdx) => (
+                      <tr key={rIdx}>
+                        {block.headers.map((_, cIdx) => (
+                          <td key={cIdx} style={{ textAlign: block.alignments[cIdx] ?? 'left' }}>
+                            <InlineTokens tokens={row[cIdx] ?? []} onOpenFile={onOpenFile} />
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                )}
+              </table>
+            </div>
+          );
+        }
+        if (block.kind === 'hr') {
+          return <hr key={idx} className="answer-hr" />;
+        }
+        if (block.kind === 'blockquote') {
+          return (
+            <blockquote key={idx} className="answer-blockquote">
+              {block.lines.map((lineTokens, lIdx) => (
+                <p key={lIdx}>
+                  <InlineTokens tokens={lineTokens} onOpenFile={onOpenFile} />
+                </p>
+              ))}
+            </blockquote>
           );
         }
         return (

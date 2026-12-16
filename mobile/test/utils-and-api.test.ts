@@ -69,6 +69,48 @@ describe('fileLinks utilities', () => {
     const blocks = parseRichMessage('# Summary\n\nCheck [demo.ts](workspace://demo.ts)\n\n- item one\n- item two\n\n1. first\n2. second\n\n```ts\nconst a = 1;\n```');
     expect(blocks.map((b) => b.kind)).toEqual(['heading', 'paragraph', 'list', 'ordered_list', 'code_block']);
 
+    const tableMd = [
+      'Intro paragraph',
+      '| Platform | Support | Monthly Cost |',
+      '| :--- | :---: | ---: |',
+      '| **Linux** | `a | b` | $18 |',
+      '| Windows \\| Server | Line 1<br>Line 2 | [cfg](workspace://config.json) |',
+      '| macOS | Short |',
+      '',
+      '---',
+      '',
+      '> Quoted note one',
+      '> Quoted note two'
+    ].join('\n');
+    const richBlocks = parseRichMessage(tableMd);
+    expect(richBlocks.map((b) => b.kind)).toEqual(['paragraph', 'table', 'hr', 'blockquote']);
+    const tbl = richBlocks[1];
+    expect(tbl.kind).toBe('table');
+    if (tbl.kind === 'table') {
+      expect(tbl.alignments).toEqual(['left', 'center', 'right']);
+      expect(tbl.headers).toHaveLength(3);
+      expect(tbl.rows).toHaveLength(3);
+      expect(tbl.rows[0][1]).toEqual([{ kind: 'code', value: 'a | b' }]);
+      expect(tbl.rows[1][0]).toEqual([{ kind: 'text', value: 'Windows | Server' }]);
+      expect(tbl.rows[1][1].some((t) => t.kind === 'line_break')).toBe(true);
+      expect(tbl.rows[1][2]).toEqual([{ kind: 'file_link', label: 'cfg', path: 'config.json' }]);
+      expect(tbl.rows[2][2]).toEqual([]);
+    }
+    const quote = richBlocks[3];
+    expect(quote.kind).toBe('blockquote');
+    if (quote.kind === 'blockquote') {
+      expect(quote.lines).toHaveLength(2);
+    }
+
+    // Streaming table with header + separator only, and non-table setext / mismatched columns
+    const streamingTable = parseRichMessage('| Col A | Col B |\n| --- | --- |');
+    expect(streamingTable).toHaveLength(1);
+    expect(streamingTable[0].kind).toBe('table');
+
+    const nonTable = parseRichMessage('Plain title\n---\nNot | a | table\n| --- |');
+    expect(nonTable.some((b) => b.kind === 'table')).toBe(false);
+    expect(nonTable.some((b) => b.kind === 'hr')).toBe(true);
+
     expect(inferLanguageFromPath('repos/dst-mods/yes-chef/modmain.lua')).toBe('lua');
     expect(inferLanguageFromPath('repos/up/main.go')).toBe('go');
     expect(inferLanguageFromPath('Dockerfile')).toBe('dockerfile');
