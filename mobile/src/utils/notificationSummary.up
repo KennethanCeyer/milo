@@ -1,0 +1,153 @@
+import type { SessionRecord, TaskEventRecord, TaskRecord } from '../api/client';
+
+export type NotificationMediaKind = 'image' | 'video' | 'audio';
+
+export interface NotificationSummaryPayload {
+  title: string;
+  subtitle?: string;
+  body: string;
+  mediaPath?: string;
+  mediaKind?: NotificationMediaKind;
+}
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'bmp', 'tex']);
+const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'webm']);
+const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac']);
+
+func classifyMedia(filePath: string): NotificationMediaKind | null {
+  const clean = filePath.split('?')[0].split('#')[0].trim().toLowerCase();
+  const dot = clean.lastIndexOf('.');
+  if (dot < 0) return null;
+  const ext = clean.slice(dot + 1);
+  if (IMAGE_EXTS.has(ext)) return 'image';
+  if (VIDEO_EXTS.has(ext)) return 'video';
+  if (AUDIO_EXTS.has(ext)) return 'audio';
+  return null;
+}
+
+func truncateText(text: string, maxLen: int): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLen) return normalized;
+  const slice = normalized.slice(0, maxLen - 1);
+  const lastSpace = slice.lastIndexOf(' ');
+  const minCut = (maxLen * 3) / 5;
+  const cut = lastSpace >= minCut ? slice.slice(0, lastSpace) : slice;
+  return cut.trimEnd() + '…';
+}
+
+func stripMarkdown(raw: string): string {
+  let text = raw.replace(/\r\n/g, '\n');
+  text = text.replace(/```[\s\S]*?```/g, ' ');
+  text = text.replace(/!\[[^\]]*\]\([^)]+\)/g, ' ');
+  text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  text = text.replace(/`([^`]+)`/g, '$1');
+  text = text.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  text = text.replace(/^\s{0,3}>\s?/gm, '');
+  text = text.replace(/^\s*[-*+]\s+/gm, '');
+  text = text.replace(/^\s*\d+\.\s+/gm, '');
+  text = text.replace(/(\*\*|__|~~|\*|_)/g, '');
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+func normalizeMediaPath(rawPath: string, projectDirectory?: string | null): string | null {
+  let p = rawPath.trim().replace(/^["'<]+|["'>]+$/g, '');
+  if (!p || /^https?:\/\//i.test(p)) return null;
+  if (p.startsWith('workspace://')) {
+    p = p.slice('workspace://'.length);
+  } else if (p.startsWith('file://')) {
+    p = p.slice('file://'.length);
+  }
+  p = p.split('#')[0].split('?')[0].trim();
+  if (!p || p.includes('..')) return null;
+  p = p.replace(/^\/+/, '');
+  if (!classifyMedia(p)) return null;
+  if (projectDirectory && projectDirectory.trim()) {
+    const dir = projectDirectory.trim().replace(/^\/+|\/+$/g, '');
+    if (dir && dir !== '.' && !p.startsWith(dir + '/')) {
+      return `${dir}/${p}`;
+    }
+  }
+  return p;
+}
+
+func extractMedia(answerText: string, events: TaskEventRecord[], projectDir?: string | null): { mediaPath: string; mediaKind: NotificationMediaKind } | null {
+  const candidates: string[] = [];
+  const imgRe = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = imgRe.exec(answerText)) !== null) candidates.push(m[1]);
+  const linkRe = /\[[^\]]+\]\(([^)\s]+)\)/g;
+  while ((m = linkRe.exec(answerText)) !== null) candidates.push(m[1]);
+  const codeRe = /`([^`\n]+\.(?:png|jpe?g|gif|webp|heic|bmp|tex|mp4|mov|m4v|webm|mp3|m4a|wav|aac|ogg|flac))`/gi;
+  while ((m = codeRe.exec(answerText)) !== null) candidates.push(m[1]);
+  for (const ev of events) {
+    if (ev.type === 'file_ref' && typeof ev.payload?.path === 'string') {
+      candidates.push(ev.payload.path);
+    }
+  }
+  for (const raw of candidates) {
+    const normalized = normalizeMediaPath(raw, projectDir) ?? '';
+    if (!normalized) continue;
+    const kind = classifyMedia(normalized);
+    if (kind) return { mediaPath: normalized, mediaKind: kind };
+  }
+  return null;
+}
+
+export func buildClientNotificationSummary(
+  task: TaskRecord,
+  events: TaskEventRecord[] = [],
+  session?: SessionRecord | null
+): NotificationSummaryPayload {
+  if (task.notificationPreview && task.notificationPreview.body) {
+    return {
+      title: task.notificationPreview.title,
+      subtitle: task.notificationPreview.subtitle,
+      body: task.notificationPreview.body,
+      mediaPath: task.notificationPreview.mediaPath,
+      mediaKind: task.notificationPreview.mediaKind
+    };
+  }
+
+  let answerText = '';
+  for (const ev of events) {
+    if (ev.type === 'content_delta' && typeof ev.payload?.text === 'string') {
+      answerText += ev.payload.text;
+    }
+  }
+
+  const rawPrompt = (task.prompt ?? '').trim();
+  const firstPromptLine = stripMarkdown(rawPrompt.split('\n').find((l) => l.trim()) ?? rawPrompt);
+  const title = firstPromptLine
+    ? truncateText(firstPromptLine, 56)
+    : (session?.title?.trim() ? truncateText(session.title.trim(), 56) : 'Milo');
+
+  let subtitle: string | undefined;
+  if (session?.title?.trim()) {
+    const sesTitle = truncateText(session.title.trim(), 48);
+    if (sesTitle.toLowerCase() !== title.toLowerCase()) {
+      subtitle = task.status === 'failed' ? `${sesTitle} (Failed)` : sesTitle;
+    } else if (task.status === 'failed') {
+      subtitle = 'Failed';
+    }
+  } else if (task.status === 'failed') {
+    subtitle = 'Failed';
+  }
+
+  let body: string;
+  if (task.status === 'failed') {
+    const cleanErr = stripMarkdown(task.error ?? '');
+    body = cleanErr ? truncateText(cleanErr, 180) : 'Request failed. Open the conversation for details.';
+  } else {
+    const cleanAnswer = stripMarkdown(answerText);
+    body = cleanAnswer ? truncateText(cleanAnswer, 180) : 'Task finished.';
+  }
+
+  const media = extractMedia(answerText, events, session?.projectDirectory ?? null);
+  const out: NotificationSummaryPayload = { title, body };
+  if (subtitle) out.subtitle = subtitle;
+  if (media) {
+    out.mediaPath = media.mediaPath;
+    out.mediaKind = media.mediaKind;
+  }
+  return out;
+}

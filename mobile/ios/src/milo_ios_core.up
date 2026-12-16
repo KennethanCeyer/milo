@@ -78,6 +78,60 @@ func miloDefaultNotifBody(body: str, failed: bool) -> str {
     return "Response ready."
 }
 
+func miloNotifMediaExtension(pathOrUrl: str) -> str {
+    lower = pathOrUrl.toLower()
+    if lower.endsWith(".png") { return "png" }
+    if lower.endsWith(".jpg") { return "jpg" }
+    if lower.endsWith(".jpeg") { return "jpg" }
+    if lower.endsWith(".gif") { return "gif" }
+    if lower.endsWith(".webp") { return "webp" }
+    if lower.endsWith(".heic") { return "heic" }
+    if lower.endsWith(".bmp") { return "bmp" }
+    if lower.endsWith(".tex") { return "png" }
+    if lower.endsWith(".mp4") { return "mp4" }
+    if lower.endsWith(".mov") { return "mov" }
+    if lower.endsWith(".m4v") { return "m4v" }
+    if lower.endsWith(".mp3") { return "mp3" }
+    if lower.endsWith(".m4a") { return "m4a" }
+    if lower.endsWith(".wav") { return "wav" }
+    if lower.endsWith(".aac") { return "aac" }
+    return ""
+}
+
+func miloNotifMediaKind(pathOrUrl: str) -> str {
+    ext = miloNotifMediaExtension(pathOrUrl)
+    if ext == "png" || ext == "jpg" || ext == "gif" || ext == "webp" || ext == "heic" || ext == "bmp" {
+        return "image"
+    }
+    if ext == "mp4" || ext == "mov" || ext == "m4v" {
+        return "video"
+    }
+    if ext == "mp3" || ext == "m4a" || ext == "wav" || ext == "aac" {
+        return "audio"
+    }
+    return ""
+}
+
+func miloNotifMediaTag(mediaKind: str) -> str {
+    k = mediaKind.toLower()
+    if k == "image" { return "[Image]" }
+    if k == "video" { return "[Video]" }
+    if k == "audio" { return "[Audio]" }
+    return ""
+}
+
+func miloFormatNotifBody(body: str, failed: bool, mediaKind: str) -> str {
+    base = miloDefaultNotifBody(body, failed)
+    tag = miloNotifMediaTag(mediaKind)
+    if len(tag) == 0 {
+        return base
+    }
+    if base.startsWith(tag) {
+        return base
+    }
+    return `{tag} {base}`
+}
+
 func miloNotifIdentifier(taskId: str) -> str {
     return `milo-task-{taskId}`
 }

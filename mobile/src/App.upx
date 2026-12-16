@@ -29,6 +29,7 @@ import { SessionsHomeView } from './components/SessionsHomeView';
 import { SettingsSheet, type ThemePreference } from './components/SettingsSheet';
 import { effortLabel, isCodex, modelLabel, formatErrorMessage } from './utils/formatError';
 import { nativeNotifyCompletion, nativeSetTheme, nativeSyncTasks } from './utils/nativeBridge';
+import { buildClientNotificationSummary } from './utils/notificationSummary';
 import { useModels } from './useModels';
 
 const STATUS_RANK: Record<TaskStatus, number> = {
@@ -392,10 +393,17 @@ export func App({ apiClient }: AppProps) {
     for (const task of tasks) {
       const prior = prev.get(task.id);
       if ((task.status === 'completed' || task.status === 'failed') && (prior === 'queued' || prior === 'running')) {
+        const taskSession = task.sessionId ? sessions.find((s) => s.id === task.sessionId) ?? null : null;
+        const summary = buildClientNotificationSummary(task, events[task.id] ?? [], taskSession);
         nativeNotifyCompletion({
           taskId: task.id,
           sessionId: task.sessionId,
-          status: task.status
+          status: task.status,
+          title: summary.title,
+          subtitle: summary.subtitle,
+          body: summary.body,
+          mediaPath: summary.mediaPath,
+          mediaKind: summary.mediaKind
         });
       }
       if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {

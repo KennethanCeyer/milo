@@ -7,8 +7,9 @@ import webpush from 'web-push';
 import { DaemonDatabase } from '../src/db/database.js';
 import { createEncryptedVault, RuntimeKeyVault } from '../src/crypto/vault.js';
 import { CompletionPush } from '../src/push.js';
+import { buildNotificationPreview } from '../src/notificationSummary.js';
 
-it('scopes encrypted notifications to the requesting certificate, drops expired endpoints and omits chat text', async () => {
+it('scopes encrypted notifications to the requesting certificate, includes rich summary and media, and drops expired endpoints', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-notify-'));
   const fingerprint = 'f'.repeat(64);
   const other = 'a'.repeat(64);
@@ -21,6 +22,7 @@ it('scopes encrypted notifications to the requesting certificate, drops expired 
       const encrypted = webpush.generateRequestDetails(sub, payload, opts);
       expect(encrypted.headers['Content-Encoding']).toBe('aes128gcm');
       expect(encrypted.body?.toString()).not.toContain('completed');
+      expect(encrypted.body?.toString()).not.toContain('Check server metrics');
       didEncrypt = true;
       return { statusCode: 201, body: '', headers: {} };
     });
@@ -33,15 +35,25 @@ it('scopes encrypted notifications to the requesting certificate, drops expired 
     expect(push.info(fingerprint).subscribed).toBe(true);
     expect(push.info(other).subscribed).toBe(false);
     expect(push.info(fingerprint).publicKey).toEqual(new CompletionPush(db, runtime, dir, 'https://milo.example', send).info(other).publicKey);
-    const input = { prompt: 'SECRET', model: 'codex', clientCn: 'phone', thinkingBudget: 4096 };
+    const input = { prompt: 'Check server metrics', model: 'codex', clientCn: 'phone', thinkingBudget: 4096 };
     const task = db.createTask({ ...input, notifyFingerprint: fingerprint });
+    db.appendEvent(task.id, 'content_delta', { text: 'CPU is at 12% and memory is stable.\n![chart](workspace://media/chart.png)' });
     const unrelated = db.createTask({ ...input, notifyFingerprint: other });
     push.notify(unrelated.id, 'completed');
     push.notify(task.id, 'completed');
     await push.drain();
     expect(send).toHaveBeenCalledTimes(1);
     expect(didEncrypt).toBe(true);
-    expect(JSON.parse(send.mock.calls[0][1])).toEqual({ status: 'completed', taskId: task.id, sessionId: null });
+    expect(JSON.parse(send.mock.calls[0][1])).toEqual({
+      status: 'completed',
+      taskId: task.id,
+      sessionId: null,
+      title: 'Check server metrics',
+      body: 'CPU is at 12% and memory is stable.',
+      mediaPath: 'media/chart.png',
+      mediaKind: 'image',
+      image: '/api/files/content?path=media%2Fchart.png&raw=1'
+    });
     expect(runtime.isUnlocked()).toBe(false);
     send.mockRejectedValueOnce({ statusCode: 410 });
     push.notify(task.id, 'failed');
@@ -51,4 +63,36 @@ it('scopes encrypted notifications to the requesting certificate, drops expired 
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it('builds concise notification titles, bodies, and video/audio media attachments', () => {
+  const videoPreview = buildNotificationPreview({
+    prompt: 'Render demo clip',
+    status: 'completed',
+    sessionTitle: 'iOS Showcase',
+    projectDirectory: 'uptrans',
+    answerText: '## Done\nRendered the walkthrough clip at [demo.mp4](workspace://media/demo.mp4).'
+  });
+  expect(videoPreview.title).toBe('Render demo clip');
+  expect(videoPreview.subtitle).toBe('iOS Showcase');
+  expect(videoPreview.body).toContain('Rendered the walkthrough clip at demo.mp4.');
+  expect(videoPreview.mediaPath).toBe('uptrans/media/demo.mp4');
+  expect(videoPreview.mediaKind).toBe('video');
+
+  const audioPreview = buildNotificationPreview({
+    prompt: 'Synthesize voice memo',
+    status: 'completed',
+    answerText: 'Saved output to `audio/summary.m4a`.'
+  });
+  expect(audioPreview.mediaPath).toBe('audio/summary.m4a');
+  expect(audioPreview.mediaKind).toBe('audio');
+
+  const failPreview = buildNotificationPreview({
+    prompt: 'Deploy release',
+    status: 'failed',
+    error: 'Connection refused on port 8443'
+  });
+  expect(failPreview.title).toBe('Deploy release');
+  expect(failPreview.subtitle).toBe('Failed');
+  expect(failPreview.body).toBe('Connection refused on port 8443');
 });

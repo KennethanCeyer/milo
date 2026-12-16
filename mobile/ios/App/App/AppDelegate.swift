@@ -501,7 +501,16 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         }
     }
 
-    func notifyCompletion(taskId: String, sessionId: String?, status: String, title: String?, body: String?) {
+    func notifyCompletion(
+        taskId: String,
+        sessionId: String?,
+        status: String,
+        title: String?,
+        subtitle: String? = nil,
+        body: String?,
+        mediaPath: String? = nil,
+        mediaKind: String? = nil
+    ) {
         guard !taskId.isEmpty else { return }
         guard markTaskIfUnseen(taskId) else { return }
 
@@ -527,7 +536,10 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
                 sessionId: sessionId,
                 failed: failed,
                 title: title,
+                subtitle: subtitle,
                 body: body,
+                mediaPath: mediaPath,
+                mediaKind: mediaKind,
                 incrementBadge: appState != .active
             )
         }
@@ -538,31 +550,137 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
         sessionId: String?,
         failed: Bool,
         title: String?,
+        subtitle: String? = nil,
         body: String?,
-        incrementBadge: Bool
+        mediaPath: String? = nil,
+        mediaKind: String? = nil,
+        incrementBadge: Bool,
+        completion: (() -> Void)? = nil
     ) {
-        let content = UNMutableNotificationContent()
-        content.title = miloDefaultNotifTitle(title ?? "")
-        content.body = miloDefaultNotifBody(body ?? "", failed)
-        content.sound = .default
-        content.interruptionLevel = .timeSensitive
-        content.threadIdentifier = miloNotifThreadId(sessionId ?? "")
-        var info: [String: Any] = ["taskId": taskId, "status": failed ? "failed" : "completed"]
-        if let sid = sessionId, !sid.isEmpty {
-            info["sessionId"] = sid
-        }
-        content.userInfo = info
-        if incrementBadge {
-            let nextBadge = UIApplication.shared.applicationIconBadgeNumber + 1
-            content.badge = NSNumber(value: max(1, nextBadge))
+        let resolvedKind = (mediaKind ?? "").isEmpty
+            ? miloNotifMediaKind(mediaPath ?? "")
+            : (mediaKind ?? "")
+
+        let dispatchNotification: (UNNotificationAttachment?) -> Void = { attachment in
+            let content = UNMutableNotificationContent()
+            content.title = miloDefaultNotifTitle(title ?? "")
+            if let sub = subtitle, !sub.isEmpty {
+                content.subtitle = sub
+            }
+            content.body = attachment != nil
+                ? miloDefaultNotifBody(body ?? "", failed)
+                : miloFormatNotifBody(body ?? "", failed, resolvedKind)
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+            content.threadIdentifier = miloNotifThreadId(sessionId ?? "")
+            if let att = attachment {
+                content.attachments = [att]
+            }
+            var info: [String: Any] = ["taskId": taskId, "status": failed ? "failed" : "completed"]
+            if let sid = sessionId, !sid.isEmpty {
+                info["sessionId"] = sid
+            }
+            content.userInfo = info
+            if incrementBadge {
+                let nextBadge = UIApplication.shared.applicationIconBadgeNumber + 1
+                content.badge = NSNumber(value: max(1, nextBadge))
+            }
+
+            let request = UNNotificationRequest(
+                identifier: miloNotifIdentifier(taskId),
+                content: content,
+                trigger: nil
+            )
+            UNUserNotificationCenter.current().add(request) { _ in
+                completion?()
+            }
         }
 
-        let request = UNNotificationRequest(
-            identifier: miloNotifIdentifier(taskId),
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        if let mPath = mediaPath, !mPath.isEmpty, !resolvedKind.isEmpty {
+            fetchNotificationAttachment(mediaPath: mPath, taskId: taskId) { attachment in
+                DispatchQueue.main.async {
+                    dispatchNotification(attachment)
+                }
+            }
+        } else {
+            dispatchNotification(nil)
+        }
+    }
+
+    /// Downloads image, video, or audio over mTLS and prepares a UNNotificationAttachment.
+    /// Converts .webp images to .png because UNNotificationAttachment only supports JPEG/PNG/GIF/MP4/MOV/MP3/M4A/WAV.
+    private func fetchNotificationAttachment(
+        mediaPath: String,
+        taskId: String,
+        completion: @escaping (UNNotificationAttachment?) -> Void
+    ) {
+        guard let baseURL = MiloMtlsStore.shared.serverURL,
+              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            completion(nil)
+            return
+        }
+        comps.path = "/api/files/content"
+        comps.queryItems = [
+            URLQueryItem(name: "path", value: mediaPath),
+            URLQueryItem(name: "raw", value: "1")
+        ]
+        guard let mediaURL = comps.url else {
+            completion(nil)
+            return
+        }
+
+        let ext = miloNotifMediaExtension(mediaPath)
+        guard !ext.isEmpty else {
+            completion(nil)
+            return
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
+        let delegate = MiloMtlsURLSessionDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+
+        var req = URLRequest(url: mediaURL)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+
+        session.dataTask(with: req) { data, response, error in
+            defer { session.finishTasksAndInvalidate() }
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let data = data,
+                  !data.isEmpty,
+                  data.count <= 15 * 1024 * 1024 else {
+                completion(nil)
+                return
+            }
+
+            var finalData = data
+            var finalExt = ext
+            if ext == "webp" || ext == "bmp" {
+                if let img = UIImage(data: data), let pngData = img.pngData() {
+                    finalData = pngData
+                    finalExt = "png"
+                } else {
+                    completion(nil)
+                    return
+                }
+            }
+
+            let tempDir = FileManager.default.temporaryDirectory
+            let safeTask = taskId.replacingOccurrences(of: "/", with: "_")
+            let fileURL = tempDir.appendingPathComponent("milo-att-\(safeTask)-\(UUID().uuidString).\(finalExt)")
+            do {
+                try finalData.write(to: fileURL, options: .atomic)
+                let attachment = try UNNotificationAttachment(identifier: "milo-media-\(safeTask)", url: fileURL, options: nil)
+                completion(attachment)
+            } catch {
+                try? FileManager.default.removeItem(at: fileURL)
+                completion(nil)
+            }
+        }.resume()
     }
 
     func handleDidEnterBackground() {
@@ -649,6 +767,7 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
             }
 
             var stillPending = 0
+            let group = DispatchGroup()
             for item in tasks {
                 guard let id = item["id"] as? String,
                       let status = item["status"] as? String else { continue }
@@ -657,15 +776,27 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
                 } else if miloIsTerminalTaskStatus(status) {
                     if self.markTaskIfUnseen(id) {
                         let sid = item["sessionId"] as? String
+                        let preview = item["notificationPreview"] as? [String: Any]
+                        let title = (preview?["title"] as? String) ?? (item["prompt"] as? String)
+                        let subtitle = preview?["subtitle"] as? String
+                        let body = (preview?["body"] as? String) ?? (item["error"] as? String)
+                        let mediaPath = preview?["mediaPath"] as? String
+                        let mediaKind = preview?["mediaKind"] as? String
+                        group.enter()
                         DispatchQueue.main.async {
                             self.scheduleLocalNotification(
                                 taskId: id,
                                 sessionId: sid,
                                 failed: status == "failed",
-                                title: nil,
-                                body: nil,
+                                title: title,
+                                subtitle: subtitle,
+                                body: body,
+                                mediaPath: mediaPath,
+                                mediaKind: mediaKind,
                                 incrementBadge: true
-                            )
+                            ) {
+                                group.leave()
+                            }
                         }
                     }
                 }
@@ -674,7 +805,9 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
             if stillPending > 0 {
                 self.scheduleBackgroundRefresh()
             }
-            task.setTaskCompleted(success: true)
+            group.notify(queue: .global(qos: .utility)) {
+                task.setTaskCompleted(success: true)
+            }
         }
 
         task.expirationHandler = {
@@ -1226,13 +1359,19 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let sessionId = body["sessionId"] as? String
             let status = (body["status"] as? String) ?? "completed"
             let title = body["title"] as? String
+            let subtitle = body["subtitle"] as? String
             let text = body["body"] as? String
+            let mediaPath = body["mediaPath"] as? String
+            let mediaKind = body["mediaKind"] as? String
             MiloNotificationManager.shared.notifyCompletion(
                 taskId: taskId,
                 sessionId: sessionId,
                 status: status,
                 title: title,
-                body: text
+                subtitle: subtitle,
+                body: text,
+                mediaPath: mediaPath,
+                mediaKind: mediaKind
             )
         case "openProfileImporter":
             openProfilePicker()

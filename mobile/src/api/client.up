@@ -41,6 +41,14 @@ export interface TaskRecord {
   startedAt: string | null;
   completedAt: string | null;
   error: string | null;
+  notificationPreview?: {
+    title: string;
+    subtitle?: string;
+    body: string;
+    mediaPath?: string;
+    mediaKind?: 'image' | 'video' | 'audio';
+    imageUrl?: string;
+  };
 }
 
 export interface TaskEventRecord {

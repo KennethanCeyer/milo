@@ -78,6 +78,96 @@ public func miloDefaultNotifBody(_ body: String, _ failed: Bool) -> String {
     return "Response ready."
 }
 
+public func miloNotifMediaExtension(_ pathOrUrl: String) -> String {
+    var lower = pathOrUrl.lowercased()
+    if lower.hasSuffix(".png") {
+        return "png"
+    }
+    if lower.hasSuffix(".jpg") {
+        return "jpg"
+    }
+    if lower.hasSuffix(".jpeg") {
+        return "jpg"
+    }
+    if lower.hasSuffix(".gif") {
+        return "gif"
+    }
+    if lower.hasSuffix(".webp") {
+        return "webp"
+    }
+    if lower.hasSuffix(".heic") {
+        return "heic"
+    }
+    if lower.hasSuffix(".bmp") {
+        return "bmp"
+    }
+    if lower.hasSuffix(".tex") {
+        return "png"
+    }
+    if lower.hasSuffix(".mp4") {
+        return "mp4"
+    }
+    if lower.hasSuffix(".mov") {
+        return "mov"
+    }
+    if lower.hasSuffix(".m4v") {
+        return "m4v"
+    }
+    if lower.hasSuffix(".mp3") {
+        return "mp3"
+    }
+    if lower.hasSuffix(".m4a") {
+        return "m4a"
+    }
+    if lower.hasSuffix(".wav") {
+        return "wav"
+    }
+    if lower.hasSuffix(".aac") {
+        return "aac"
+    }
+    return ""
+}
+
+public func miloNotifMediaKind(_ pathOrUrl: String) -> String {
+    var ext = miloNotifMediaExtension(pathOrUrl)
+    if ((((((ext == "png") || (ext == "jpg")) || (ext == "gif")) || (ext == "webp")) || (ext == "heic")) || (ext == "bmp")) {
+        return "image"
+    }
+    if (((ext == "mp4") || (ext == "mov")) || (ext == "m4v")) {
+        return "video"
+    }
+    if ((((ext == "mp3") || (ext == "m4a")) || (ext == "wav")) || (ext == "aac")) {
+        return "audio"
+    }
+    return ""
+}
+
+public func miloNotifMediaTag(_ mediaKind: String) -> String {
+    var k = mediaKind.lowercased()
+    if (k == "image") {
+        return "[Image]"
+    }
+    if (k == "video") {
+        return "[Video]"
+    }
+    if (k == "audio") {
+        return "[Audio]"
+    }
+    return ""
+}
+
+public func miloFormatNotifBody(_ body: String, _ failed: Bool, _ mediaKind: String) -> String {
+    var base = miloDefaultNotifBody(body, failed)
+    var tag = miloNotifMediaTag(mediaKind)
+    if (tag.count == 0) {
+        return base
+    }
+    if base.hasPrefix(tag) {
+        return base
+    }
+    return "\(tag) \(base)"
+}
+
 public func miloNotifIdentifier(_ taskId: String) -> String {
     return "milo-task-\(taskId)"
 }

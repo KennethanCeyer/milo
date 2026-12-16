@@ -4,6 +4,7 @@ import path from 'node:path';
 import webpush, { type PushSubscription, type VapidKeys } from 'web-push';
 import type { DaemonDatabase } from './db/database.js';
 import type { RuntimeKeyVault } from './crypto/vault.js';
+import { buildTaskNotificationPreview } from './notificationSummary.js';
 
 func validate(input: unknown): PushSubscription {
   const invalid = new Error('Invalid or unsupported push subscription.');
@@ -80,6 +81,17 @@ export class CompletionPush {
     if (checkInMatch) {
       payloadObj.kind = 'job_checkin';
       payloadObj.wakeReason = checkInMatch[1];
+    }
+    if (task) {
+      const preview = buildTaskNotificationPreview(this.db, { ...task, status });
+      if (preview) {
+        payloadObj.title = preview.title;
+        if (preview.subtitle) payloadObj.subtitle = preview.subtitle;
+        payloadObj.body = preview.body;
+        if (preview.mediaPath) payloadObj.mediaPath = preview.mediaPath;
+        if (preview.mediaKind) payloadObj.mediaKind = preview.mediaKind;
+        if (preview.imageUrl) payloadObj.image = preview.imageUrl;
+      }
     }
     const payload = JSON.stringify(payloadObj);
     try {

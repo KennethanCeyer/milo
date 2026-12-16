@@ -9,8 +9,11 @@ self.addEventListener('push', event => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const visible = windows.some(client => client.focused && client.visibilityState === 'visible');
     const failed = payload.status === 'failed';
-    let body = failed ? 'Request failed. Open the conversation for details.' : 'Response ready.';
-    if (payload.kind === 'job_checkin') {
+    const title = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : 'Milo';
+    let body = typeof payload.body === 'string' && payload.body.trim()
+      ? payload.body.trim()
+      : (failed ? 'Request failed. Open the conversation for details.' : 'Response ready.');
+    if (!payload.body && payload.kind === 'job_checkin') {
       const reason = payload.wakeReason;
       if (failed) {
         body = 'Background job check failed. Open the conversation for details.';
@@ -22,13 +25,22 @@ self.addEventListener('push', event => {
         body = 'Scheduled background job check-in arrived.';
       }
     }
-    await self.registration.showNotification('Milo', {
+    if (payload.mediaKind === 'video' && !body.startsWith('[Video]')) {
+      body = '[Video] ' + body;
+    } else if (payload.mediaKind === 'audio' && !body.startsWith('[Audio]')) {
+      body = '[Audio] ' + body;
+    }
+    const notifOpts = {
       body,
       icon: '/icon-192.png',
       tag: 'milo-' + (payload.taskId || 'response'),
       data: { sessionId: payload.sessionId },
       ...(visible ? { silent: true } : { vibrate: [35] })
-    });
+    };
+    if (typeof payload.image === 'string' && payload.image.startsWith('/api/files/content?')) {
+      notifOpts.image = payload.image;
+    }
+    await self.registration.showNotification(title, notifOpts);
   })());
 });
 

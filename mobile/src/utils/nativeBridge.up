@@ -41,7 +41,10 @@ export interface MiloNativeBridge {
       sessionId?: string | null;
       status: 'completed' | 'failed';
       title?: string;
+      subtitle?: string;
       body?: string;
+      mediaPath?: string;
+      mediaKind?: 'image' | 'video' | 'audio';
     }): void;
   };
 }
@@ -78,7 +81,10 @@ export func nativeNotifyCompletion(payload: {
   sessionId?: string | null;
   status: 'completed' | 'failed';
   title?: string;
+  subtitle?: string;
   body?: string;
+  mediaPath?: string;
+  mediaKind?: 'image' | 'video' | 'audio';
 }): void {
   getMiloNative()?.notifications.notify(payload);
 }

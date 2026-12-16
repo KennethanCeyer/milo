@@ -8,6 +8,7 @@ import { saveAttachments } from './files/attachments.js';
 import { ModelCatalog } from './agent/catalog.js';
 import { normalizeFingerprint, type RuntimeKeyVault } from './crypto/vault.js';
 import type { DaemonDatabase } from './db/database.js';
+import { buildTaskNotificationPreview } from './notificationSummary.js';
 import type { WorkspaceManager } from './files/workspace.js';
 import { ktexToPng } from './files/ktex.js';
 import type { QueueManager, DaemonStreamEvent } from './queue/manager.js';
@@ -519,8 +520,18 @@ export class DaemonServer {
       if (pathname === '/api/queue' && method === 'GET') {
         const limit = Number(url.searchParams.get('limit') ?? '100');
         const sessionId = url.searchParams.get('sessionId') ?? undefined;
+        const rawTasks = this.opts.queue.listTasks(Number.isFinite(limit) ? limit : 100, sessionId);
+        let previewBudget = 30;
+        const tasks = rawTasks.map((t) => {
+          if (previewBudget > 0 && (t.status === 'completed' || t.status === 'failed')) {
+            previewBudget -= 1;
+            const notificationPreview = buildTaskNotificationPreview(this.opts.db, t);
+            if (notificationPreview) return { ...t, notificationPreview };
+          }
+          return t;
+        });
         sendJson(res, 200, {
-          tasks: this.opts.queue.listTasks(Number.isFinite(limit) ? limit : 100, sessionId),
+          tasks,
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
           vault: this.opts.vault.getStatus()

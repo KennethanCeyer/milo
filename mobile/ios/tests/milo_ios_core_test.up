@@ -1,4 +1,4 @@
-import miloNativeVersion, miloBgRefreshIdentifier, miloMtlsKeychainService, miloUrlCacheMemoryBytes, miloUrlCacheDiskBytes, MiloHapticSpec, resolveMiloHaptic, miloDefaultNotifTitle, miloDefaultNotifBody, miloNotifIdentifier, miloNotifThreadId, miloShouldUseForegroundHaptic, miloNotifEffectiveEnabled, miloIsPendingTaskStatus, miloIsTerminalTaskStatus, miloIsPairingURLParts, miloIsValidHttpScheme, miloClassifyIncomingURL, miloPairingHttpError, miloBase64PaddingNeeded, MiloSeenTaskTracker from milo_ios_core
+import miloNativeVersion, miloBgRefreshIdentifier, miloMtlsKeychainService, miloUrlCacheMemoryBytes, miloUrlCacheDiskBytes, MiloHapticSpec, resolveMiloHaptic, miloDefaultNotifTitle, miloDefaultNotifBody, miloNotifMediaExtension, miloNotifMediaKind, miloNotifMediaTag, miloFormatNotifBody, miloNotifIdentifier, miloNotifThreadId, miloShouldUseForegroundHaptic, miloNotifEffectiveEnabled, miloIsPendingTaskStatus, miloIsTerminalTaskStatus, miloIsPairingURLParts, miloIsValidHttpScheme, miloClassifyIncomingURL, miloPairingHttpError, miloBase64PaddingNeeded, MiloSeenTaskTracker from milo_ios_core
 
 test "milo iOS constants" {
     assertEq(miloNativeVersion(), "1.0.0")
@@ -43,6 +43,15 @@ test "milo iOS notification policies" {
     assertEq(miloDefaultNotifBody("", false), "Response ready.")
     assertEq(miloDefaultNotifBody("", true), "Request failed. Open the conversation for details.")
     assertEq(miloNotifIdentifier("abc"), "milo-task-abc")
+    assertEq(miloNotifMediaExtension("media/demo.MP4"), "mp4")
+    assertEq(miloNotifMediaExtension("preview.WEBP"), "webp")
+    assertEq(miloNotifMediaKind("media/preview.png"), "image")
+    assertEq(miloNotifMediaKind("media/demo.mp4"), "video")
+    assertEq(miloNotifMediaKind("audio/voice.m4a"), "audio")
+    assertEq(miloNotifMediaKind("notes/readme.md"), "")
+    assertEq(miloNotifMediaTag("video"), "[Video]")
+    assertEq(miloFormatNotifBody("Rendered preview", false, "image"), "[Image] Rendered preview")
+    assertEq(miloFormatNotifBody("Done", false, ""), "Done")
     assertEq(miloNotifThreadId(""), "milo-responses")
     assertEq(miloNotifThreadId("s-1"), "s-1")
 
