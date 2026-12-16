@@ -697,13 +697,17 @@ describe('Milo App Components & Project/Session Flows', () => {
     render(
       <RichMessage
         content={
-          '# Heading\n\n**Bold text** with *italic*, ~~old~~, [docs](https://example.com), [icon](workspace://modicon.tex)\n\n- See [pic](workspace://a.png), [aud](workspace://b.mp3), [vid](workspace://c.mp4) and `inlineCode`\n\n1. First item\n2. Second item\n\n| Platform | Status | Cost |\n| :--- | :---: | ---: |\n| **Linux** | OK<br>Ready | `$18` |\n| macOS | [cfg](workspace://src/app.ts) | $0 |\n\n---\n\n> Quoted summary'
+          '# Heading\n\n**Bold text** with ***both***, *italic*, ~~old~~, [docs](https://example.com), [icon](workspace://modicon.tex)\n\n- [x] Finished step\n- [ ] Next step\n\n- See [pic](workspace://a.png), [aud](workspace://b.mp3), [vid](workspace://c.mp4) and `inlineCode`\n\n1. First item\n2. Second item\n\n| Platform | Status | Cost |\n| :--- | :---: | ---: |\n| **Linux** | OK<br>Ready | `$18` |\n| macOS | [cfg](workspace://src/app.ts) | $0 |\n\n---\n\n> Quoted summary'
         }
         onOpenFile={onTableFileOpen}
       />
     );
     expect(screen.getByText('inlineCode')).toBeInTheDocument();
     expect(screen.getByText('Bold text')).toBeInTheDocument();
+    expect(screen.getByText('both')).toBeInTheDocument();
+    expect(screen.getByTestId('rich-task-list')).toBeInTheDocument();
+    expect(screen.getByText('Finished step')).toBeInTheDocument();
+    expect(screen.getByText('Next step')).toBeInTheDocument();
     expect(screen.getByText('First item')).toBeInTheDocument();
     const tableWrap = screen.getByTestId('rich-table');
     expect(within(tableWrap).getByRole('table')).toBeInTheDocument();

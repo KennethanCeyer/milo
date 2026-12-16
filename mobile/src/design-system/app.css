@@ -642,6 +642,40 @@ button {
   border-bottom: none;
 }
 
+.answer-table tbody td .inline-code {
+  word-break: break-word;
+}
+
+.answer-task-list {
+  list-style: none;
+  padding-left: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.answer-task-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.answer-task-list li .task-check {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+
+.answer-task-list li.is-checked .task-check {
+  color: var(--text-primary);
+}
+
+.answer-task-list li.is-checked > span {
+  color: var(--text-secondary);
+}
+
 .answer-hr {
   border: none;
   border-top: 1px solid var(--border-subtle);

@@ -82,6 +82,24 @@ if [ "$DRY_RUN" -eq 1 ]; then
   PROJECT_NUMBER="<PROJECT_NUMBER>"
   VM_SA_EMAIL="<VM_ATTACHED_SA_EMAIL>"
 else
+  if ! command -v gcloud >/dev/null 2>&1; then
+    echo "ERROR: gcloud CLI not found. Install Google Cloud SDK and run 'gcloud auth login'." >&2
+    exit 1
+  fi
+  if [ -z "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -n1)" ]; then
+    echo "ERROR: No active gcloud account. Run 'gcloud auth login' before setup-wif-cd.sh." >&2
+    exit 1
+  fi
+  if [ "$SKIP_GH" -eq 0 ]; then
+    if ! command -v gh >/dev/null 2>&1; then
+      echo "ERROR: gh CLI not found. Install GitHub CLI or re-run with --skip-gh." >&2
+      exit 1
+    fi
+    if ! gh auth status >/dev/null 2>&1; then
+      echo "ERROR: gh CLI is not authenticated. Run 'gh auth login' or re-run with --skip-gh." >&2
+      exit 1
+    fi
+  fi
   PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
   VM_SA_EMAIL="$(gcloud compute instances describe "$VM_NAME" --project="$PROJECT_ID" --zone="$ZONE" --format='value(serviceAccounts[0].email)' 2>/dev/null || true)"
 fi

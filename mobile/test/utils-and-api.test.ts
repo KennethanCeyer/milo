@@ -111,6 +111,20 @@ describe('fileLinks utilities', () => {
     expect(nonTable.some((b) => b.kind === 'table')).toBe(false);
     expect(nonTable.some((b) => b.kind === 'hr')).toBe(true);
 
+    // GFM task lists and ***bold italic*** inline formatting
+    const taskBlocks = parseRichMessage('- [x] ***Done*** task\n- [ ] Pending task\n- Regular bullet');
+    expect(taskBlocks[0].kind).toBe('task_list');
+    if (taskBlocks[0].kind === 'task_list') {
+      expect(taskBlocks[0].items).toHaveLength(2);
+      expect(taskBlocks[0].items[0].checked).toBe(true);
+      expect(taskBlocks[0].items[0].tokens[0]).toEqual({
+        kind: 'strong',
+        children: [{ kind: 'em', children: [{ kind: 'text', value: 'Done' }] }]
+      });
+      expect(taskBlocks[0].items[1].checked).toBe(false);
+    }
+    expect(taskBlocks[1].kind).toBe('list');
+
     expect(inferLanguageFromPath('repos/dst-mods/yes-chef/modmain.lua')).toBe('lua');
     expect(inferLanguageFromPath('repos/up/main.go')).toBe('go');
     expect(inferLanguageFromPath('Dockerfile')).toBe('dockerfile');

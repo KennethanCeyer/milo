@@ -191,6 +191,13 @@ describe('QueueManager & AgentRunner sequential execution, steering, reorder, ca
       const cmdRes = await executeWorkspaceTool(ws, 'run_command', { command: 'echo $GEMINI_API_KEY && pwd' });
       expect(cmdRes.ok).toBe(true);
       expect(String(cmdRes.stdout).trim()).toContain(ws.rootDir);
+      // Verify HOME/.local/bin is automatically prepended to PATH when present
+      const localBin = path.join(tmp, '.local', 'bin');
+      fs.mkdirSync(localBin, { recursive: true });
+      fs.writeFileSync(path.join(localBin, 'milo-local-bin-probe'), '#!/bin/sh\necho "local-bin-ok"\n', { mode: 0o755 });
+      const probeRes = await executeWorkspaceTool(ws, 'run_command', { command: 'milo-local-bin-probe' });
+      expect(probeRes.ok).toBe(true);
+      expect(String(probeRes.stdout).trim()).toBe('local-bin-ok');
       expect((await executeWorkspaceTool(ws, 'run_command', { command: '   ' })).ok).toBe(false);
       expect((await executeWorkspaceTool(ws, 'delete_file', { path: 'a.txt' })).ok).toBe(true);
       expect((await executeWorkspaceTool(ws, 'unknown_tool', {})).ok).toBe(false);

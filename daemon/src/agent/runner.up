@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
@@ -649,9 +650,16 @@ export interface ToolExecutionContext {
 }
 
 func buildSafeEnv(workspaceRoot: string): Record<string, string> {
+  const homeDir = process.env.AGY_DATA_DIR ?? workspaceRoot;
+  const basePath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const localBin = path.join(homeDir, '.local', 'bin');
+  const pathParts = basePath.split(path.delimiter).filter(Boolean);
+  const effectivePath = fs.existsSync(localBin) && !pathParts.includes(localBin)
+    ? `${localBin}${path.delimiter}${basePath}`
+    : basePath;
   return {
-    PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-    HOME: process.env.AGY_DATA_DIR ?? workspaceRoot,
+    PATH: effectivePath,
+    HOME: homeDir,
     LANG: 'C.UTF-8',
     TERM: 'dumb',
     ...(process.env.GH_CONFIG_DIR ? { GH_CONFIG_DIR: process.env.GH_CONFIG_DIR } : {})

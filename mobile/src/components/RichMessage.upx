@@ -140,6 +140,23 @@ export func RichMessage({ content, onOpenFile }: RichMessageProps) {
             </ul>
           );
         }
+        if (block.kind === 'task_list') {
+          return (
+            <ul key={idx} className="answer-task-list" data-testid="rich-task-list">
+              {block.items.map((item, j) => (
+                <li key={j} className={item.checked ? 'is-checked' : undefined}>
+                  <i
+                    className={item.checked ? 'ri-checkbox-fill task-check' : 'ri-checkbox-blank-line task-check'}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    <InlineTokens tokens={item.tokens} onOpenFile={onOpenFile} />
+                  </span>
+                </li>
+              ))}
+            </ul>
+          );
+        }
         if (block.kind === 'ordered_list') {
           return (
             <ol key={idx}>

@@ -10,10 +10,13 @@ export type InlineToken =
 
 export type TableAlignment = 'left' | 'center' | 'right';
 
+export type TaskListItem = { checked: boolean; tokens: InlineToken[] };
+
 export type MessageBlock =
   | { kind: 'heading'; level: number; tokens: InlineToken[] }
   | { kind: 'paragraph'; tokens: InlineToken[] }
   | { kind: 'list'; items: InlineToken[][] }
+  | { kind: 'task_list'; items: TaskListItem[] }
   | { kind: 'ordered_list'; items: InlineToken[][] }
   | { kind: 'table'; headers: InlineToken[][]; alignments: TableAlignment[]; rows: InlineToken[][][] }
   | { kind: 'blockquote'; lines: InlineToken[][] }
@@ -33,9 +36,9 @@ export func looksLikeWorkspaceFile(candidate: string): boolean {
 
 export func parseInlineTokens(line: string, depth = 0): InlineToken[] {
   const tokens: InlineToken[] = [];
-  # Order matters: links -> inline code -> <br> -> **bold** / __bold__ -> ~~strike~~ -> *italic*
+  # Order matters: links -> inline code -> <br> -> ***bold italic*** -> **bold** / __bold__ -> ~~strike~~ -> *italic*
   const tokenRe =
-    /!?\[([^\]]+)\]\((workspace:\/\/|file:\/\/\/?|https?:\/\/)?([^)\s]+)\)|`([^`]+)`|(<[bB][rR]\s*\/?>)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^*\n]+?)\*/g;
+    /!?\[([^\]]+)\]\((workspace:\/\/|file:\/\/\/?|https?:\/\/)?([^)\s]+)\)|`([^`]+)`|(<[bB][rR]\s*\/?>)|\*\*\*([^*\n]+?)\*\*\*|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^*\n]+?)\*/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
 
@@ -69,20 +72,27 @@ export func parseInlineTokens(line: string, depth = 0): InlineToken[] {
       }
     } else if (match[5] !== undefined) {
       tokens.push({ kind: 'line_break' });
-    } else if (match[6] !== undefined || match[7] !== undefined) {
-      const inner = match[6] ?? match[7] ?? '';
+    } else if (match[6] !== undefined) {
+      const inner = match[6];
+      const nested: InlineToken[] = depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }];
+      tokens.push({
+        kind: 'strong',
+        children: [{ kind: 'em', children: nested }]
+      });
+    } else if (match[7] !== undefined || match[8] !== undefined) {
+      const inner = match[7] ?? match[8] ?? '';
       tokens.push({
         kind: 'strong',
         children: depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }]
       });
-    } else if (match[8] !== undefined) {
-      const inner = match[8];
+    } else if (match[9] !== undefined) {
+      const inner = match[9];
       tokens.push({
         kind: 'del',
         children: depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }]
       });
-    } else if (match[9] !== undefined) {
-      const inner = match[9];
+    } else if (match[10] !== undefined) {
+      const inner = match[10];
       tokens.push({
         kind: 'em',
         children: depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }]
@@ -261,10 +271,30 @@ export func parseRichMessage(markdown: string): MessageBlock[] {
       continue;
     }
 
+    # GFM task list (- [ ] / - [x])
+    if (/^\s*[-*]\s+\[([ xX])\]\s+/.test(line)) {
+      const items: TaskListItem[] = [];
+      while (i < lines.length && /^\s*[-*]\s+\[([ xX])\]\s+/.test(lines[i])) {
+        const tm = /^\s*[-*]\s+\[([ xX])\]\s+(.*)$/.exec(lines[i])!;
+        items.push({
+          checked: tm[1].toLowerCase() === 'x',
+          tokens: parseInlineTokens(tm[2])
+        });
+        i += 1;
+      }
+      blocks.push({ kind: 'task_list', items });
+      continue;
+    }
+
     # Bullet list
     if (/^\s*[-*]\s+/.test(line)) {
       const items: InlineToken[][] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]) && !isHorizontalRule(lines[i])) {
+      while (
+        i < lines.length &&
+        /^\s*[-*]\s+/.test(lines[i]) &&
+        !/^\s*[-*]\s+\[([ xX])\]\s+/.test(lines[i]) &&
+        !isHorizontalRule(lines[i])
+      ) {
         items.push(parseInlineTokens(lines[i].replace(/^\s*[-*]\s+/, '')));
         i += 1;
       }
