@@ -77,6 +77,8 @@ func buildUpstreamWireRequest(c: Context) -> str {
     if inm != "" { sb.append("If-None-Match: " + inm + "\r\n") }
     leId = sanitizeHeaderValue(c.header("last-event-id"))
     if leId != "" { sb.append("Last-Event-ID: " + leId + "\r\n") }
+    idem = sanitizeHeaderValue(c.header("x-idempotency-key"))
+    if idem != "" { sb.append("X-Idempotency-Key: " + idem + "\r\n") }
     bd = c.body()
     if len(bd) > 0 { sb.append("Content-Length: " + str(len(bd)) + "\r\n") }
     sb.append("Connection: close\r\n\r\n")
@@ -119,6 +121,9 @@ func forwardToMiloDaemon(c: Context) -> nil {
     uHost = c.config("upstreamHost", "127.0.0.1")
     uPort = c.config("upstreamPort", "9101").toInt()
     ufd = net.connect(uHost, uPort)
+    if ufd < 0 {
+        ufd = net.connect(uHost, uPort)
+    }
     if ufd < 0 {
         c.status(502).json("{\"error\":\"Milo backend daemon unavailable\"}")
         return

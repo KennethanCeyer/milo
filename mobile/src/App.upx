@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   bootstrapPairFromHash,
   DaemonApiClient,
+  isRetryableClientError,
   type DaemonStatusResponse,
   type HostActionRecord,
   type JobWatchSnapshot,
@@ -13,6 +14,7 @@ import {
   type TaskRecord,
   type TaskStatus
 } from './api/client';
+import { createClientRequestId, loadOutbox, saveOutbox, type OutboxItem } from './utils/outbox';
 import { DraftFiles, encodeFiles, maxBytes } from './components/Attachments';
 import { TaskTurn } from './components/TaskTurn';
 import { useTaskEvents } from './useTaskEvents';
@@ -78,6 +80,9 @@ export func App({ apiClient }: AppProps) {
     /^#session=(ses_[a-z0-9_-]+)$/i.exec(window.location.hash)?.[1] ?? null);
 
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [outbox, setOutbox] = useState<OutboxItem[]>(() => loadOutbox());
+  const outboxRef = useRef<OutboxItem[]>(outbox);
+  const flushingOutboxRef = useRef(false);
   const [hostActions, setHostActions] = useState<HostActionRecord[]>([]);
   const [jobWatches, setJobWatches] = useState<JobWatchSnapshot[]>([]);
   const [connected, setConnected] = useState<boolean | null>(null);
@@ -129,6 +134,66 @@ export func App({ apiClient }: AppProps) {
       setToast((curr) => (curr === msg ? null : curr));
     }, 1800);
   }, []);
+
+  const updateOutbox = useCallback((updater: (prev: OutboxItem[]) => OutboxItem[]) => {
+    setOutbox((prev) => {
+      const next = updater(prev);
+      outboxRef.current = next;
+      saveOutbox(next);
+      return next;
+    });
+  }, []);
+
+  const flushOutbox = useCallback(async () => {
+    if (flushingOutboxRef.current || outboxRef.current.length === 0) return;
+    flushingOutboxRef.current = true;
+    try {
+      while (outboxRef.current.length > 0) {
+        const item = outboxRef.current[0];
+        try {
+          if (item.kind === 'steer' && item.taskId) {
+            await api.steerTask(item.taskId, item.prompt, item.id);
+            updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
+            showToast('Steering synced');
+          } else {
+            const res = await api.enqueueTask(
+              item.prompt,
+              item.model,
+              item.thinkingBudget,
+              item.sessionId,
+              item.effort,
+              undefined,
+              item.liveSearch,
+              item.id
+            );
+            updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
+            queueRevision.current++;
+            setTasks((prev) => {
+              const existing = prev.find((t) => t.id === res.task.id);
+              if (existing && STATUS_RANK[existing.status] > STATUS_RANK[res.task.status]) {
+                return prev;
+              }
+              return [res.task, ...prev.filter((t) => t.id !== res.task.id)];
+            });
+            showToast('Queued request synced');
+          }
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : 'Network error';
+          if (isRetryableClientError(err)) {
+            updateOutbox((prev) =>
+              prev.map((x) => (x.id === item.id ? { ...x, attempts: x.attempts + 1, lastError: reason } : x))
+            );
+            break;
+          }
+          # Non-retryable permanent error (4xx validation/auth): drop from outbox and surface error
+          updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
+          setSendError({ session: item.sessionId, message: formatErrorMessage(reason).summary });
+        }
+      }
+    } finally {
+      flushingOutboxRef.current = false;
+    }
+  }, [api, showToast, updateOutbox]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', effectiveTheme);
@@ -211,14 +276,28 @@ export func App({ apiClient }: AppProps) {
         const { taskId, event } = packet;
         if (event.type !== 'status' || typeof event.payload.status !== 'string') return;
         const status = event.payload.status as TaskStatus;
+        const reason = typeof event.payload.reason === 'string' ? event.payload.reason : '';
+        const allowRequeue = status === 'queued' && (reason === 'retry_scheduled' || reason === 'paused_for_restart');
         queueRevision.current++;
         setTasks((prev) => prev.map((task) => {
-          if (task.id !== taskId || STATUS_RANK[task.status] >= STATUS_RANK[status]) return task;
+          if (task.id !== taskId) return task;
+          if (!allowRequeue && STATUS_RANK[task.status] >= STATUS_RANK[status]) return task;
           return {
-            ...task, status,
-            startedAt: status === 'running' ? task.startedAt ?? event.createdAt : task.startedAt,
+            ...task,
+            status,
+            startedAt: status === 'running' ? task.startedAt ?? event.createdAt : (allowRequeue ? null : task.startedAt),
             completedAt: STATUS_RANK[status] === 2 ? event.createdAt : null,
-            error: typeof event.payload.error === 'string' ? event.payload.error : task.error
+            retryCount: typeof event.payload.retryCount === 'number' ? event.payload.retryCount : task.retryCount,
+            maxRetries: typeof event.payload.maxRetries === 'number' ? event.payload.maxRetries : task.maxRetries,
+            nextRetryAt: status === 'queued' && typeof event.payload.nextRetryAt === 'string'
+              ? event.payload.nextRetryAt
+              : (status === 'running' || STATUS_RANK[status] === 2 ? null : task.nextRetryAt),
+            lastError: reason === 'retry_scheduled' && typeof event.payload.error === 'string'
+              ? event.payload.error
+              : (status === 'completed' ? null : task.lastError),
+            error: status === 'failed' && typeof event.payload.error === 'string'
+              ? event.payload.error
+              : (allowRequeue ? null : task.error)
           };
         }));
       }
@@ -250,13 +329,20 @@ export func App({ apiClient }: AppProps) {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         void refreshAll();
+        void flushOutbox();
       }
     };
     const handleFocus = () => {
       void refreshAll();
+      void flushOutbox();
+    };
+    const handleOnline = () => {
+      void refreshAll();
+      void flushOutbox();
     };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
 
     return () => {
       navigator.serviceWorker?.removeEventListener('message', openNotification);
@@ -264,9 +350,29 @@ export func App({ apiClient }: AppProps) {
       unsub();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
     };
     # eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
+
+  const prevConnectedRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const wasConnected = prevConnectedRef.current;
+    prevConnectedRef.current = connected;
+    if (connected === true && wasConnected !== true && outboxRef.current.length > 0) {
+      void flushOutbox();
+    }
+  }, [connected, flushOutbox]);
+
+  useEffect(() => {
+    if (outbox.length === 0) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void flushOutbox();
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [outbox.length, flushOutbox]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
@@ -363,21 +469,36 @@ export func App({ apiClient }: AppProps) {
     if (el) el.scrollTop = el.scrollHeight;
   };
 
+  const sessionOutbox = useMemo(
+    () => (activeSessionId ? outbox.filter((item) => item.sessionId === activeSessionId) : []),
+    [outbox, activeSessionId]
+  );
+
   const handleSubmitComposer = async () => {
     const text = composerText.trim() || (!steerMode && files.length ? 'Please review the attached files.' : '');
     if (!text || !activeSession || sendingRef.current || modelUnavailable) return;
     sendingRef.current = true;
     setSending(true);
     setSendError(null);
+    const clientRequestId = createClientRequestId();
+    const hasFiles = files.length > 0;
     try {
       if (steerMode && activeTask) {
-        await api.steerTask(activeTask.id, text);
+        await api.steerTask(activeTask.id, text, clientRequestId);
         showToast('Steering sent');
         setSteerTarget(null);
       } else {
-        const res = await api.enqueueTask(text, model, undefined, activeSession.id, effort,
-          files.length ? await encodeFiles(files) : undefined, liveSearch);
-        if (files.length) updateFiles([]);
+        const res = await api.enqueueTask(
+          text,
+          model,
+          undefined,
+          activeSession.id,
+          effort,
+          hasFiles ? await encodeFiles(files) : undefined,
+          liveSearch,
+          clientRequestId
+        );
+        if (hasFiles) updateFiles([]);
         queueRevision.current++;
         # Never downgrade a task whose SSE update already moved it to 'running'/'completed'
         setTasks((prev) => {
@@ -393,12 +514,43 @@ export func App({ apiClient }: AppProps) {
       if (!activeTask || steerMode) jumpToLatest();
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Request failed';
-      setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
+      if (!hasFiles && isRetryableClientError(err)) {
+        const pendingItem: OutboxItem = {
+          id: clientRequestId,
+          kind: steerMode && activeTask ? 'steer' : 'enqueue',
+          sessionId: activeSession.id,
+          taskId: steerMode && activeTask ? activeTask.id : undefined,
+          prompt: text,
+          model,
+          effort,
+          liveSearch,
+          createdAt: new Date().toISOString(),
+          attempts: 1,
+          lastError: reason
+        };
+        updateOutbox((prev) => [...prev, pendingItem]);
+        setComposerText('');
+        if (steerMode) setSteerTarget(null);
+        setEffortTrayOpen(false);
+        showToast('Offline · Queued locally, will sync automatically');
+      } else {
+        setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
+      }
     } finally {
       sendingRef.current = false;
       setSending(false);
     }
   };
+
+  const handleRetryNow = useCallback(async (taskId: string) => {
+    try {
+      await api.retryTaskNow(taskId);
+      showToast('Retrying immediately');
+      void refreshAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not trigger immediate retry');
+    }
+  }, [api, showToast]);
 
   useLayoutEffect(() => {
     if (inSessionView) jumpToLatest();
@@ -655,7 +807,8 @@ export func App({ apiClient }: AppProps) {
             ) : (
               orderedTurns.map((task) => (
                 <TaskTurn key={task.id} task={task} events={events[task.id]} sending={sending}
-                  onOpenFile={handleOpenFile} onReuse={reusePrompt} onRetry={(t) => void retryTask(t)} onToast={showToast} />
+                  onOpenFile={handleOpenFile} onReuse={reusePrompt} onRetry={(t) => void retryTask(t)}
+                  onRetryNow={(id) => void handleRetryNow(id)} onToast={showToast} />
               ))
             )}
 
@@ -685,6 +838,30 @@ export func App({ apiClient }: AppProps) {
             {connected === false && (
               <div className="stream-reconnecting" role="status">
                 <i className="ri-refresh-line" aria-hidden="true" /> Reconnecting to live updates…
+              </div>
+            )}
+            {sessionOutbox.length > 0 && (
+              <div className="offline-outbox-banner" data-testid="offline-outbox-banner" role="status">
+                <div className="offline-outbox-text">
+                  <i className="ri-cloud-off-line" aria-hidden="true" />
+                  <span>
+                    <strong>{sessionOutbox.length} queued locally</strong> · Waiting to sync:{' '}
+                    {sessionOutbox[0].prompt.slice(0, 60)}
+                  </span>
+                </div>
+                <div className="offline-outbox-actions">
+                  <button type="button" className="offline-outbox-btn" onClick={() => void flushOutbox()}>
+                    Sync now
+                  </button>
+                  <button
+                    type="button"
+                    className="offline-outbox-btn subtle"
+                    aria-label="Discard local queued request"
+                    onClick={() => updateOutbox((prev) => prev.filter((item) => item.id !== sessionOutbox[0].id))}
+                  >
+                    <i className="ri-close-line" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             )}
             {pendingTotal > 0 && (

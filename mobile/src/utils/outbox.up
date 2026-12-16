@@ -1,0 +1,53 @@
+export interface OutboxItem {
+  id: string;
+  kind: 'enqueue' | 'steer';
+  sessionId: string;
+  taskId?: string;
+  prompt: string;
+  model?: string;
+  thinkingBudget?: number;
+  effort?: string;
+  liveSearch?: boolean;
+  createdAt: string;
+  attempts: number;
+  lastError?: string;
+}
+
+const STORAGE_OUTBOX_KEY = 'milo_pending_outbox_v1';
+
+export func createClientRequestId(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `req_${Date.now().toString(36)}_${rand}`;
+}
+
+export func loadOutbox(): OutboxItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_OUTBOX_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is OutboxItem =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof item.id === 'string' &&
+        (item.kind === 'enqueue' || item.kind === 'steer') &&
+        typeof item.sessionId === 'string' &&
+        typeof item.prompt === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export func saveOutbox(items: OutboxItem[]): void {
+  try {
+    if (items.length === 0) {
+      localStorage.removeItem(STORAGE_OUTBOX_KEY);
+    } else {
+      localStorage.setItem(STORAGE_OUTBOX_KEY, JSON.stringify(items.slice(0, 50)));
+    }
+  } catch {
+    # Ignore storage quota or private browsing errors
+  }
+}

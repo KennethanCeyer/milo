@@ -493,7 +493,7 @@ describe('Milo App Components & Project/Session Flows', () => {
     await user.click(send);
     expect(await screen.findByText('Please reconnect')).toBeInTheDocument();
     expect(input).toHaveValue('Review code');
-    expect(api.enqueueTask).toHaveBeenCalledWith('Review code', 'codex:gpt-6.3-astra', undefined, 'ses_1', 'medium', undefined, false);
+    expect(api.enqueueTask).toHaveBeenCalledWith('Review code', 'codex:gpt-6.3-astra', undefined, 'ses_1', 'medium', undefined, false, expect.stringMatching(/^req_/));
     await user.click(send);
     expect(input).toHaveValue('');
     await user.click(screen.getByLabelText('Stop response'));
@@ -610,12 +610,12 @@ describe('Milo App Components & Project/Session Flows', () => {
     const input = screen.getByLabelText('Message input');
     await user.type(input, 'Build unit tests');
     await user.click(screen.getByRole('button', { name: 'Send' }));
-    await waitFor(() => expect(api.enqueueTask).toHaveBeenCalledWith('Build unit tests', 'gemini-4-argon', undefined, 'ses_1', 'high', undefined, false));
+    await waitFor(() => expect(api.enqueueTask).toHaveBeenCalledWith('Build unit tests', 'gemini-4-argon', undefined, 'ses_1', 'high', undefined, false, expect.stringMatching(/^req_/)));
 
     const steerToggle = screen.getAllByRole('button').find((b) => b.className.includes('composer-mode-btn'))!;
     await user.click(steerToggle);
     await user.type(input, 'Keep it brief{Enter}');
-    await waitFor(() => expect(api.steerTask).toHaveBeenCalledWith('tsk_run', 'Keep it brief'));
+    await waitFor(() => expect(api.steerTask).toHaveBeenCalledWith('tsk_run', 'Keep it brief', expect.stringMatching(/^req_/)));
 
     // 4. Open Inline Queue Sheet (NO Queue tab!) -> reorder, steer, cancel, delete
     await user.click(screen.getByTestId('inline-queue-btn'));

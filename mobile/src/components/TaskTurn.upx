@@ -14,6 +14,7 @@ interface TurnProps {
   onOpenFile: (path: string) => void;
   onReuse: (task: TaskRecord) => void;
   onRetry?: (task: TaskRecord) => void;
+  onRetryNow?: (taskId: string) => void;
   onToast: (text: string) => void;
   sending: boolean;
 }
@@ -51,12 +52,16 @@ func checkInReasonLabel(reason: string): string {
   }
 }
 
-export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReuse, onRetry, onToast, sending }: TurnProps) {
+export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReuse, onRetry, onRetryNow, onToast, sending }: TurnProps) {
   const { content, steps, sources } = useMemo(() => summarizeEvents(events ?? empty), [events]);
   const checkIn = useMemo(() => parseAutonomousCheckIn(task.prompt), [task.prompt]);
   const [checkInExpanded, setCheckInExpanded] = useState(false);
   const running = task.status === 'running';
   const finished = !running && task.status !== 'queued';
+  const retryWaiting = task.status === 'queued' && (task.retryCount ?? 0) > 0 && Boolean(task.nextRetryAt);
+  const retryInSec = retryWaiting && task.nextRetryAt
+    ? Math.max(0.0, Math.round((Date.parse(task.nextRetryAt) - Date.now()) / 1000.0))
+    : 0.0;
   const codex = isCodex(task.model);
   const emptyCompleted = task.status === 'completed' && !content.trim() && events !== undefined;
   const isAlertCheckIn = checkIn !== null && (
@@ -116,6 +121,7 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
           <span className="mono">{formatDuration((Date.parse(task.completedAt) - Date.parse(task.startedAt)) / 1000.0)}</span>
         )}
         {task.status === 'completed' && <span className="status-tag completed">Done</span>}
+        {retryWaiting && <span className="status-tag retrying">Retrying {task.retryCount}/{task.maxRetries ?? 20}</span>}
         {task.status === 'cancelled' && <span>Stopped</span>}
         {task.status === 'failed' && <span className="status-tag failed">Failed</span>}
       </div>
@@ -136,6 +142,25 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
           <i className="ri-global-line" aria-hidden="true" /> {title}
         </a>)}
       </div>}
+      {retryWaiting && (
+        <div className="retry-backoff-card" data-testid={`retry-backoff-${task.id}`} role="status">
+          <div className="retry-backoff-body">
+            <i className="ri-refresh-line spin" aria-hidden="true" />
+            <div>
+              <strong>
+                Connection interrupted · Auto-retrying ({task.retryCount}/{task.maxRetries ?? 20})
+                {retryInSec > 0.0 ? ` in ${retryInSec}s` : ' shortly'}
+              </strong>
+              {task.lastError && <div className="retry-backoff-detail">{task.lastError}</div>}
+            </div>
+          </div>
+          {onRetryNow && (
+            <button type="button" className="retry-backoff-btn" onClick={() => onRetryNow(task.id)}>
+              Retry now
+            </button>
+          )}
+        </div>
+      )}
       {task.error && task.status !== 'cancelled' && (
         <ErrorCard
           error={task.error}
