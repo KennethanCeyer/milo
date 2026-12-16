@@ -72,7 +72,16 @@ export class CompletionPush {
     if (!target || !this.vault.isAuthorizedClient(target.fingerprint)) return;
     const sub = this.db.pushSubscription(target.fingerprint);
     if (!sub) return;
-    const payload = JSON.stringify({ status, sessionId: target.sessionId, taskId });
+    const task = this.db.getTask(taskId);
+    const checkInMatch = task?.prompt
+      ? /^\[Autonomous Long-Running Job Check-In:\s*([a-z_]+)\]/.exec(task.prompt)
+      : null;
+    const payloadObj: Record<string, unknown> = { status, sessionId: target.sessionId, taskId };
+    if (checkInMatch) {
+      payloadObj.kind = 'job_checkin';
+      payloadObj.wakeReason = checkInMatch[1];
+    }
+    const payload = JSON.stringify(payloadObj);
     try {
       await this.send(validate(sub), payload, {
         TTL: 3600, urgency: 'high', timeout: 8000,

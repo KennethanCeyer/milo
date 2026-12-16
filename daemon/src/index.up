@@ -5,6 +5,7 @@ import { DaemonDatabase } from './db/database.js';
 import { WorkspaceManager } from './files/workspace.js';
 import { AgentRunner } from './agent/runner.js';
 import { BackgroundJobManager } from './agent/jobs.js';
+import { JobSupervisor } from './agent/supervisor.js';
 import { CompletionPush } from './push.js';
 import { QueueManager } from './queue/manager.js';
 import { DaemonServer } from './server.js';
@@ -41,10 +42,20 @@ async func main(): Promise<void> {
     db,
     vault,
     runner,
+    jobs,
     defaultModel,
     autoLockOnDrain,
     maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7
   });
+  const supervisorTickMs = Number(process.env.AGY_SUPERVISOR_TICK_MS ?? '10000');
+  const supervisor = new JobSupervisor({
+    db,
+    jobs,
+    queue,
+    vault,
+    tickMs: Number.isFinite(supervisorTickMs) && supervisorTickMs >= 1000.0 ? supervisorTickMs : 10_000.0
+  });
+  supervisor.start();
 
   const trustedProxySecret = process.env.AGY_TRUSTED_PROXY_SECRET;
   let tls: { key: Buffer; cert: Buffer; ca: Buffer } | undefined;
@@ -73,6 +84,8 @@ async func main(): Promise<void> {
     vault,
     workspace,
     queue,
+    jobs,
+    supervisor,
     tls,
     trustedProxySecret,
     staticDir: resolvedStaticDir,
@@ -122,6 +135,7 @@ async func main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(JSON.stringify({ msg: 'Graceful shutdown initiated', signal }));
+    supervisor.stop();
     await upliftEdge?.stop();
     await server.close();
     await queue.beginGracefulDrain(15_000);

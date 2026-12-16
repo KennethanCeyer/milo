@@ -322,6 +322,49 @@ class MiloHostActionRoutes {
     func remove(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
+## Nested `/api/jobs` route group for detached long-running background jobs.
+@routeGroup("/jobs", parent = MiloApiGroup, tag = "jobs")
+class MiloJobRoutes {
+    ## Lists tracked background jobs with live process telemetry.
+    @get("/")
+    @apiSummary("List detached background jobs")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Inspects status, elapsed time, and trailing logs of a background job.
+    @get("/:id")
+    @apiSummary("Inspect a background job")
+    func detail(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Stops a running background job process group.
+    @post("/:id/stop")
+    @apiSummary("Stop a running background job")
+    func stop(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/job-watches` route group for autonomous Sleep-and-Wake long-running job supervision.
+@routeGroup("/job-watches", parent = MiloApiGroup, tag = "job-watches")
+class MiloJobWatchRoutes {
+    ## Lists supervised long-running job watches enriched with live telemetry.
+    @get("/")
+    @apiSummary("List autonomous job watches")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Triggers an immediate autonomous check-in for a job watch.
+    @post("/:id/check-now")
+    @apiSummary("Trigger an immediate check-in for a job watch")
+    func checkNow(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Updates status, interval, or handoff metadata for a job watch.
+    @patch("/:id")
+    @apiSummary("Update a job watch")
+    func update(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Deletes a job watch (optionally stopping the underlying job).
+    @delete("/:id")
+    @apiSummary("Delete a job watch")
+    func remove(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
 ## Standalone MCP Streamable HTTP JSON-RPC 2.0 endpoint.
 @post("/mcp")
 @apiTag("mcp", description = "Streamable HTTP Model Context Protocol endpoint")

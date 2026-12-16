@@ -2,6 +2,8 @@ import type { QueueManager } from '../queue/manager.js';
 import type { WorkspaceManager } from '../files/workspace.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { DaemonDatabase } from '../db/database.js';
+import type { BackgroundJobManager } from '../agent/jobs.js';
+import type { JobSupervisor } from '../agent/supervisor.js';
 import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
 
 export interface JsonRpcRequest {
@@ -217,6 +219,41 @@ export const MCP_TOOLS = [
       },
       required: ['id', 'status']
     }
+  },
+  {
+    name: 'job_watches_list',
+    description: 'List supervised long-running background job watches with live process telemetry (status, elapsedSec, silentSec, nextCheckAt, restartCount).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', description: 'Filter by status: active, open, paused, completed, failed, cancelled, or all (default all)' }
+      }
+    }
+  },
+  {
+    name: 'job_watch_check_now',
+    description: 'Immediately wake Milo to inspect a supervised long-running job watch and report progress.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        watchId: { type: 'string', description: 'Job watch ID (wat_...)' }
+      },
+      required: ['watchId']
+    }
+  },
+  {
+    name: 'job_watch_update',
+    description: 'Pause, resume, cancel, or adjust check interval for a supervised long-running job watch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        watchId: { type: 'string', description: 'Job watch ID (wat_...)' },
+        status: { type: 'string', description: 'Optional status: active, paused, completed, failed, or cancelled' },
+        checkIntervalSec: { type: 'number', description: 'Optional check interval in seconds (15..86400)' },
+        stopJob: { type: 'boolean', description: 'Optional: also terminate the underlying background job process' }
+      },
+      required: ['watchId']
+    }
   }
 ];
 
@@ -225,6 +262,8 @@ export class McpHandler {
   private workspace: WorkspaceManager;
   private vault: RuntimeKeyVault;
   private db?: DaemonDatabase;
+  private jobs?: BackgroundJobManager;
+  private supervisor?: JobSupervisor;
   private startedAt: string;
 
   constructor(deps: {
@@ -232,11 +271,15 @@ export class McpHandler {
     workspace: WorkspaceManager;
     vault: RuntimeKeyVault;
     db?: DaemonDatabase;
+    jobs?: BackgroundJobManager;
+    supervisor?: JobSupervisor;
   }) {
     this.queue = deps.queue;
     this.workspace = deps.workspace;
     this.vault = deps.vault;
     this.db = deps.db;
+    this.jobs = deps.jobs;
+    this.supervisor = deps.supervisor;
     this.startedAt = new Date().toISOString();
   }
 
@@ -435,6 +478,40 @@ export class McpHandler {
         if (!updated) throw new Error('Host action not found');
         this.queue.notifyHostActionsChanged();
         return { action: updated, pendingCount: this.db.countPendingHostActions() };
+      }
+      case 'job_watches_list': {
+        if (!this.db) throw new Error('Job watches database is unavailable');
+        const statusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'all';
+        const watches = this.supervisor
+          ? this.supervisor.listEnrichedWatches({ status: statusRaw, limit: 100 })
+          : this.queue.listJobWatchSnapshots({ status: statusRaw, limit: 100 });
+        return { watches, activeCount: this.db.countActiveJobWatches() };
+      }
+      case 'job_watch_check_now': {
+        if (!this.supervisor) throw new Error('Job supervisor is unavailable');
+        if (!this.vault.isUnlocked()) {
+          if (!auth.unlockKey) {
+            throw new Error('Vault is locked: request must include X-Client-Unlock-Key bound to client certificate');
+          }
+          this.vault.unlock(auth.fingerprint, auth.unlockKey);
+        }
+        return this.supervisor.triggerCheckNow(String(args.watchId ?? '').trim());
+      }
+      case 'job_watch_update': {
+        if (!this.db) throw new Error('Job watches database is unavailable');
+        const watchId = String(args.watchId ?? '').trim();
+        if (!watchId) throw new Error('watchId is required');
+        const existing = this.db.getJobWatch(watchId);
+        if (!existing) throw new Error('Job watch not found');
+        if (args.stopJob === true && this.jobs) {
+          await this.jobs.stopJob(existing.jobId);
+        }
+        const updated = this.db.updateJobWatch(watchId, {
+          status: typeof args.status === 'string' ? args.status : undefined,
+          checkIntervalSec: typeof args.checkIntervalSec === 'number' ? args.checkIntervalSec : undefined
+        });
+        this.queue.notifyJobWatchesChanged();
+        return { watch: updated, activeCount: this.db.countActiveJobWatches() };
       }
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

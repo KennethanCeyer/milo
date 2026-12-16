@@ -1,0 +1,349 @@
+import type { DaemonDatabase, JobWatchRecord } from '../db/database.js';
+import type { RuntimeKeyVault } from '../crypto/vault.js';
+import type { QueueManager } from '../queue/manager.js';
+import type { BackgroundJobInspection, BackgroundJobLogDelta, BackgroundJobManager } from './jobs.js';
+
+export type WakeReason =
+  | 'scheduled'
+  | 'process_exited'
+  | 'process_failed'
+  | 'process_stopped'
+  | 'error_pattern'
+  | 'stalled'
+  | 'job_missing'
+  | 'manual';
+
+export interface JobWatchSnapshot extends JobWatchRecord {
+  job: BackgroundJobInspection | null;
+  nextCheckInSec: number | null;
+}
+
+export interface JobSupervisorOptions {
+  db: DaemonDatabase;
+  jobs: BackgroundJobManager;
+  queue: QueueManager;
+  vault: RuntimeKeyVault;
+  tickMs?: number;
+}
+
+export func formatHumanDuration(totalSec: number): string {
+  const sec = int(Math.max(0.0, Math.round(totalSec)));
+  if (sec < 60) return `${sec}s`;
+  const mins = int(sec / 60);
+  const remSec = sec - mins * 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  const hours = int(mins / 60);
+  const remMin = mins - hours * 60;
+  if (hours < 24) return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
+  const days = int(hours / 24);
+  const remHours = hours - days * 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+func findMatchedErrorPattern(text: string, patterns: string[]): string | null {
+  if (!text || patterns.length === 0) return null;
+  const lower = text.toLowerCase();
+  for (const pat of patterns) {
+    const clean = pat.trim();
+    if (!clean) continue;
+    if (lower.includes(clean.toLowerCase())) {
+      return clean;
+    }
+  }
+  return null;
+}
+
+export func buildSupervisorCheckInPrompt(params: {
+  watch: JobWatchRecord;
+  reason: WakeReason;
+  detail: string;
+  job: BackgroundJobInspection | null;
+  delta: BackgroundJobLogDelta | null;
+}): string {
+  const { watch, reason, detail, job, delta } = params;
+  const lines: string[] = [
+    `[Autonomous Long-Running Job Check-In: ${reason}]`,
+    `Wake reason: ${detail}`,
+    `Watch ID: ${watch.id}`,
+    `Job ID: ${watch.jobId}`,
+    `Label: ${watch.label}`,
+    `Goal: ${watch.goal}`,
+    `Check #${watch.checkCount + 1.0} | Restarts used: ${watch.restartCount}/${watch.maxRestarts}`
+  ];
+
+  if (watch.handoffNote) {
+    lines.push(`Previous handoff note: ${watch.handoffNote}`);
+  }
+
+  if (job) {
+    const statusParts = [
+      `status=${job.status}`,
+      `alive=${String(job.alive)}`,
+      `elapsed=${formatHumanDuration(job.elapsedSec)}`,
+      `silent=${formatHumanDuration(job.silentSec)}`,
+      `logBytes=${job.logBytes}`
+    ];
+    if (job.exitCode !== null) statusParts.push(`exitCode=${job.exitCode}`);
+    if (job.signal) statusParts.push(`signal=${job.signal}`);
+    if (job.rssMb !== null) statusParts.push(`rss=${job.rssMb}MB`);
+    lines.push(`Telemetry: ${statusParts.join(', ')}`);
+    lines.push(`Command: ${job.command}`);
+
+    if (delta && delta.deltaText) {
+      const header = delta.truncated
+        ? `New output since last check (+${delta.deltaBytes} bytes, showing latest excerpt):`
+        : `New output since last check (+${delta.deltaBytes} bytes):`;
+      lines.push('', header, '```', delta.deltaText.slice(-6000), '```');
+    } else if (job.tail) {
+      lines.push('', 'Latest log tail (no new bytes since last check):', '```', job.tail.slice(-4000), '```');
+    } else {
+      lines.push('', '(No log output recorded yet.)');
+    }
+  } else {
+    lines.push('Telemetry: background job record was not found on disk.');
+  }
+
+  lines.push(
+    '',
+    'Supervisor instructions (act like a diligent human engineer):',
+    '1. Evaluate the current progress, output, and health of this job (use check_background_job or workspace tools if you need more context).',
+    '2. Share a concise, clear progress update with the user in their language (summarize real progress/metrics, avoid dumping raw logs).',
+    '3. Decide next action:',
+    '   - If healthy and still running: pick the next sensible check interval (e.g. 60-300s early on, 10-60m when steady, 2-6h for multi-day runs) and call update_job_watch with nextCheckSeconds and an updated compact handoffNote, then finish your response so the session stays free.',
+    '   - If stalled, failing, or crashed with a recoverable issue and restarts remain: diagnose the cause, stop the broken process (stop_background_job), fix if needed, launch a fresh background job (start_background_job), call update_job_watch with the new jobId, incrementRestart=true, a short initial nextCheckSeconds, and updated handoffNote, and report the recovery clearly to the user.',
+    '   - If finished cleanly or unrecoverable: verify results, call complete_job_watch (status="completed" or "failed"), and give the user a clear final summary.'
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * Zero-token daemon watchdog that supervises long-running background jobs across hours or days.
+ * Sleeps between checks and wakes the agent on schedule or immediately on exit, error patterns, or output stalls.
+ */
+export class JobSupervisor {
+  private db: DaemonDatabase;
+  private jobs: BackgroundJobManager;
+  private queue: QueueManager;
+  private vault: RuntimeKeyVault;
+  private tickMs: number;
+  private timer: NodeJS.Timeout | null = null;
+  private ticking = false;
+
+  constructor(opts: JobSupervisorOptions) {
+    this.db = opts.db;
+    this.jobs = opts.jobs;
+    this.queue = opts.queue;
+    this.vault = opts.vault;
+    this.tickMs = Math.max(50.0, opts.tickMs ?? 10_000.0);
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.tickMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  listEnrichedWatches(filter?: { status?: string; sessionId?: string; limit?: number }): JobWatchSnapshot[] {
+    const watches = this.db.listJobWatches(filter);
+    const nowMs = Date.now();
+    return watches.map((w) => {
+      let job: BackgroundJobInspection | null = null;
+      try {
+        job = this.jobs.inspectJob(w.jobId, 40);
+      } catch {
+        job = null;
+      }
+      let nextCheckInSec: number | null = null;
+      if (w.status === 'active') {
+        const nextMs = Date.parse(w.nextCheckAt);
+        if (Number.isFinite(nextMs)) {
+          nextCheckInSec = Math.max(0.0, Math.round((nextMs - nowMs) / 1000.0));
+        }
+      }
+      return { ...w, job, nextCheckInSec };
+    });
+  }
+
+  async tick(nowMs = Date.now()): Promise<number> {
+    if (this.ticking) return 0.0;
+    this.ticking = true;
+    let wokeCount = 0.0;
+    try {
+      const active = this.db.listJobWatches({ status: 'active', limit: 200 });
+      for (const watch of active) {
+        const woke = this.evaluateAndMaybeWake(watch, nowMs);
+        if (woke) {
+          wokeCount += 1.0;
+        }
+      }
+    } finally {
+      this.ticking = false;
+    }
+    return wokeCount;
+  }
+
+  triggerCheckNow(watchId: string): { watch: JobWatchRecord; taskId: string } {
+    const watch = this.db.getJobWatch(watchId);
+    if (!watch) throw new Error('Job watch not found');
+    if (watch.status === 'completed' || watch.status === 'cancelled' || watch.status === 'failed') {
+      throw new Error(`Cannot check a ${watch.status} job watch`);
+    }
+    if (!this.vault.isUnlocked()) {
+      throw new Error('Vault is locked: unlock the vault before triggering a check-in');
+    }
+    if (watch.activeTaskId) {
+      const existing = this.db.getTask(watch.activeTaskId);
+      if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+        return { watch, taskId: existing.id };
+      }
+    }
+    const nowMs = Date.now();
+    let job: BackgroundJobInspection | null = null;
+    let delta: BackgroundJobLogDelta | null = null;
+    try {
+      job = this.jobs.inspectJob(watch.jobId, 80);
+      delta = this.jobs.readLogDelta(watch.jobId, watch.lastLogBytes);
+    } catch {
+      job = null;
+    }
+    return this.wakeWatch(watch, 'manual', 'Manual check-in requested by user', job, delta, nowMs);
+  }
+
+  private evaluateAndMaybeWake(watch: JobWatchRecord, nowMs: number): boolean {
+    let current = watch;
+    if (current.activeTaskId) {
+      const task = this.db.getTask(current.activeTaskId);
+      if (task && (task.status === 'queued' || task.status === 'running')) {
+        return false;
+      }
+      # Previous check-in task finished; clear activeTaskId and guard against tight loop if agent forgot to reschedule
+      const nextMs = Date.parse(current.nextCheckAt);
+      const safeNextCheckAt = Number.isFinite(nextMs) && nextMs > nowMs
+        ? current.nextCheckAt
+        : new Date(nowMs + current.checkIntervalSec * 1000.0).toISOString();
+      current = this.db.updateJobWatch(current.id, {
+        activeTaskId: null,
+        nextCheckAt: safeNextCheckAt
+      }) ?? current;
+      this.queue.notifyJobWatchesChanged();
+    }
+
+    let job: BackgroundJobInspection | null = null;
+    let delta: BackgroundJobLogDelta | null = null;
+    try {
+      job = this.jobs.inspectJob(current.jobId, 80);
+      delta = this.jobs.readLogDelta(current.jobId, current.lastLogBytes);
+    } catch {
+      job = null;
+    }
+
+    const trigger = this.detectWakeTrigger(current, job, delta, nowMs);
+    if (!trigger) return false;
+    if (!this.vault.isUnlocked()) return false;
+
+    this.wakeWatch(current, trigger.reason, trigger.detail, job, delta, nowMs);
+    return true;
+  }
+
+  private detectWakeTrigger(
+    watch: JobWatchRecord,
+    job: BackgroundJobInspection | null,
+    delta: BackgroundJobLogDelta | null,
+    nowMs: number
+  ): { reason: WakeReason; detail: string } | null {
+    if (!job) {
+      return { reason: 'job_missing', detail: `Background job ${watch.jobId} was not found on disk.` };
+    }
+
+    if (!job.alive || job.status !== 'running') {
+      if (job.status === 'stopped') {
+        return { reason: 'process_stopped', detail: 'Background job was stopped.' };
+      }
+      if (job.exitCode !== null && job.exitCode !== 0.0) {
+        return {
+          reason: 'process_failed',
+          detail: `Background job exited with non-zero code ${job.exitCode}.`
+        };
+      }
+      return {
+        reason: 'process_exited',
+        detail: `Background job finished (exit code ${job.exitCode !== null ? String(job.exitCode) : 'unknown'}).`
+      };
+    }
+
+    if (delta && delta.deltaText && watch.errorPatterns.length > 0) {
+      const matched = findMatchedErrorPattern(delta.deltaText, watch.errorPatterns);
+      if (matched) {
+        return {
+          reason: 'error_pattern',
+          detail: `Matched error pattern "${matched}" in new job output.`
+        };
+      }
+    }
+
+    const nextMs = Date.parse(watch.nextCheckAt);
+    const dueScheduled = !Number.isFinite(nextMs) || nowMs >= nextMs;
+
+    if (watch.stallThresholdSec > 0.0 && job.silentSec >= watch.stallThresholdSec) {
+      const alreadyWokeForSameStall =
+        watch.lastWakeReason === 'stalled' && watch.lastLogBytes === job.logBytes && !dueScheduled;
+      if (!alreadyWokeForSameStall) {
+        return {
+          reason: 'stalled',
+          detail: `No new log output for ${formatHumanDuration(job.silentSec)} (stall threshold: ${formatHumanDuration(watch.stallThresholdSec)}).`
+        };
+      }
+    }
+
+    if (dueScheduled) {
+      return {
+        reason: 'scheduled',
+        detail: `Scheduled check-in interval (${formatHumanDuration(watch.checkIntervalSec)}) reached.`
+      };
+    }
+
+    return null;
+  }
+
+  private wakeWatch(
+    watch: JobWatchRecord,
+    reason: WakeReason,
+    detail: string,
+    job: BackgroundJobInspection | null,
+    delta: BackgroundJobLogDelta | null,
+    nowMs: number
+  ): { watch: JobWatchRecord; taskId: string } {
+    const prompt = buildSupervisorCheckInPrompt({ watch, reason, detail, job, delta });
+    const task = this.queue.enqueue({
+      prompt,
+      clientCn: watch.clientCn || 'supervisor',
+      sessionId: watch.sessionId ?? undefined,
+      model: watch.model,
+      thinkingBudget: watch.thinkingBudget,
+      effort: watch.effort,
+      notifyFingerprint: watch.notifyFingerprint ?? undefined
+    });
+
+    const updated = this.db.updateJobWatch(watch.id, {
+      activeTaskId: task.id,
+      lastCheckedAt: new Date(nowMs).toISOString(),
+      lastLogBytes: job ? job.logBytes : watch.lastLogBytes,
+      lastWakeReason: reason,
+      incrementCheck: true,
+      nextCheckAt: new Date(nowMs + watch.checkIntervalSec * 1000.0).toISOString()
+    })!;
+
+    this.queue.notifyJobWatchesChanged();
+    return { watch: updated, taskId: task.id };
+  }
+}

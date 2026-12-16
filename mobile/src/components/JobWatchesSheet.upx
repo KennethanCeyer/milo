@@ -1,0 +1,214 @@
+import { useEffect, useState } from 'react';
+import { BottomSheet, EmptyState, SegmentedControl, StatusBadge } from 'wrapup';
+import type { JobWatchSnapshot, JobWatchStatus } from '../api/client';
+import { pulse } from '../utils/haptics';
+
+interface JobWatchesSheetProps {
+  open: boolean;
+  watches: JobWatchSnapshot[];
+  onClose: () => void;
+  onCheckNow: (watchId: string) => Promise<void>;
+  onUpdateWatch: (watchId: string, patch: { status?: JobWatchStatus; stopJob?: boolean }) => Promise<void>;
+  onOpenSession?: (sessionId: string) => void;
+}
+
+func formatCompactDuration(totalSec: number): string {
+  const sec = int(Math.max(0.0, Math.round(totalSec)));
+  if (sec < 60) return `${sec}s`;
+  const mins = int(sec / 60);
+  const remSec = sec - mins * 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  const hours = int(mins / 60);
+  const remMin = mins - hours * 60;
+  if (hours < 24) return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
+  const days = int(hours / 24);
+  const remHours = hours - days * 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+func statusTone(w: JobWatchSnapshot): 'running' | 'completed' | 'failed' | 'neutral' {
+  if (w.status === 'completed') return 'completed';
+  if (w.status === 'failed') return 'failed';
+  if (w.status === 'active') {
+    if (w.job && !w.job.alive) return 'failed';
+    return 'running';
+  }
+  return 'neutral';
+}
+
+export func JobWatchesSheet({
+  open,
+  watches,
+  onClose,
+  onCheckNow,
+  onUpdateWatch,
+  onOpenSession
+}: JobWatchesSheetProps) {
+  const [filter, setFilter] = useState<'active' | 'all'>('active');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!open) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [open]);
+
+  if (!open) return null;
+
+  const openWatches = watches.filter((w) => w.status === 'active' || w.status === 'paused');
+  const activeCount = watches.filter((w) => w.status === 'active').length;
+  const visible = filter === 'active' ? openWatches : watches;
+
+  const runBusy = async (id: string, fn: () => Promise<void>) => {
+    setBusyId(id);
+    try {
+      await fn();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title={`Long-Running Jobs (${activeCount})`}
+      ariaLabel="Supervised long-running background jobs"
+      closeLabel="Close"
+      testId="job-watches-sheet"
+    >
+      <div className="field-group">
+        <SegmentedControl
+          ariaLabel="Filter supervised jobs"
+          value={filter}
+          onChange={(next) => setFilter(next === 'all' ? 'all' : 'active')}
+          onTapFeedback={() => pulse('step')}
+          options={[
+            { value: 'active', label: `Active (${openWatches.length})` },
+            { value: 'all', label: `All (${watches.length})` }
+          ]}
+        />
+      </div>
+
+      {visible.length === 0 ? (
+        <EmptyState
+          icon="ri-pulse-line"
+          title={filter === 'active' ? 'No active long-running watches' : 'No supervised jobs yet'}
+          subtitle="Multi-hour or multi-day background jobs supervised by Milo will appear here with automatic check-in timers."
+          testId="job-watches-empty"
+        />
+      ) : (
+        <div className="host-action-list" data-testid="job-watch-list">
+          {visible.map((item) => {
+            const nextMs = Date.parse(item.nextCheckAt);
+            const countdownSec = item.status === 'active' && Number.isFinite(nextMs)
+              ? Math.max(0.0, Math.round((nextMs - nowMs) / 1000.0))
+              : null;
+            const logOpen = Boolean(expandedLogs[item.id]);
+            const isOpen = item.status === 'active' || item.status === 'paused';
+
+            return (
+              <article key={item.id} className="host-action-card" data-testid={`job-watch-${item.id}`}>
+                <div className="host-action-head">
+                  <div className="host-action-meta">
+                    <StatusBadge
+                      tone={statusTone(item)}
+                      label={item.activeTaskId ? 'checking' : item.status}
+                    />
+                    <span className="mono host-action-tag">{item.jobId}</span>
+                    {item.job ? (
+                      <span className="mono host-action-tag">
+                        {item.job.alive ? `up ${formatCompactDuration(item.job.elapsedSec)}` : `exit ${item.job.exitCode ?? '?'}`}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="mono host-action-id">#{item.checkCount}</span>
+                </div>
+
+                <h3 className="host-action-title">{item.label}</h3>
+                <p className="host-action-reason">{item.goal}</p>
+
+                {item.handoffNote ? (
+                  <p className="host-action-instructions">{item.handoffNote}</p>
+                ) : null}
+
+                <div className="job-watch-metrics mono">
+                  {countdownSec !== null ? (
+                    <span>Next check: {countdownSec === 0.0 ? 'due now' : formatCompactDuration(countdownSec!)}</span>
+                  ) : null}
+                  <span>Cadence: {formatCompactDuration(item.checkIntervalSec)}</span>
+                  <span>Restarts: {item.restartCount}/{item.maxRestarts}</span>
+                  {item.job ? <span>Silent: {formatCompactDuration(item.job.silentSec)}</span> : null}
+                  {item.job?.rssMb != null ? <span>RAM: {item.job.rssMb}MB</span> : null}
+                </div>
+
+                {item.job?.tail ? (
+                  <div className="job-watch-log-wrap">
+                    <button
+                      type="button"
+                      className="secondary-btn job-watch-log-toggle"
+                      onClick={() => setExpandedLogs((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                    >
+                      <i className={logOpen ? 'ri-arrow-up-s-line' : 'ri-terminal-box-line'} aria-hidden="true" />
+                      <span>{logOpen ? 'Hide recent output' : 'View recent output'}</span>
+                    </button>
+                    {logOpen ? (
+                      <pre className="mono host-action-cmd job-watch-log"><code>{item.job.tail}</code></pre>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="host-action-footer">
+                  {isOpen ? (
+                    <>
+                      <button
+                        type="button"
+                        className="primary-btn"
+                        disabled={busyId === item.id}
+                        onClick={() => void runBusy(item.id, () => onCheckNow(item.id))}
+                      >
+                        <i className="ri-radar-line" aria-hidden="true" />
+                        <span>Check Now</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        disabled={busyId === item.id}
+                        onClick={() => void runBusy(item.id, () => onUpdateWatch(item.id, { status: item.status === 'active' ? 'paused' : 'active' }))}
+                      >
+                        <i className={item.status === 'active' ? 'ri-pause-line' : 'ri-play-line'} aria-hidden="true" />
+                        <span>{item.status === 'active' ? 'Pause' : 'Resume'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        disabled={busyId === item.id}
+                        onClick={() => void runBusy(item.id, () => onUpdateWatch(item.id, { status: 'cancelled', stopJob: true }))}
+                      >
+                        <i className="ri-stop-circle-line" aria-hidden="true" />
+                        <span>Stop</span>
+                      </button>
+                    </>
+                  ) : null}
+                  {item.sessionId && onOpenSession ? (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => onOpenSession(item.sessionId!)}
+                    >
+                      <i className="ri-chat-3-line" aria-hidden="true" />
+                      <span>Open Chat</span>
+                    </button>
+                  ) : null}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </BottomSheet>
+  );
+}

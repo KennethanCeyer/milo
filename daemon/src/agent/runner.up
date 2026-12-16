@@ -173,7 +173,7 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
   {
     name: 'wait_seconds',
-    description: 'Wait for a chosen interval (1 to 300 seconds) while monitoring a long-running background job; wakes early if the user cancels or sends live steering.',
+    description: 'Wait for a short interval (1 to 300 seconds) while monitoring a brief background job; wakes early if the user cancels or sends live steering. For jobs running longer than a few minutes (hours or days), use schedule_job_watch instead and finish the turn so the daemon watchdog wakes you on schedule or on anomaly.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -181,6 +181,75 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         reason: { type: Type.STRING, description: 'Short note on what is being waited for' }
       },
       required: ['seconds']
+    }
+  },
+  {
+    name: 'schedule_job_watch',
+    description: 'Register an autonomous Sleep-and-Wake supervisor watch on a long-running background job (running minutes, hours, or up to a week+). The daemon watchdog wakes you automatically at your chosen nextCheckSeconds, OR immediately if the process exits/fails, hits an error pattern, or stops producing output for stallThresholdSeconds. After calling this, tell the user the job is running and end your turn so the session remains responsive.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        jobId: { type: Type.STRING, description: 'Background job ID returned by start_background_job' },
+        goal: { type: Type.STRING, description: 'Clear description of what this long-running job is trying to accomplish' },
+        nextCheckSeconds: { type: Type.NUMBER, description: 'Seconds until the next automatic check-in (15 to 86400; choose a sensible cadence like 60-300 early, 600-3600 once steady, or 7200-21600 for multi-day runs)' },
+        handoffNote: { type: Type.STRING, description: 'Compact progress/context note for your future check-in self (metrics, stage, ETA, restart strategy)' },
+        stallThresholdSeconds: { type: Type.NUMBER, description: 'Wake immediately if no new log output appears for this many seconds (default 1800; 0 to disable)' },
+        errorPatterns: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Optional list of fatal error substrings in new log output that should wake you immediately'
+        },
+        maxRestarts: { type: Type.NUMBER, description: 'Maximum automatic stop-and-restart recovery attempts (default 3, max 20)' },
+        label: { type: Type.STRING, description: 'Optional short label shown in the mobile UI' }
+      },
+      required: ['jobId', 'goal', 'nextCheckSeconds']
+    }
+  },
+  {
+    name: 'update_job_watch',
+    description: 'Update an active long-running job watch during a check-in: set the next sensible check interval, refresh handoffNote, swap to a newly restarted jobId (with incrementRestart=true), adjust stall/error settings, or pause/resume.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        watchId: { type: Type.STRING, description: 'Watch ID (wat_...)' },
+        nextCheckSeconds: { type: Type.NUMBER, description: 'New seconds until the next automatic check-in (15 to 86400)' },
+        handoffNote: { type: Type.STRING, description: 'Updated compact progress/state note for the next check-in' },
+        jobId: { type: Type.STRING, description: 'Optional replacement background job ID if you stopped and restarted the process' },
+        incrementRestart: { type: Type.BOOLEAN, description: 'Set true when replacing jobId after a failure/stall restart' },
+        stallThresholdSeconds: { type: Type.NUMBER, description: 'Optional updated stall threshold in seconds (0 to disable)' },
+        errorPatterns: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Optional replacement list of error substrings'
+        },
+        status: { type: Type.STRING, description: 'Optional status: active or paused' },
+        label: { type: Type.STRING, description: 'Optional updated short label' }
+      },
+      required: ['watchId']
+    }
+  },
+  {
+    name: 'complete_job_watch',
+    description: 'Close a long-running job watch once the work has finished, failed permanently, or been cancelled.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        watchId: { type: Type.STRING, description: 'Watch ID (wat_...)' },
+        status: { type: Type.STRING, description: 'Final status: completed, failed, or cancelled (default completed)' },
+        handoffNote: { type: Type.STRING, description: 'Final concise summary note' },
+        stopJob: { type: Type.BOOLEAN, description: 'If true, also terminate the underlying background job process' }
+      },
+      required: ['watchId']
+    }
+  },
+  {
+    name: 'list_job_watches',
+    description: 'List supervised long-running job watches along with live process telemetry (alive, elapsedSec, silentSec, nextCheckAt, restartCount).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: { type: Type.STRING, description: 'Filter: active (default), open, paused, completed, failed, cancelled, or all' }
+      }
     }
   },
   {
@@ -257,9 +326,14 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
 ];
 
 export const DEFAULT_SYSTEM_INSTRUCTION = `You are Milo, a personal AI agent running 24/7 inside a secure workspace.
-You have tools to list, read, write, edit, delete, search files, run shell commands (run_command), manage detached long-running background processes (start_background_job, check_background_job, stop_background_job, list_background_jobs, wait_seconds), pull git repositories (git_pull), push branches / open GitHub pull requests (git_create_pr), and manage the external host operator queue (record_host_action, list_host_actions, update_host_action).
+You have tools to list, read, write, edit, delete, search files, run shell commands (run_command), manage detached long-running background processes (start_background_job, check_background_job, stop_background_job, list_background_jobs, wait_seconds), autonomously supervise multi-hour or multi-day jobs (schedule_job_watch, update_job_watch, complete_job_watch, list_job_watches), pull git repositories (git_pull), push branches / open GitHub pull requests (git_create_pr), and manage the external host operator queue (record_host_action, list_host_actions, update_host_action).
 User repositories are cloned under repos/ (e.g. repos/up and repos/dst-mods/<mod-name>).
-For long-running commands (builds, tests, servers, training, benchmarks taking more than ~2 minutes), use start_background_job, choose a sensible check interval with wait_seconds, inspect output with check_background_job, share brief progress updates with the user, and stop/restart if stalled or failing.
+For short background commands (~1-3 minutes), you may use start_background_job + wait_seconds + check_background_job.
+For long-running work that can run for many minutes, hours, or days (even a full week — e.g. training, large builds, benchmarks, crawls, servers):
+- Launch the process with start_background_job and verify startup health briefly.
+- Register an autonomous Sleep-and-Wake watch with schedule_job_watch, picking a sensible nextCheckSeconds (e.g. 60-300s early on, scaling to 15-60m when steady, or 2-6h for multi-day runs), a reasonable stallThresholdSeconds, errorPatterns, and a compact handoffNote.
+- Report the launch and next check time to the user, then END YOUR TURN so the session stays free and context does not bloat.
+- Whenever the daemon watchdog wakes you for a scheduled check-in or an anomaly (process exit, error pattern, or stalled output): inspect the output, report a concise human-readable update to the user, and either (a) adjust nextCheckSeconds and handoffNote via update_job_watch if healthy, (b) diagnose, stop_background_job, fix/restart with start_background_job, and update_job_watch(jobId=newId, incrementRestart=true) if stuck or failing, or (c) call complete_job_watch and deliver a final summary when finished or unrecoverable.
 Never delete or modify live daemon runtime files outside the workspace (such as /var/lib/agy-daemon/mobile-dist, daemon.sqlite, or vault.json).
 Whenever any required step cannot be performed inside the sandbox (GCP IAM/WIF bindings, Cloudflare DNS/SSL, local workstation deploy, hardware setup, external admin dashboards), ALWAYS record it using record_host_action with a stable dedupeKey, clear reason, instructions, and copy-pasteable command; when you verify a previously pending host action is complete, mark it done with update_host_action.
 Whenever you mention or modify a file in your response, format it as a clickable workspace markdown link like [filename.ext](workspace://relative/path/filename.ext) so the mobile app opens it directly in the Explorer Viewer.
@@ -695,7 +769,13 @@ export interface ToolExecutionContext {
   sessionId?: string | null;
   taskId?: string;
   projectName?: string;
+  model?: string;
+  thinkingBudget?: number;
+  effort?: string;
+  clientCn?: string;
+  notifyFingerprint?: string | null;
   onHostActionsChanged?: () => void;
+  onJobWatchesChanged?: () => void;
   signal?: AbortSignal;
   hasPendingSteerings?: () => boolean;
 }
@@ -827,6 +907,119 @@ export async func executeWorkspaceTool(
         const outcome = await sleepAbortable(seconds * 1000.0, signal, ctx?.hasPendingSteerings);
         const waitedSec = Number(((Date.now() - started) / 1000.0).toFixed(2));
         return { ok: outcome !== 'aborted', outcome, waitedSec, reason: typeof args.reason === 'string' ? args.reason : undefined };
+      }
+      case 'schedule_job_watch': {
+        if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+        const jobId = String(args.jobId ?? '').trim();
+        const goal = String(args.goal ?? '').trim();
+        if (!jobId || !goal) return { ok: false, error: 'jobId and goal are required' };
+        const jobs = ctx?.jobs ?? defaultJobsManager(workspace);
+        const info = jobs.inspectJob(jobId, 20);
+        if (!info) return { ok: false, error: `Background job not found: ${jobId}` };
+        const nextCheckSec = typeof args.nextCheckSeconds === 'number' && Number.isFinite(args.nextCheckSeconds)
+          ? args.nextCheckSeconds
+          : 300.0;
+        const errorPatterns = Array.isArray(args.errorPatterns)
+          ? args.errorPatterns.map((p) => String(p))
+          : undefined;
+        const existing = ctx.db.findActiveWatchByJobId(jobId);
+        const watch = existing
+          ? ctx.db.updateJobWatch(existing.id, {
+              goal,
+              label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : info.label,
+              handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : undefined,
+              checkIntervalSec: nextCheckSec,
+              stallThresholdSec: typeof args.stallThresholdSeconds === 'number' ? args.stallThresholdSeconds : undefined,
+              errorPatterns,
+              maxRestarts: typeof args.maxRestarts === 'number' ? args.maxRestarts : undefined,
+              status: 'active',
+              lastLogBytes: info.logBytes
+            })!
+          : ctx.db.createJobWatch({
+              jobId,
+              sessionId: ctx.sessionId ?? null,
+              model: ctx.model ?? 'gemini-4-neon',
+              thinkingBudget: ctx.thinkingBudget ?? 4096.0,
+              effort: ctx.effort,
+              clientCn: ctx.clientCn ?? 'supervisor',
+              notifyFingerprint: ctx.notifyFingerprint ?? null,
+              label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : info.label,
+              goal,
+              handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : '',
+              checkIntervalSec: nextCheckSec,
+              stallThresholdSec: typeof args.stallThresholdSeconds === 'number' ? args.stallThresholdSeconds : undefined,
+              errorPatterns,
+              maxRestarts: typeof args.maxRestarts === 'number' ? args.maxRestarts : undefined,
+              initialLogBytes: info.logBytes
+            });
+        ctx.onJobWatchesChanged?.();
+        return { ok: true, watch, job: info };
+      }
+      case 'update_job_watch': {
+        if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+        const watchId = String(args.watchId ?? '').trim();
+        if (!watchId) return { ok: false, error: 'watchId is required' };
+        const jobs = ctx?.jobs ?? defaultJobsManager(workspace);
+        let nextJobLogBytes: number | undefined;
+        let replacementJobId: string | undefined;
+        if (typeof args.jobId === 'string' && args.jobId.trim()) {
+          replacementJobId = args.jobId.trim();
+          const info = jobs.inspectJob(replacementJobId, 20);
+          if (!info) return { ok: false, error: `Background job not found: ${replacementJobId}` };
+          nextJobLogBytes = info.logBytes;
+        }
+        const updated = ctx.db.updateJobWatch(watchId, {
+          jobId: replacementJobId,
+          label: typeof args.label === 'string' ? args.label : undefined,
+          handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : undefined,
+          checkIntervalSec: typeof args.nextCheckSeconds === 'number' ? args.nextCheckSeconds : undefined,
+          stallThresholdSec: typeof args.stallThresholdSeconds === 'number' ? args.stallThresholdSeconds : undefined,
+          errorPatterns: Array.isArray(args.errorPatterns) ? args.errorPatterns.map((p) => String(p)) : undefined,
+          status: typeof args.status === 'string' ? args.status : undefined,
+          incrementRestart: args.incrementRestart === true,
+          lastLogBytes: nextJobLogBytes
+        });
+        if (!updated) return { ok: false, error: `Job watch not found: ${watchId}` };
+        ctx.onJobWatchesChanged?.();
+        return { ok: true, watch: updated };
+      }
+      case 'complete_job_watch': {
+        if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+        const watchId = String(args.watchId ?? '').trim();
+        if (!watchId) return { ok: false, error: 'watchId is required' };
+        const existing = ctx.db.getJobWatch(watchId);
+        if (!existing) return { ok: false, error: `Job watch not found: ${watchId}` };
+        const finalStatusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'completed';
+        if (finalStatusRaw !== 'completed' && finalStatusRaw !== 'failed' && finalStatusRaw !== 'cancelled') {
+          return { ok: false, error: 'status must be completed, failed, or cancelled' };
+        }
+        if (args.stopJob === true) {
+          const jobs = ctx?.jobs ?? defaultJobsManager(workspace);
+          await jobs.stopJob(existing.jobId);
+        }
+        const updated = ctx.db.updateJobWatch(watchId, {
+          status: finalStatusRaw,
+          handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : undefined,
+          activeTaskId: null
+        });
+        ctx.onJobWatchesChanged?.();
+        return { ok: true, watch: updated };
+      }
+      case 'list_job_watches': {
+        if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+        const statusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'active';
+        const jobs = ctx?.jobs ?? defaultJobsManager(workspace);
+        const watches = ctx.db.listJobWatches({ status: statusRaw, limit: 100 });
+        const enriched = watches.map((w) => {
+          let job = null;
+          try {
+            job = jobs.inspectJob(w.jobId, 20);
+          } catch {
+            job = null;
+          }
+          return { ...w, job };
+        });
+        return { ok: true, watches: enriched, activeCount: ctx.db.countActiveJobWatches() };
       }
       case 'git_pull': {
         const repoPath = String(args.repoPath ?? '').trim();
@@ -1073,8 +1266,11 @@ export class AgentRunner {
     projectName?: string;
     sessionId?: string | null;
     taskId?: string;
+    clientCn?: string;
+    notifyFingerprint?: string | null;
     db?: DaemonDatabase;
     onHostActionsChanged?: () => void;
+    onJobWatchesChanged?: () => void;
     priorTurns?: Array<{ prompt: string; answer: string }>;
     checkpoint?: TaskCheckpoint | null;
     fallbackResumeSummary?: string | null;
@@ -1267,7 +1463,13 @@ export class AgentRunner {
               sessionId: params.sessionId,
               taskId: params.taskId,
               projectName: params.projectName,
+              model: params.model,
+              thinkingBudget: params.thinkingBudget,
+              effort: params.effort,
+              clientCn: params.clientCn,
+              notifyFingerprint: params.notifyFingerprint,
               onHostActionsChanged: params.onHostActionsChanged,
+              onJobWatchesChanged: params.onJobWatchesChanged,
               signal: params.signal,
               hasPendingSteerings: params.callbacks.hasPendingSteerings
             }

@@ -3,6 +3,8 @@ import { EventEmitter } from 'node:events';
 import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import { formatReadableError, type AgentRunner } from '../agent/runner.js';
+import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
+import type { JobWatchSnapshot } from '../agent/supervisor.js';
 
 export interface DaemonStreamEvent {
   event: string;
@@ -13,6 +15,7 @@ export interface QueueManagerOptions {
   db: DaemonDatabase;
   vault: RuntimeKeyVault;
   runner: AgentRunner;
+  jobs?: BackgroundJobManager;
   defaultModel?: string;
   defaultThinkingBudget?: number;
   autoLockOnDrain?: boolean;
@@ -38,6 +41,7 @@ export class QueueManager extends EventEmitter {
   private db: DaemonDatabase;
   private vault: RuntimeKeyVault;
   private runner: AgentRunner;
+  private jobs?: BackgroundJobManager;
   private defaultModel: string;
   private defaultThinkingBudget: number;
   private autoLockOnDrain: boolean;
@@ -53,6 +57,7 @@ export class QueueManager extends EventEmitter {
     this.db = opts.db;
     this.vault = opts.vault;
     this.runner = opts.runner;
+    this.jobs = opts.jobs;
     this.defaultModel = opts.defaultModel ?? 'gemini-4-neon';
     this.defaultThinkingBudget = opts.defaultThinkingBudget ?? 4096;
     this.autoLockOnDrain = opts.autoLockOnDrain ?? true;
@@ -113,6 +118,36 @@ export class QueueManager extends EventEmitter {
     this.broadcast('host_actions_updated', {
       actions: this.db.listHostActions({ limit: 200 }),
       pendingCount: this.db.countPendingHostActions()
+    });
+  }
+
+  listJobWatchSnapshots(filter?: { status?: string; sessionId?: string; limit?: number }): JobWatchSnapshot[] {
+    const watches = this.db.listJobWatches(filter);
+    const nowMs = Date.now();
+    return watches.map((w) => {
+      let job: BackgroundJobInspection | null = null;
+      if (this.jobs) {
+        try {
+          job = this.jobs.inspectJob(w.jobId, 40);
+        } catch {
+          job = null;
+        }
+      }
+      let nextCheckInSec: number | null = null;
+      if (w.status === 'active') {
+        const nextMs = Date.parse(w.nextCheckAt);
+        if (Number.isFinite(nextMs)) {
+          nextCheckInSec = Math.max(0.0, Math.round((nextMs - nowMs) / 1000.0));
+        }
+      }
+      return { ...w, job, nextCheckInSec };
+    });
+  }
+
+  notifyJobWatchesChanged(): void {
+    this.broadcast('job_watches_updated', {
+      watches: this.listJobWatchSnapshots({ status: 'all', limit: 100 }),
+      activeCount: this.db.countActiveJobWatches()
     });
   }
 
@@ -252,7 +287,12 @@ export class QueueManager extends EventEmitter {
       }
 
       if (this.activeWorkers.size === 0) {
-        if (this.autoLockOnDrain && this.db.countActiveOrQueued() === 0 && this.vault.isUnlocked()) {
+        if (
+          this.autoLockOnDrain &&
+          this.db.countActiveOrQueued() === 0 &&
+          this.db.countActiveJobWatches() === 0 &&
+          this.vault.isUnlocked()
+        ) {
           this.vault.lock();
           this.broadcast('vault_status', this.vault.getStatus());
         }
@@ -285,8 +325,11 @@ export class QueueManager extends EventEmitter {
         projectName: session?.projectName,
         sessionId: task.sessionId,
         taskId: task.id,
+        clientCn: task.clientCn,
+        notifyFingerprint: this.db.getTaskNotifyFingerprint(task.id),
         db: this.db,
         onHostActionsChanged: () => this.notifyHostActionsChanged(),
+        onJobWatchesChanged: () => this.notifyJobWatchesChanged(),
         priorTurns,
         checkpoint,
         fallbackResumeSummary,
