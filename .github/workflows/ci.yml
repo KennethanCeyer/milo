@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-and-audit:
@@ -21,18 +26,43 @@ jobs:
           ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/zig" version
-      - name: Install up compiler
+      - name: Install up compiler and build native uptrans (-O3)
         run: |
-          curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/main/install.sh | sh
-          git clone --depth 1 https://github.com/KennethanCeyer/up.git /tmp/up-main
-          rm -rf "$HOME/.local/share/up/runtime"
-          cp -R /tmp/up-main/runtime "$HOME/.local/share/up/runtime"
-          up build -O0 --no-cache -o /tmp/up-new /tmp/up-main/src/main.up
-          mv -f /tmp/up-new "$HOME/.local/bin/up"
-          rm -rf /tmp/up-main
+          set -euo pipefail
+          rm -rf /tmp/up-toolchain
+          git clone --depth 1 https://github.com/KennethanCeyer/up.git /tmp/up-toolchain
+          git clone --depth 1 https://github.com/KennethanCeyer/upx.git /tmp/up-toolchain/upx
+          git clone --depth 1 https://github.com/KennethanCeyer/uptrans.git /tmp/up-toolchain/uptrans
+
+          cd /tmp/up-toolchain
+          sh ./install.sh
+          export UP_RUNTIME_DIR="$PWD/runtime"
+          up build -O2 --no-cache -o /tmp/up-stage1 src/main.up
+          /tmp/up-stage1 build -O2 --no-cache -o /tmp/up-stage2 src/main.up
+          mv -f /tmp/up-stage2 "$HOME/.local/bin/up"
+          chmod +x "$HOME/.local/bin/up"
+          rm -rf "$HOME/.local/share/up/runtime" "$HOME/.local/share/up/docs"
+          mkdir -p "$HOME/.local/share/up"
+          cp -R runtime "$HOME/.local/share/up/runtime"
+          cp -R docs "$HOME/.local/share/up/docs"
           up version
+
+          cd /tmp/up-toolchain/uptrans
+          UP_PATH=src:plugins/dts:plugins/jsx:plugins/js_interop:plugins/web_assets:../upx/src:../src \
+            up build -O3 --no-cache -o "$HOME/.local/bin/uptrans" src/main.up
+          echo "UPTRANS_BIN=$HOME/.local/bin/uptrans" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/uptrans" version
+
+          rm -rf /tmp/up-toolchain /tmp/up-stage1
       - name: Fetch sibling uplift dependency
         run: git clone --depth 1 --branch main https://github.com/KennethanCeyer/uplift.git ../uplift
       - run: npm install
       - run: npm run build
       - run: npm run test:coverage
+      - name: Build milo.uplang.dev website
+        working-directory: website
+        run: |
+          npm install
+          npm run build
+          test -f dist/index.html
+          test -f dist/sitemap.xml
