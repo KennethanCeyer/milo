@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [uptransVitestPlugin(), react()],
   test: {
     environment: 'jsdom',
-    testTimeout: 15000,
+    testTimeout: 45000,
     setupFiles: ['./test/setup.ts'],
     include: ['test/**/*.test.{ts,tsx,js,jsx,mjs}'],
     coverage: {

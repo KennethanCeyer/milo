@@ -1,3 +1,4 @@
+import { EmptyState, StatusBadge } from 'wrapup';
 import { TapButton } from './TapButton';
 import type { ProjectRecord, SessionRecord } from '../api/client';
 
@@ -20,21 +21,18 @@ export func SessionsHomeView({
 }: SessionsHomeViewProps) {
   if (projects.length === 0) {
     return (
-      <div className="empty-state" data-testid="sessions-empty">
-        <i className="ri-folder-add-line empty-state-icon" aria-hidden="true" />
-        <h1 className="empty-state-title">Milo</h1>
-        <p className="empty-state-sub">Select a workspace directory to create your first project.</p>
-        <TapButton
-          type="button"
-          className="primary-btn"
-          style={{ marginTop: 'var(--space-3)' }}
-          data-testid="empty-new-session-btn"
-          onClick={() => onNewSession()}
-        >
-          <i className="ri-add-line" aria-hidden="true" />
-          <span>New Project & Session</span>
-        </TapButton>
-      </div>
+      <EmptyState
+        icon="ri-folder-add-line"
+        title="Milo"
+        subtitle="Select a workspace directory to create your first project."
+        testId="sessions-empty"
+        action={{
+          label: 'New Project & Session',
+          icon: 'ri-add-line',
+          testId: 'empty-new-session-btn',
+          onClick: () => onNewSession()
+        }}
+      />
     );
   }
 
@@ -95,9 +93,9 @@ export func SessionsHomeView({
                         <div className="session-row-top">
                           <span className="session-row-title">{ses.title}</span>
                           {ses.runningCount > 0 ? (
-                            <span className="status-tag running">Running</span>
+                            <StatusBadge tone="running" label="Running" />
                           ) : ses.queuedCount > 0 ? (
-                            <span className="status-tag mono">{ses.queuedCount} queued</span>
+                            <StatusBadge tone="neutral" label={`${ses.queuedCount} queued`} mono={true} />
                           ) : null}
                         </div>
                         <span className="mono session-row-sub">

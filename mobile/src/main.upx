@@ -5,6 +5,7 @@ import '@fontsource/roboto-mono/400.css';
 import '@fontsource/roboto-mono/500.css';
 import '@fontsource/roboto-mono/600.css';
 import 'remixicon/fonts/remixicon.css';
+import 'wrapup/styles.css';
 import './design-system/tokens.css';
 import './design-system/app.css';
 import { App } from './App';

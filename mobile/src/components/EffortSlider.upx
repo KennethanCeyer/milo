@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef } from 'react';
-import { TapButton } from './TapButton';
+import { useRef } from 'react';
+import { StepSlider, StepLevelBars } from 'wrapup';
 import { beginSelection, endSelection, hapticSupport, pulse, setSwitch, useHaptics } from '../utils/haptics';
 import { effortLabel } from '../utils/formatError';
 
@@ -56,8 +56,6 @@ func TouchTicks({ efforts, index, onChange }: {
           const next = int(Math.min(float(last), Math.max(0.0, float(Math.round((event.clientX - touch.left) / touch.step)))));
           if (next === touch.current) return;
           touch.current = next;
-          # Each adjacent pair is a two-position switch. Alternate which end
-          # represents the new stop while WebKit tracks the same real touch.
           touch.checked = !touch.checked;
           const center = float(next) + (touch.checked ? -0.5 : 0.5);
           event.currentTarget.style.translate = (center - float(i)) * touch.step + 'px';
@@ -66,7 +64,6 @@ func TouchTicks({ efforts, index, onChange }: {
         onLostPointerCapture={event => { event.currentTarget.style.translate = ''; }}
         onPointerCancel={() => { drag.current = null; }}
         onChange={() => {
-          # WebKit can report a final toggle on release after the last drag step.
           if (drag.current && !drag.current.moved && i !== index) onChange(id);
         }} />
     ))}
@@ -74,92 +71,34 @@ func TouchTicks({ efforts, index, onChange }: {
 }
 
 export func EffortSlider({ value, onChange, compact, efforts, onClose }: EffortSliderProps) {
-  const description = useId();
-  const selecting = useRef(false);
-  const finishDrag = () => {
-    if (selecting.current) endSelection();
-    selecting.current = false;
-  };
-  useEffect(() => finishDrag, []);
   const haptics = useHaptics();
   const useTicks = haptics && hapticSupport() === 'switch';
-  const options = efforts.map(id => ({ id, label: effortLabel(id) }));
+  const options = efforts.map(id => ({
+    id,
+    label: effortLabel(id),
+    description: descriptions[id] ?? 'Model-specific reasoning level'
+  }));
   const index = int(Math.max(0.0, float(options.findIndex((option) => option.id === value))));
-  const current = options[index];
-  if (!current) return null;
-  const pct = (float(index) / Math.max(1.0, float(options.length - 1))) * 100.0;
 
   return (
-    <div className={`effort-slider${compact ? ' compact' : ''}`} data-testid="effort-slider"
-      onKeyDown={(e) => { if (e.key === 'Escape') onClose?.(); }}>
-      <div className="effort-slider-head">
-        <div>
-          <div className="effort-slider-label">Thinking effort</div>
-          <div className="effort-description" id={description}>
-            <span key={current.id}>{current.label} · {descriptions[current.id] ?? 'Model-specific reasoning level'}</span>
-          </div>
-        </div>
-        {onClose && <TapButton type="button" className="effort-done" onClick={onClose}>Done</TapButton>}
-      </div>
-      {options.length > 1 && <>
-      <div className="effort-track-wrap">
-        <div className="effort-track-bg" aria-hidden="true">
-          <div className="effort-track-fill" style={{ width: pct + '%' }} />
-        </div>
-        {options.map((option, i) => (
-          <span key={option.id} aria-hidden="true"
-            style={{ left: (float(i) / float(options.length - 1)) * 100.0 + '%' }}
-            className={`effort-tick${i <= index ? ' active' : ''}`} />
-        ))}
-        <span className="effort-cursor" aria-hidden="true" style={{ left: pct + '%' }}><span key={current.id} /></span>
-        <input
-          type="range"
-          className="effort-range-input"
-          aria-label="Thinking effort level"
-          aria-describedby={description}
-          aria-valuetext={current.label}
-          min={0}
-          max={options.length - 1}
-          step={1}
-          value={index}
-          onPointerDown={event => {
-            if (!event.isPrimary || event.button !== 0) return;
-            selecting.current = true;
-            beginSelection();
-          }}
-          onPointerUp={finishDrag}
-          onPointerCancel={finishDrag}
-          onLostPointerCapture={finishDrag}
-          onBlur={finishDrag}
-          onChange={(e) => {
-            const next = options[int(e.target.valueAsNumber)].id;
-            if (next !== value) {
-              pulse('step');
-              onChange(next);
-            }
-          }}
-        />
-        {useTicks && <TouchTicks efforts={efforts} index={index} onChange={onChange} />}
-      </div>
-      </>}
-    </div>
+    <StepSlider
+      label="Thinking effort"
+      ariaLabel="Thinking effort level"
+      value={value}
+      onChange={onChange}
+      compact={compact}
+      options={options}
+      onClose={onClose}
+      closeLabel="Done"
+      onStepFeedback={() => pulse('step')}
+      onDragStart={beginSelection}
+      onDragEnd={endSelection}
+      touchOverlay={useTicks && options.length > 1 ? <TouchTicks efforts={efforts} index={index} onChange={onChange} /> : undefined}
+      testId="effort-slider"
+    />
   );
 }
 
 export func EffortLevelBars({ value, efforts }: { value: string; efforts: string[] }) {
-  const pos = efforts.indexOf(value);
-  const rawIndex = value === 'off' || value === 'auto' ? 0.0 :
-    Math.ceil(4.0 * (float(pos) + 1.0) / float(efforts.length));
-  const index = int(rawIndex);
-  return (
-    <span className="effort-mini-bars" aria-hidden="true">
-      {[1, 2, 3, 4].map((lvl: int) => (
-        <span
-          key={lvl}
-          className={`effort-mini-bar ${index >= lvl ? 'filled' : ''}`}
-          style={{ height: `${5 + lvl * 2}px` }}
-        />
-      ))}
-    </span>
-  );
+  return <StepLevelBars value={value} options={efforts} />;
 }

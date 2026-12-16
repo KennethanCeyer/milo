@@ -31,7 +31,8 @@
     "pretendard": "^1.3.9",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "remixicon": "^4.6.0"
+    "remixicon": "^4.6.0",
+    "wrapup": "https://github.com/KennethanCeyer/wrapup/releases/download/v0.2.0/wrapup-0.2.0.tgz"
   },
   "devDependencies": {
     "@capacitor/cli": "^7.0.0",

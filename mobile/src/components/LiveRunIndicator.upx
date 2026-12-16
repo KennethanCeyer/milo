@@ -1,6 +1,5 @@
-import { useEffect, useState } from 'react';
+import { LiveRunIndicator as WrapupLiveRunIndicator } from 'wrapup';
 import type { TaskEventRecord, TaskStatus } from '../api/client';
-import { formatDuration } from '../utils/fileLinks';
 import { extractThoughtHeadline } from '../utils/taskStream';
 
 interface LiveRunIndicatorProps {
@@ -50,45 +49,6 @@ func resolvePhase(events: TaskEventRecord[], codex: boolean): string {
 }
 
 export func LiveRunIndicator({ status, startedAt, events, codex = false }: LiveRunIndicatorProps) {
-  const [elapsedSec, setElapsedSec] = useState(0);
-
-  useEffect(() => {
-    if (status !== 'running') {
-      setElapsedSec(0);
-      return;
-    }
-    const startMs = startedAt ? Date.parse(startedAt) : Date.now();
-    const update = () => {
-      const diff = Math.max(0.0, Math.floor((Date.now() - startMs) / 1000.0));
-      setElapsedSec(diff);
-    };
-    update();
-    const timer = setInterval(update, 1000);
-    return () => clearInterval(timer);
-  }, [status, startedAt]);
-
-  if (status === 'queued') {
-    return (
-      <span className="live-indicator queued" data-testid="live-indicator-queued">
-        <i className="ri-time-line" aria-hidden="true" />
-        <span>Queued</span>
-      </span>
-    );
-  }
-
-  if (status !== 'running') return null;
-
-  const phase = resolvePhase(events, codex);
-
-  return (
-    <span className="live-indicator running" data-testid="live-indicator-running">
-      <span className="live-dots" aria-hidden="true">
-        <span />
-        <span />
-        <span />
-      </span>
-      <span className="live-phase-text" role="status">{phase}</span>
-      <span className="mono live-elapsed">{formatDuration(elapsedSec)}</span>
-    </span>
-  );
+  const phase = status === 'running' ? resolvePhase(events, codex) : undefined;
+  return <WrapupLiveRunIndicator status={status} startedAt={startedAt ?? undefined} phase={phase} />;
 }

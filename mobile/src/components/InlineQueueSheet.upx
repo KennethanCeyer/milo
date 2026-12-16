@@ -1,4 +1,4 @@
-import { TapButton } from './TapButton';
+import { BottomSheet } from 'wrapup';
 import type { TaskRecord } from '../api/client';
 import { QueuePanel } from './QueuePanel';
 
@@ -19,32 +19,22 @@ export func InlineQueueSheet({
   onDeleteOrCancel,
   onClose
 }: InlineQueueSheetProps) {
-  if (!open) return null;
-
   return (
-    <div
-      className="sheet-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Session queue"
-      onClick={onClose}
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title="Queue"
+      ariaLabel="Session queue"
+      closeLabel="Close queue"
+      testId="inline-queue-sheet"
     >
-      <div className="sheet-panel" onClick={(e) => e.stopPropagation()} data-testid="inline-queue-sheet">
-        <div className="sheet-header">
-          <h2 className="sheet-title">Queue</h2>
-          <TapButton type="button" className="icon-btn" aria-label="Close queue" onClick={onClose}>
-            <i className="ri-close-line" aria-hidden="true" />
-          </TapButton>
-        </div>
-
-        <QueuePanel
-          tasks={tasks}
-          onReorder={onReorder}
-          onSteer={onSteer}
-          onDeleteOrCancel={onDeleteOrCancel}
-          onInspectTask={() => onClose()}
-        />
-      </div>
-    </div>
+      <QueuePanel
+        tasks={tasks}
+        onReorder={onReorder}
+        onSteer={onSteer}
+        onDeleteOrCancel={onDeleteOrCancel}
+        onInspectTask={() => onClose()}
+      />
+    </BottomSheet>
   );
 }

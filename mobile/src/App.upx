@@ -1,4 +1,5 @@
 import { TapButton } from './components/TapButton';
+import { StatusBadge, Toast } from 'wrapup';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   bootstrapPairFromHash,
@@ -626,7 +627,7 @@ export func App({ apiClient }: AppProps) {
             {pendingTotal > 0 && (
               <div className="queue-banner" data-testid="queue-banner">
                 <TapButton type="button" className="queue-banner-left" onClick={() => setQueueSheetOpen(true)}>
-                  <span className={`status-dot ${activeTask ? 'running' : 'online'}`} />
+                  <StatusBadge tone={activeTask ? 'running' : 'online'} dot={true} />
                   <span className="queue-banner-text">
                     {queuedCount > 0 ? `${queuedCount} queued` : activeTask && modelLabel(activeTask.model) + ' running'}
                     {queuedCount > 0 && <span className="queue-preview">Next · {queued[0].prompt}</span>}
@@ -855,11 +856,7 @@ export func App({ apiClient }: AppProps) {
         onChangeTheme={changeTheme}
       />
 
-      {toast && (
-        <div className="toast-bar" role="status" data-testid="toast">
-          {toast}
-        </div>
-      )}
+      <Toast message={toast ?? undefined} visible={Boolean(toast)} testId="toast" />
     </div>
   );
 }
