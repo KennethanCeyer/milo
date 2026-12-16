@@ -10,8 +10,8 @@ export const DOC_CHAPTERS = [
         sections: [
             {
                 id: "six-layer-topology",
-                heading: "Six-Layer Topology",
-                body: "Milo splits responsibilities cleanly across six focused workspaces so edge authentication, persistent queue execution, cryptographic vault management, workspace rendering, desktop MCP bridging, and iOS interaction remain isolated and auditable.",
+                heading: "6 Layer Topology",
+                body: "Milo splits responsibilities cleanly across 6 focused workspaces so edge authentication, persistent queue execution, cryptographic vault management, workspace rendering, desktop MCP bridging, and iOS interaction remain isolated and auditable.",
                 table: {
                     headers: ["Layer", "Path", "Runtime & Responsibility"],
                     rows: [

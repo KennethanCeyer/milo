@@ -88,7 +88,7 @@ const dek = aesGcmDecrypt(kek, {
                 denied: false,
                 description: "QueueManager persists tasks in SQLite WAL and runs 1 to 16 parallel sessions concurrently (strictly ordered per thread), continuing even if the mobile client or MCP caller disconnects. Uplift forwards /api/events with gzip off and proxy_buffering off so thought_delta, tool_call, tool_result, content_delta, and live steering events reach clients immediately.",
                 meta: [
-                    { label: "Queue Engine", value: "SQLite WAL (1–16 parallel)" },
+                    { label: "Queue Engine", value: "SQLite WAL (1 to 16 parallel)" },
                     { label: "Active Model", value: "claude:claude-sonnet-4-6 (high)" },
                     { label: "Stream Channel", value: "GET /api/events (SSE, unbuffered)" },
                     { label: "Live Steering", value: "Injected between tool turns" }

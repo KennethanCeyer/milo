@@ -14,7 +14,7 @@ The target architecture eliminates `.p12` distribution without weakening Milo's 
 2. **Phishing-resistant human authentication**: Browsers and mobile PWAs authenticate with hardware-backed **WebAuthn Passkeys** (Face ID, Touch ID, Windows Hello, YubiKey), backed by opaque server-side `HttpOnly` sessions and an optional TOTP + Master Passphrase recovery path.
 3. **Least-privilege machine authentication**: MCP bridges (`mcp-bridge`) and deployment CLIs (`milo-deploy`) authenticate with revocable, scoped **Device Tokens** (`Authorization: Bearer milo_tok_...`) instead of private X.509 client certificates.
 4. **Preserved RAM-only zero-trust Vault**: Plaintext API keys and Codex session credentials never touch disk. The Data Encryption Key (DEK) stays strictly in process memory and is zeroized on lock or graceful shutdown.
-5. **Zero-downtime 3-phase rollout**: Existing `:443` / `:8443` mTLS clients, running daemon tasks, and IAP federation peers continue uninterrupted until every client is verified on the new stack.
+5. **Zero-downtime 3 phase rollout**: Existing `:443` / `:8443` mTLS clients, running daemon tasks, and IAP federation peers continue uninterrupted until every client is verified on the new stack.
 
 ---
 
@@ -70,7 +70,7 @@ During Phase 1 and Phase 2, the existing mTLS listeners stay completely untouche
 
 ### 3.1 Unified `AuthContext` (`daemon/src/server.up`)
 
-Extend `AuthContext` to support all three credential classes cleanly:
+Extend `AuthContext` to support all 3 credential classes cleanly:
 
 ```ts
 export type AuthPrincipalType = 'mtls' | 'passkey' | 'device_token';
@@ -96,7 +96,7 @@ export interface AuthContext {
 
 #### Resolution Order in `authenticate(req)`
 
-1. **Legacy mTLS (Phase 1–2 compatibility)**:
+1. **Legacy mTLS (Phase 1 and 2 compatibility)**:
    - Direct TLS 1.3 mTLS socket (`tlsSocket.authorized === true`), OR
    - Trusted proxy header (`X-Proxy-Secret` constant-time match + `X-Client-Cert-Verify === 'SUCCESS'` + valid authorized `X-Client-Cert-Pem` / fingerprint).
    - Grants `principalType: 'mtls'` and full scopes (`['ui:full', 'mcp:read', 'mcp:write', 'queue:manage', 'host_actions:write', 'vault:unlock', 'admin:devices']`).
@@ -121,7 +121,7 @@ export interface AuthContext {
 | `GET /api/auth/session` | Optional | Returns `{ authenticated, authModes, client, vault }` (never leaks secrets) |
 | `POST /api/auth/passkey/register/options` | Existing auth (`admin:devices`) OR single-use CLI invite token | Issues WebAuthn creation challenge (`userVerification: "required"`, `residentKey: "required"`, optional `prf` extension probe) |
 | `POST /api/auth/passkey/register/verify` | Same as above | Verifies attestation (`rpId`, `origin`, single-use challenge, COSE ES256/RS256 public key), stores credential in `webauthn_credentials`, optionally wraps Vault DEK |
-| `POST /api/auth/passkey/login/options` | None (rate-limited) | Issues single-use 5-minute WebAuthn assertion challenge |
+| `POST /api/auth/passkey/login/options` | None (rate-limited) | Issues single-use 5 minute WebAuthn assertion challenge |
 | `POST /api/auth/passkey/login/verify` | None (rate-limited) | Verifies assertion signature + `signCount` monotonicity, sets `__Host-milo_session` cookie (`HttpOnly; Secure; SameSite=Strict; Path=/`), optionally unlocks RAM Vault if PRF output is supplied |
 | `POST /api/auth/logout` | Cookie session | Revokes current server-side session and clears `__Host-milo_session` |
 | `GET /api/auth/devices` | `admin:devices` | Lists enrolled passkeys, active sessions, scoped device tokens, and legacy mTLS certificates |
@@ -130,7 +130,7 @@ export interface AuthContext {
 #### Recovery & Bootstrap Enrollment
 
 - **First Passkey Enrollment (Zero Lockout)**:
-  - During Phase 1–2, any already-authenticated mTLS session can directly enroll the first iPhone/PC/MacBook Passkey in the UI.
+  - During Phase 1 and 2, any already-authenticated mTLS session can directly enroll the first iPhone/PC/MacBook Passkey in the UI.
   - For headless or fresh installs (Phase 3+), a local CLI command (`milo-daemon auth invite --label "iphone" --ttl 10m`) creates a single-use 256-bit enrollment code displayed as a QR code or URL (`https://milo.example.com/enroll#code=...`), consumed atomically on first passkey registration.
 - **Emergency Recovery (Passphrase + Optional TOTP)**:
   - An offline recovery passphrase (scrypt-derived) + optional RFC 6238 TOTP secret stored inside the encrypted Vault allows unlocking the Vault and enrolling a replacement Passkey if all registered hardware authenticators are lost.
@@ -160,9 +160,9 @@ Extend `BridgeConfig` and `MtlsMcpBridge` (keeping the exported class name/alias
 
 1. **Token Mode (Target)**:
    - Triggered when `MILO_DEVICE_TOKEN` (or `MILO_TOKEN_FILE`, mode `0600`, default `~/.milo/token`) is configured.
-   - Uses standard system root CAs over HTTPS (`https://milo.example.com/mcp` or `https://next.milo.example.com/mcp`) — no `ca.crt`, `client.crt`, or `client.key` required.
+   - Uses standard system root CAs over HTTPS (`https://milo.example.com/mcp` or `https://next.milo.example.com/mcp`), with no `ca.crt`, `client.crt`, or `client.key` required.
    - Sends `Authorization: Bearer <token>` and optional `X-Client-Unlock-Key` (from `MILO_UNLOCK_KEY_FILE`, mode `0600`) when the token holds the `vault:unlock` scope.
-2. **Legacy mTLS Mode (Phase 1–2 Compatibility)**:
+2. **Legacy mTLS Mode (Phase 1 and 2 Compatibility)**:
    - Continues to work identically when `caCertPath`, `clientCertPath`, and `clientKeyPath` are supplied against `https://milo.example.com:8443/mcp`.
 
 ---
@@ -203,7 +203,7 @@ export interface VaultFileV2 {
 
 ### 4.2 Unlock Flows Without `.p12`
 
-1. **WebAuthn PRF (Preferred — Seamless Biometric Unlock)**:
+1. **WebAuthn PRF (Preferred: Biometric Unlock)**:
    - During Passkey registration/login, the browser passes a fixed application-domain salt (`"milo-vault:prf-salt:v2"`) via WebAuthn `extensions.prf`.
    - Supported authenticators (iOS/macOS Passkeys, Chrome/Edge platform authenticators, FIDO2 keys with `hmac-secret`) return a deterministic 32-byte secret directly from hardware.
    - The browser sends the PRF-derived unlock key over HTTPS strictly in the login/unlock POST body (never stored in `localStorage` or cookies).
@@ -271,7 +271,7 @@ Add idempotent migrations (`CREATE TABLE IF NOT EXISTS`) on daemon startup witho
 1. Register Passkeys on iPhone (iCloud Keychain / Face ID), MacBook (Touch ID), and primary workstation via `https://next.milo.example.com`.
 2. Verify RAM Vault unlock (PRF biometric unlock + passphrase fallback) across a Blue-Green restart.
 3. Mint per-device Scoped Device Tokens (`pc-mcp`, `mac-mcp`) and switch local `mcp-bridge` and `milo-deploy` configurations from `~/.milo/clients/*.crt` to `~/.milo/token` (`0600`) pointing at `https://next.milo.example.com`.
-4. Run all normal workflows for 24–48 hours and confirm zero remaining mTLS errors or regressions.
+4. Run all normal workflows for 24 to 48 hours and confirm zero remaining mTLS errors or regressions.
 
 ### Phase 3: DNS Cutover & `.p12` Decommission
 
@@ -296,4 +296,4 @@ Add idempotent migrations (`CREATE TABLE IF NOT EXISTS`) on daemon startup witho
 ### Instant Rollback (Phase 1 & Phase 2)
 
 - Stop `cloudflared-milo.service` on the VM or set `MILO_AUTH_PASSKEY_ENABLED=0` in `/etc/agy-daemon/daemon.env`.
-- Because `:443` and `:8443` mTLS listeners and `vault.json` v1 `wrappedDeks` remain intact throughout Phase 1–2, rollback has zero impact on legacy mTLS clients.
+- Because `:443` and `:8443` mTLS listeners and `vault.json` v1 `wrappedDeks` remain intact throughout Phase 1 and 2, rollback has zero impact on legacy mTLS clients.

@@ -88,7 +88,7 @@ export func HomePage({ navigate, theme }) {
             <div className="container">
                 <div className="hero-visual-grid">
                     <div className="hero-copy-col">
-                        <p className="section-eyebrow">Multi-Agent Daemon · iOS / macOS / Windows / Linux</p>
+                        <p className="section-eyebrow">Multi-Agent Daemon | iOS, macOS, Windows, Linux</p>
                         <h1 className="hero-title">Code from your phone.<br />Run any agent, anywhere.</h1>
                         <p className="hero-desc">
                             Orchestrate every major coding agent across your machines from one calm monochrome client. Secured with Passkeys, mTLS, and a RAM-only vault.
@@ -125,7 +125,7 @@ export func HomePage({ navigate, theme }) {
 
                         <div className="hero-mini-metrics">
                             <div><strong className="tnum">6+ Agents</strong><span>Switch mid-session</span></div>
-                            <div><strong className="tnum">1–16 Parallel</strong><span>SQLite WAL queue</span></div>
+                            <div><strong className="tnum">1 to 16 Parallel</strong><span>SQLite WAL queue</span></div>
                             <div><strong className="tnum">RAM Vault v2</strong><span>Passkey & mTLS</span></div>
                             <div><strong className="tnum">25 MCP Tools</strong><span>Token or mTLS</span></div>
                         </div>
@@ -144,7 +144,7 @@ export func HomePage({ navigate, theme }) {
         <section className="section section-muted">
             <div className="container">
                 <p className="section-eyebrow">Cross-OS Federation</p>
-                <h2 className="section-title">Four operating systems solving tasks together in real time</h2>
+                <h2 className="section-title">4 operating systems solving tasks together in real time</h2>
                 <FederationLiveVisual theme={theme} />
 
                 <div className="fed-spec-strip">
@@ -176,7 +176,7 @@ export func HomePage({ navigate, theme }) {
         <section className="section section-muted">
             <div className="container">
                 <p className="section-eyebrow">Architecture</p>
-                <h2 className="section-title">Six focused boundaries</h2>
+                <h2 className="section-title">6 system components</h2>
                 <div className="feature-grid">
                     {ARCH_LAYERS.map((layer) => <div key={layer.path} className="feature-item">
                         <div className="feature-head">

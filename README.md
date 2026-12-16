@@ -14,7 +14,7 @@
   <a href="https://uplang.dev"><img src="https://img.shields.io/badge/built%20with-up-555555?style=flat&labelColor=222222" alt="Built with up" /></a>
 </p>
 
-Queue coding tasks for Claude Code, Codex, OpenCode, Gemini CLI, Gemini API, and Aider from your iPhone or desktop MCP client. Sessions run in parallel across projects and sequentially within each session — even after you close your laptop — then send push alerts when answers are ready.
+Queue coding tasks for Claude Code, Codex, OpenCode, Gemini CLI, Gemini API, and Aider from your iPhone or desktop MCP client. Sessions run in parallel across projects and sequentially within each session, even after you close your laptop, and send push alerts when answers are ready.
 
 ## iPhone Client
 
@@ -41,7 +41,7 @@ Queue coding tasks for Claude Code, Codex, OpenCode, Gemini CLI, Gemini API, and
 
 ## Cross-OS Federation
 
-Connect **iOS**, **macOS**, **Windows**, and **Linux** around one encrypted relay hub with outbound tunnels (no inbound home firewall ports required). Each machine contributes its native toolchain — Xcode on macOS, desktop/WSL2 builds on Windows, headless CI on Linux, and prompt dispatch from iOS.
+Connect **iOS**, **macOS**, **Windows**, and **Linux** around one encrypted relay hub with outbound tunnels (no inbound home firewall ports required). Each machine contributes its own native toolchain, such as Xcode on macOS, desktop and WSL2 builds on Windows, headless CI on Linux, and prompt dispatch from iOS.
 
 <p align="center">
   <img src="./docs/assets/federation_live_dark.webp#gh-dark-mode-only" alt="Milo 4 OS federation animation" width="840" />

@@ -19,10 +19,10 @@ npm run build
 
 This produces:
 
-- `server/dist/milo-server` — Native `uplift` web server binary (zero-copy SPA, mTLS proxy auth, OpenAPI 3.1, SSE/HTTP proxy)
-- `daemon/dist/` — Node.js agent daemon and provisioning CLI
-- `mcp-bridge/dist/` — Local PC stdio-to-mTLS MCP bridge
-- `mobile/dist/` — Static web client bundled with local fonts, CodeMirror 6 grammars, and icons
+- `server/dist/milo-server`: Native `uplift` web server binary (zero-copy SPA, mTLS proxy auth, OpenAPI 3.1, SSE/HTTP proxy)
+- `daemon/dist/`: Node.js agent daemon and provisioning CLI
+- `mcp-bridge/dist/`: Local PC stdio-to-mTLS MCP bridge
+- `mobile/dist/`: Static web client bundled with local fonts, CodeMirror 6 grammars, and icons
 
 ## 2. Reserve a Static IP and Create the GCP VM
 
@@ -71,7 +71,7 @@ ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" 
   --icon mobile/public/icon-192.png
 ```
 
-Provisioning creates two separate output sets:
+Provisioning creates 2 separate output sets:
 
 - **Upload to server (`~/.milo/server/`)**: `ca.crt`, `server.crt`, `server.key`, and `vault.json` (AES-256-GCM ciphertext + per-client HKDF-wrapped DEKs; zero plaintext keys).
 - **Keep local (`~/.milo/ca/` and `~/.milo/clients/`)**: `ca.key`, `pc-mcp.{crt,key,unlock}`, `iphone.{crt,key,p12,unlock}`, and `milo-iphone.mobileconfig`.
@@ -193,7 +193,7 @@ All target GCP identifiers (`MILO_GCP_WIF_PROVIDER`, `MILO_GCP_SERVICE_ACCOUNT`,
 
 ## 6. Deploy the iPhone Profile Over USB
 
-`milo-iphone.mobileconfig` bundles three iOS payloads: the private Root CA certificate, the iPhone's `.p12` mTLS client identity, and a full-screen Home Screen Web Clip whose URL carries the device-only pairing fragment (`https://<server-ip>:8443/#pair=<unlockKey>`). URL fragments are never sent over HTTP; the app stores the key in `localStorage` on first launch and scrubs `#pair=...` from the address bar.
+`milo-iphone.mobileconfig` bundles 3 iOS payloads: the private Root CA certificate, the iPhone's `.p12` mTLS client identity, and a full-screen Home Screen Web Clip whose URL carries the device-only pairing fragment (`https://<server-ip>:8443/#pair=<unlockKey>`). URL fragments are never sent over HTTP; the app stores the key in `localStorage` on first launch and scrubs `#pair=...` from the address bar.
 
 With the iPhone connected over USB and unlocked:
 
@@ -201,7 +201,7 @@ With the iPhone connected over USB and unlocked:
 python -m pymobiledevice3 profile install "$HOME/.milo/clients/milo-iphone.mobileconfig"
 ```
 
-Then complete the two one-time iOS steps on the device:
+Then complete the 2 one-time iOS steps on the device:
 
 1. Open **Settings > General > VPN & Device Management** and install the downloaded **Milo Remote Access** profile.
 2. Open **Settings > General > About > Certificate Trust Settings** and enable full trust for the private Root CA.

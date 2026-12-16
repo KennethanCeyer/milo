@@ -106,7 +106,7 @@ export func HeroPhoneShowcase({ screens, activeScreen, onSelectScreen, theme }) 
 
                 <div className="hero-float-chip is-bottom" aria-hidden="true">
                     <i className="ri-shield-keyhole-line" />
-                    <span>Passkey · RAM Vault</span>
+                    <span>Passkey and RAM Vault</span>
                 </div>
             </div>
         </div>

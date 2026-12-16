@@ -87,15 +87,15 @@ Open the **Files** tab or click any workspace link in chat to inspect and edit f
 
 Milo enforces mutual TLS (mTLS) client certificates by default. On top of mTLS, you can optionally enable standard RFC 6238 **Two-Factor Authentication (TOTP)** using **Google Authenticator**, **KeePassXC**, **KeePassDX**, or any compatible authenticator app.
 
-![Step 5: Top-right Settings sheet showing locally rendered TOTP QR code, KeePassXC URI copy button, and 6-digit verification handshake](./images/guide-05-settings-2fa-setup.png)
+![Step 5: Top-right Settings sheet showing locally rendered TOTP QR code, KeePassXC URI copy button, and 6 digit verification handshake](./images/guide-05-settings-2fa-setup.png)
 
 1. **Locally Rendered TOTP QR Code**:
    - Open top-right **Settings** -> **Two-Factor Auth (Optional)** -> **Set Up Two-Factor Auth**.
    - Scan the QR SVG with Google Authenticator, KeePassDX, 1Password, or Authy. QR codes are rendered locally on the daemon with zero external API calls.
 2. **One-Click KeePassXC URI Copy**:
    - On desktop **KeePassXC** or **KeePass 2**, click **Copy KeePass URI** to copy the standard `otpauth://totp/...` URI and paste it directly into your entry's TOTP configuration, or use **Copy Secret** for manual Base32 entry.
-3. **Live 6-Digit Verification Handshake**:
-   - Enforcement activates only after you submit a valid live 6-digit code, preventing accidental lockout from a misconfigured authenticator.
+3. **Live 6 Digit Verification Handshake**:
+   - Enforcement activates only after you submit a valid live 6 digit code, preventing accidental lockout from a misconfigured authenticator.
    - Toggle **Require 2FA for MCP bridge** if you also want desktop MCP bridge requests gated by a 2FA token or TOTP code.
 4. **Verify & Enable**: Activates TOTP enforcement immediately and displays 10 single-use recovery codes once in Step 6.
 
@@ -116,14 +116,14 @@ Immediately after enabling 2FA (or regenerating backup codes), Milo generates **
 
 ## Step 7: 2FA Verification Gate and Lost-Device Recovery
 
-When 2FA is enabled, connecting from a new device or after a 12-hour certificate-bound 2FA session expires presents the **Two-Factor Verification** gate.
+When 2FA is enabled, connecting from a new device or after a 12 hour certificate-bound 2FA session expires presents the **Two-Factor Verification** gate.
 
 ![Step 7: Two-Factor verification gate in recovery mode with single-use sign-in and lost-device reset options](./images/guide-07-2fa-gate-recovery.png)
 
-1. **6-Digit TOTP or 16-Character Recovery Code**:
-   - Enter a live 6-digit code from Google Authenticator or KeePass, or switch to recovery mode to enter a 16-character backup code.
-   - Replayed TOTP codes within the same 30-second window are rejected automatically, and 5 consecutive failed attempts trigger exponential lockout (60s, 120s, up to 15 minutes).
-2. **Sign In With Single-Use Recovery Code**: Consumes one recovery code immediately and issues a standard 12-hour certificate-bound 2FA session.
+1. **6 Digit TOTP or 16 Character Recovery Code**:
+   - Enter a live 6 digit code from Google Authenticator or KeePass, or switch to recovery mode to enter a 16 character backup code.
+   - Replayed TOTP codes within the same 30 second window are rejected automatically, and 5 consecutive failed attempts trigger exponential lockout (60s, 120s, up to 15 minutes).
+2. **Sign In With Single-Use Recovery Code**: Consumes one recovery code immediately and issues a standard 12 hour certificate-bound 2FA session.
 3. **Disable Lost 2FA & Re-Enroll**: If your authenticator device is permanently lost, consume one recovery code to safely disable 2FA, revoke all active 2FA sessions, and jump directly into Settings to enroll a replacement authenticator.
 4. **Break-Glass Local CLI Recovery**: If both your authenticator device and all 10 recovery codes are lost, only an operator with local SSH/IAP access to the daemon host can disable 2FA via the break-glass CLI. See [Security and 2FA Architecture](./security-2fa.md) for the exact command sequence.
 
@@ -175,7 +175,7 @@ When Milo runs tasks across both the local Cloud VM and federated workstations (
 ![Step 10: Federation execution host badges and OS icons across the queue sheet, running task card, and queued task list](./images/guide-10-federation-hosts.png)
 
 1. **Connected Nodes and Delegated Load**: Both the **Sessions** home screen and the **Queue** sheet display the live Federation Summary Bar (`online` node ratio, active/queued delegated task count, and per-node status pills).
-2. **Active Federated Execution Badge**: Tasks running on an external node display an inverted monochrome badge (`Federated · Mac Studio`, `Federated · Windows PC`, `Federated · Linux GPU`) paired with the target OS icon (`Apple`, `Windows`, `Ubuntu`, or `Cloud`). Local jobs default cleanly to `Local · Cloud VM`.
+2. **Active Federated Execution Badge**: Tasks running on an external node display an inverted monochrome badge (`Federated, Mac Studio`, `Federated, Windows PC`, `Federated, Linux GPU`) paired with the target OS icon (`Apple`, `Windows`, `Ubuntu`, or `Cloud`). Local jobs default cleanly to `Local, Cloud VM`.
 3. **Per-Task Queued OS & Node Badges**: Every queued card, completed history item, turn response header, live session header, and inline queue banner displays its non-wrapping execution host badge so you can reorder or steer work with full awareness of the target machine.
 
 ### Execution Host API and MCP Controls

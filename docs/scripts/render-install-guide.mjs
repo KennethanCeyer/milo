@@ -97,7 +97,7 @@ const cards = [
         <div class="header">
           <div>
             <div class="kicker">Milo iOS Setup</div>
-            <h1>Four Step Native Install Overview</h1>
+            <h1>4 Step Native Install Overview</h1>
           </div>
           <div class="meta">iOS 15+ / Free Apple ID</div>
         </div>

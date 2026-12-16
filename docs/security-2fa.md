@@ -11,11 +11,11 @@ Every classic 2FA and account-recovery pitfall is mitigated by design:
 | Threat | Mitigation in Milo |
 | --- | --- |
 | **Plaintext recovery code leak** | Recovery codes are NEVER stored in plaintext. Milo generates 10 codes with 64-bit CSPRNG entropy (`XXXX-XXXX-XXXX-XXXX`), hashes each with a unique 16-byte random salt via `scrypt` (`N=16384, r=8, p=1`), and displays plaintext **once only** on enrollment or rotation. |
-| **TOTP replay attack** | Milo records the highest accepted 30-second time step (`last_used_step`) monotonically and strictly rejects any code with `step <= last_used_step`, even within the same 30-second window. |
+| **TOTP replay attack** | Milo records the highest accepted 30 second time step (`last_used_step`) monotonically and strictly rejects any code with `step <= last_used_step`, even within the same 30 second window. |
 | **Timing side-channels** | TOTP codes, session HMACs, and scrypt recovery hashes are compared with `crypto.timingSafeEqual`. Recovery verification scans all unused codes in constant work without early exit. |
 | **Brute-force guessing** | Per-certificate failure tracking enforces exponential lockout after 5 consecutive failures (`60s -> 120s -> 240s -> 480s -> 900s` max), returning HTTP `429 Too Many Requests` with `retryAfterSec`. |
-| **Unverified activation lockout** | Enrollment is a strict two-step handshake (`POST /api/2fa/setup` with 10-minute pending TTL -> `POST /api/2fa/confirm` requiring a live 6-digit code from the user's app). |
-| **Recovery-code privilege escalation** | Regenerating 10 fresh recovery codes requires a **live 6-digit TOTP code** (a single leaked recovery code cannot mint 10 fresh codes). |
+| **Unverified activation lockout** | Enrollment is a strict 2 step handshake (`POST /api/2fa/setup` with 10 minute pending TTL -> `POST /api/2fa/confirm` requiring a live 6 digit code from the user's app). |
+| **Recovery-code privilege escalation** | Regenerating 10 fresh recovery codes requires a **live 6 digit TOTP code** (a single leaked recovery code cannot mint 10 fresh codes). |
 | **Cross-device session theft** | Verified 2FA session tokens (`m2fa_<id>.<nonce>.<hmac>`) are cryptographically bound to the client's mTLS certificate SHA-256 fingerprint, stored hashed in SQLite, transmitted via `HttpOnly; SameSite=Strict` cookie or `X-Milo-2FA-Token`, and revoked atomically on disable or recovery. |
 | **QR secret leakage** | QR codes are rendered locally on the Milo daemon as inline SVG (`qrcode` package) with zero third-party network calls. |
 
@@ -35,7 +35,7 @@ Tap the top-right **Settings** button in Milo, scroll to **Two-Factor Auth (Opti
 
 ### 2. Verify & Save Your 10 One-Time Recovery Codes
 
-Enter the live 6-digit code from your authenticator and tap **Verify & Enable**. Immediately store the 10 single-use recovery codes shown once in KeePassXC or an offline backup.
+Enter the live 6 digit code from your authenticator and tap **Verify & Enable**. Immediately store the 10 single-use recovery codes shown once in KeePassXC or an offline backup.
 
 ![Milo 10 One-Time Recovery Codes](./images/guide-06-2fa-recovery-codes.png)
 
@@ -45,7 +45,7 @@ Enter the live 6-digit code from your authenticator and tap **Verify & Enable**.
 
 ### Option A: Sign In Once With a Recovery Code
 
-On the **Two-Factor Verification** gate, tap **Lost authenticator? Use a recovery code**, enter one unused `XXXX-XXXX-XXXX-XXXX` code, and tap **Sign In With Recovery Code**. That single code is atomically consumed and a 12-hour certificate-bound 2FA session is granted.
+On the **Two-Factor Verification** gate, tap **Lost authenticator? Use a recovery code**, enter one unused `XXXX-XXXX-XXXX-XXXX` code, and tap **Sign In With Recovery Code**. That single code is atomically consumed and a 12 hour certificate-bound 2FA session is granted.
 
 ### Option B: Safely Reset & Re-Enroll Using a Recovery Code
 
@@ -77,11 +77,11 @@ This disables 2FA, wipes pending/active TOTP secrets and recovery codes, revokes
 | Endpoint | Method | Auth | Purpose |
 | --- | --- | --- | --- |
 | `/api/2fa/status` | `GET` | mTLS | Returns `{ twoFactor: { enabled, verified, label, remainingRecoveryCodes, totalRecoveryCodes, enforceOnMcp, retryAfterSec, ... } }` |
-| `/api/2fa/setup` | `POST` | mTLS + 2FA* | Begins two-step enrollment; returns `{ setup: { secret, formattedSecret, otpauthUri, qrSvg, expiresAt } }` |
-| `/api/2fa/confirm` | `POST` | mTLS + 2FA* | Verifies 6-digit code, activates 2FA, sets `HttpOnly` cookie, and returns 10 recovery codes once |
-| `/api/2fa/verify` | `POST` | mTLS | Verifies 6-digit TOTP or single-use recovery code and issues fingerprint-bound `sessionToken` |
+| `/api/2fa/setup` | `POST` | mTLS + 2FA* | Begins 2 step enrollment; returns `{ setup: { secret, formattedSecret, otpauthUri, qrSvg, expiresAt } }` |
+| `/api/2fa/confirm` | `POST` | mTLS + 2FA* | Verifies 6 digit code, activates 2FA, sets `HttpOnly` cookie, and returns 10 recovery codes once |
+| `/api/2fa/verify` | `POST` | mTLS | Verifies 6 digit TOTP or single-use recovery code and issues fingerprint-bound `sessionToken` |
 | `/api/2fa/recover` | `POST` | mTLS | Consumes one recovery code to safely disable lost 2FA and revoke all sessions |
-| `/api/2fa/recovery-codes/regenerate` | `POST` | mTLS + 2FA | Requires a live 6-digit TOTP code; invalidates old recovery codes and emits 10 fresh ones once |
+| `/api/2fa/recovery-codes/regenerate` | `POST` | mTLS + 2FA | Requires a live 6 digit TOTP code; invalidates old recovery codes and emits 10 fresh ones once |
 | `/api/2fa/disable` | `POST` | mTLS + 2FA | Requires valid TOTP or recovery code; disables 2FA and revokes all sessions |
 | `/api/2fa/config` | `PATCH` | mTLS + 2FA | Updates `{ enforceOnMcp: boolean }` |
 

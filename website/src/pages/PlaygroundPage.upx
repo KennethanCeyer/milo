@@ -54,7 +54,7 @@ export func PlaygroundPage() {
             <p className="section-eyebrow">100% Client-Side Interactive Tool</p>
             <h1 className="section-title">Security & MCP Inspector</h1>
             <p className="section-lead" style={{ marginBottom: "24px" }}>
-                Walk through Milo's 5-stage mTLS and RAM-only AES-256-GCM vault lifecycle or inspect Streamable HTTP MCP tool schemas and JSON-RPC 2.0 payloads offline.
+                Walk through Milo's 5 stage mTLS and RAM-only AES-256-GCM vault lifecycle or inspect Streamable HTTP MCP tool schemas and JSON-RPC 2.0 payloads offline.
             </p>
 
             <div className="inspector-toolbar">
@@ -98,7 +98,7 @@ export func PlaygroundPage() {
                     {scenario.summary}
                 </p>
 
-                <div className="stage-rail" role="list" aria-label="Five security lifecycle stages">
+                <div className="stage-rail" role="list" aria-label="5 security lifecycle stages">
                     {scenario.stages.map((st, idx) => {
                         const isHalted = scenario.haltedAt >= 0 && idx > scenario.haltedAt
                         let cls = "stage-step"
