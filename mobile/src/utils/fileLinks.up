@@ -324,7 +324,7 @@ export func parseRichMessage(markdown: string): MessageBlock[] {
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
-      !/^```/.test(lines[i].trim()) &&
+      !lines[i].trim().startsWith('```') &&
       !/^#{1,6}\s+/.test(lines[i].trim()) &&
       !isTableStart(lines, i) &&
       !isHorizontalRule(lines[i]) &&
