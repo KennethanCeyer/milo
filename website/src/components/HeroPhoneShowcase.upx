@@ -1,0 +1,127 @@
+import { useEffect, useRef, useState } from 'react'
+
+const AUTO_CYCLE_MS = 6500
+
+export func HeroPhoneShowcase({ screens, activeScreen, onSelectScreen, theme }) {
+    const stageRef = useRef(null)
+    const [hovering, setHovering] = useState(false)
+    const [manualPinned, setManualPinned] = useState(false)
+    const [tilt, setTilt] = useState({ rx: 4.5, ry: -10.5, gx: 32, gy: 24 })
+
+    useEffect(() => {
+        if typeof window === "undefined" || hovering || manualPinned { return }
+        let reduced = false
+        try {
+            reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        } catch (e) {}
+        if reduced { return }
+
+        const timer = window.setInterval(() => {
+            onSelectScreen((prev) => (prev + 1) % screens.length)
+        }, AUTO_CYCLE_MS)
+        return () => window.clearInterval(timer)
+    }, [hovering, manualPinned, screens.length, onSelectScreen])
+
+    const handlePointerEnter = (e) => {
+        if e.pointerType === "touch" { return }
+        setHovering(true)
+    }
+
+    const handlePointerMove = (e) => {
+        if e.pointerType === "touch" || !stageRef.current { return }
+        const rect = stageRef.current.getBoundingClientRect()
+        if rect.width <= 0 || rect.height <= 0 { return }
+        const nx = Math.max(-1, Math.min(1, ((e.clientX - rect.left) / rect.width) * 2 - 1))
+        const ny = Math.max(-1, Math.min(1, ((e.clientY - rect.top) / rect.height) * 2 - 1))
+        const ry = Math.round((-4 + nx * 12) * 10) / 10
+        const rx = Math.round((2 - ny * 8) * 10) / 10
+        const gx = Math.round(50 + nx * 38)
+        const gy = Math.round(50 + ny * 38)
+        setTilt({ rx, ry, gx, gy })
+    }
+
+    const handlePointerLeave = () => {
+        setHovering(false)
+        setTilt({ rx: 4.5, ry: -10.5, gx: 32, gy: 24 })
+    }
+
+    const handleSelect = (idx) => {
+        setManualPinned(true)
+        onSelectScreen(idx)
+    }
+
+    const current = screens[activeScreen] || screens[0]
+    const dynamicStyle = hovering ? {
+        transform: "rotateY(" + tilt.ry + "deg) rotateX(" + tilt.rx + "deg) translateY(-4px)",
+        "--glare-x": tilt.gx + "%",
+        "--glare-y": tilt.gy + "%"
+    } : {
+        "--glare-x": "28%",
+        "--glare-y": "20%"
+    }
+
+    return <div className="hero-phone-col">
+        <div
+            ref={stageRef}
+            className={"hero-phone-stage" + (hovering ? " is-hovering" : "") + (theme === "dark" ? " is-dark" : "")}
+            onPointerEnter={handlePointerEnter}
+            onPointerMove={handlePointerMove}
+            onPointerLeave={handlePointerLeave}
+        >
+            <div className="hero-phone-aura" aria-hidden="true" />
+
+            <div
+                className={"hero-phone-3d" + (hovering ? " is-interactive" : "")}
+                style={dynamicStyle}
+            >
+                <div className="hero-phone-edge" aria-hidden="true" />
+                <span className="hero-phone-hw-btn is-action" aria-hidden="true" />
+                <span className="hero-phone-hw-btn is-vol-up" aria-hidden="true" />
+                <span className="hero-phone-hw-btn is-vol-down" aria-hidden="true" />
+                <span className="hero-phone-hw-btn is-power" aria-hidden="true" />
+
+                <div className="hero-phone-device">
+                    <div className="hero-phone-island" aria-hidden="true">
+                        <span className="hero-phone-lens" />
+                    </div>
+
+                    <div className="hero-phone-viewport">
+                        {screens.map((s, idx) => <img
+                            key={s.id}
+                            src={s.src}
+                            alt={s.alt}
+                            className={"hero-phone-screen" + (idx === activeScreen ? " is-visible" : "")}
+                            loading={idx === 0 ? "eager" : "lazy"}
+                            decoding="async"
+                        />)}
+                    </div>
+
+                    <div className="hero-phone-glare" aria-hidden="true" />
+                </div>
+
+                <div className="hero-float-chip is-top" aria-hidden="true">
+                    <span className="hero-chip-dot" />
+                    <span>{current.badge}</span>
+                </div>
+
+                <div className="hero-float-chip is-bottom" aria-hidden="true">
+                    <i className="ri-shield-keyhole-line" />
+                    <span>Passkey · RAM Vault</span>
+                </div>
+            </div>
+        </div>
+
+        <div className="hero-phone-tabs" role="tablist" aria-label="Milo mobile screen preview">
+            {screens.map((s, idx) => <button
+                key={s.id}
+                type="button"
+                role="tab"
+                aria-selected={activeScreen === idx}
+                className={"hero-phone-tab" + (activeScreen === idx ? " is-active" : "")}
+                onClick={() => handleSelect(idx)}
+            >
+                <span>{s.label}</span>
+            </button>)}
+        </div>
+    </div>
+}

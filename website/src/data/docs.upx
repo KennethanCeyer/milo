@@ -16,7 +16,7 @@ export const DOC_CHAPTERS = [
                     headers: ["Layer", "Path", "Runtime & Responsibility"],
                     rows: [
                         ["Uplift Web Server", "server/", "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT upflow + asyncio workers). Constant-time mTLS proxy auth, OpenAPI 3.1.0 (/openapi.json, /docs), fixed-window rate limiting, zero-copy sendfile(2) SPA delivery, and SSE/HTTP/MCP proxying."],
-                        ["Sequential Daemon", "daemon/", "Written in .up and emitted via uptrans (uptrans emit-js) on Node.js 24, backed by SQLite WAL. Runs tasks strictly in sequence even after clients disconnect, groups sessions by workspace directory, and streams SSE events."],
+                        ["Multi-Agent Daemon", "daemon/", "Written in .up and emitted via uptrans (uptrans emit-js) on Node.js 24, backed by SQLite WAL. Runs 1 to 16 parallel sessions (ordered per thread) across Claude Code, Codex, OpenCode, Gemini, Gemini CLI, and Aider, even after clients disconnect."],
                         ["Key Vault", "daemon/src/crypto/", "Certificate-bound AES-256-GCM vault with per-client HKDF-SHA256 DEK wrapping, isolated Codex session sub-keys, Linux tmpfs enforcement, and Buffer.fill(0) RAM zeroization."],
                         ["Workspace & Viewers", "daemon/src/files/", "Sandboxed workspace browsing, HTTP 206 Partial Content audio/video streaming, on-the-fly Klei .tex (KTEX) to PNG decoding, and CodeMirror 6 editing."],
                         ["Monochrome iOS Client", "mobile/", "Adaptive Light/Dark React + Vite + Capacitor iOS app with stepped Thinking Effort slider, collapsible live Think trace, haptics, and Web Push."],
@@ -47,8 +47,8 @@ func miloAuthGuard(c: Context) -> nil {
             },
             {
                 id: "sqlite-wal-daemon",
-                heading: "SQLite WAL Sequential Queue",
-                body: "Tasks are persisted in SQLite WAL mode inside the private daemon data directory. The worker executes a single active task at a time, broadcasting live thought_delta, tool_call, tool_result, content_delta, file_ref, steering, and status events over GET /api/events. Clients can reorder queued tasks, inject live steerings between tool turns, or cancel an active stream without corrupting queue state."
+                heading: "SQLite WAL Parallel Queue",
+                body: "Tasks are persisted in SQLite WAL mode inside the private daemon data directory. The worker executes 1 to 16 parallel sessions concurrently while preserving strict FIFO ordering per session thread, broadcasting live thought_delta, tool_call, tool_result, content_delta, file_ref, steering, and status events over GET /api/events. Clients can drag-and-drop reorder queued tasks, branch sessions, inject live steerings between tool turns, or cancel an active stream without corrupting queue state."
             }
         ]
     },
@@ -181,19 +181,19 @@ try {
         slug: "mcp-bridge",
         group: "Clients",
         title: "MCP Bridge Specification",
-        description: "Streamable HTTP POST /mcp protocol (2025-03-26), JSON-RPC 2.0 methods, all 10 tools, and the local stdio-to-mTLS bridge.",
+        description: "Streamable HTTP POST /mcp protocol (2025-03-26), JSON-RPC 2.0 methods, 25 tools, and the dual-mode stdio bridge (Scoped Device Tokens or TLS 1.3 mTLS).",
         sections: [
             {
                 id: "streamable-http",
                 heading: "Protocol Version & JSON-RPC 2.0 Methods",
-                body: "Milo implements MCP protocol version 2025-03-26 over authenticated Streamable HTTP at POST /mcp. Every request requires TLS 1.3 mTLS; agent_enqueue_task additionally requires X-Client-Unlock-Key when the vault is locked.",
+                body: "Milo implements MCP protocol version 2025-03-26 over authenticated Streamable HTTP at POST /mcp. Every request requires a Scoped Device Token or TLS 1.3 mTLS; agent_enqueue_task additionally requires X-Client-Unlock-Key when the vault is locked.",
                 table: {
                     headers: ["Method", "Kind", "Behavior"],
                     rows: [
                         ["initialize", "Request", "Returns protocolVersion 2025-03-26, capabilities.tools.listChanged=false, serverInfo milo 1.0.0."],
                         ["notifications/initialized", "Notification", "Returns HTTP 202 Accepted with an empty body."],
                         ["ping", "Request", "Returns empty JSON-RPC result object {}."],
-                        ["tools/list", "Request", "Returns all 10 tool descriptors and JSON Schemas."],
+                        ["tools/list", "Request", "Returns all 25 tool descriptors and JSON Schemas."],
                         ["tools/call", "Request", "Invokes params.name with params.arguments; returns text JSON payload and isError flag."]
                     ]
                 }

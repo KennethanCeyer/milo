@@ -79,9 +79,11 @@ function injectMeta(templateHtml, route, ssrHtml, meta) {
     `<meta property="og:title" content="${escapeAttr(meta.title)}" />`,
     `<meta property="og:description" content="${escapeAttr(meta.description)}" />`,
     `<meta property="og:url" content="${escapeAttr(canonical)}" />`,
+    `<meta property="og:image" content="${SITE_URL}/logo.png" />`,
     `<meta name="twitter:card" content="summary" />`,
     `<meta name="twitter:title" content="${escapeAttr(meta.title)}" />`,
     `<meta name="twitter:description" content="${escapeAttr(meta.description)}" />`,
+    `<meta name="twitter:image" content="${SITE_URL}/logo.png" />`,
   ].join("\n  ");
   html = html.replace("<!--SEO_EXTRA-->", seoExtra);
   html = html.replace("<!--SSR_OUTLET-->", ssrHtml);

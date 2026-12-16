@@ -82,21 +82,21 @@ const dek = aesGcmDecrypt(kek, {
             },
             {
                 step: "04",
-                shortTitle: "Sequential Execution & SSE Stream",
-                title: "SQLite WAL Queue Execution & Unbuffered SSE Delivery",
+                shortTitle: "Parallel Queue & SSE Stream",
+                title: "SQLite WAL Parallel Queue & Unbuffered SSE Delivery",
                 status: "STREAMING",
                 denied: false,
-                description: "QueueManager persists the task in SQLite WAL and runs queued tasks strictly one at a time, continuing even if the mobile client or MCP caller disconnects. Uplift forwards /api/events with gzip off and proxy_buffering off so thought_delta, tool_call, tool_result, content_delta, and live steering events reach clients immediately.",
+                description: "QueueManager persists tasks in SQLite WAL and runs 1 to 16 parallel sessions concurrently (strictly ordered per thread), continuing even if the mobile client or MCP caller disconnects. Uplift forwards /api/events with gzip off and proxy_buffering off so thought_delta, tool_call, tool_result, content_delta, and live steering events reach clients immediately.",
                 meta: [
-                    { label: "Queue Engine", value: "SQLite WAL (strict FIFO)" },
-                    { label: "Active Model", value: "gemini-4-neon (effort: high)" },
+                    { label: "Queue Engine", value: "SQLite WAL (1–16 parallel)" },
+                    { label: "Active Model", value: "claude:claude-sonnet-4-6 (high)" },
                     { label: "Stream Channel", value: "GET /api/events (SSE, unbuffered)" },
                     { label: "Live Steering", value: "Injected between tool turns" }
                 ],
                 traceTitle: "SSE stream frame sequence",
                 traceLang: "text",
                 trace: `event: status
-data: {"taskId":"tsk_7a4e91c2b01f","status":"running","model":"gemini-4-neon"}
+data: {"taskId":"tsk_7a4e91c2b01f","status":"running","model":"claude:claude-sonnet-4-6"}
 
 event: thought_delta
 data: {"taskId":"tsk_7a4e91c2b01f","delta":"Inspecting workspace/repos/project..."}
@@ -394,15 +394,23 @@ export const MCP_TOOLS_DATA = [
         category: "Queue & Execution",
         requiresUnlockKey: true,
         supportsModelOptions: true,
-        description: "Submit a new prompt to the persistent sequential queue. Unlocks the certificate-bound key vault in volatile RAM via X-Client-Unlock-Key if currently locked.",
+        description: "Submit a new prompt to the persistent SQLite WAL queue for any supported provider (Claude Code, Codex, OpenCode, Gemini, Gemini CLI, or Aider). Unlocks the RAM vault via X-Client-Unlock-Key if currently locked.",
         params: [
             { name: "prompt", type: "string", required: true, desc: "Instruction or task prompt for the remote agent." },
             { name: "sessionId", type: "string", required: false, desc: "Optional session ID bound to a workspace project directory (shares last 8 completed turns)." },
-            { name: "model", type: "string", required: false, desc: "Use codex:<model> (e.g. codex:gpt-6.3-astra), codex for CLI default, or a Gemini ID (e.g. gemini-4-neon)." },
+            { name: "model", type: "string", required: false, desc: "Provider-prefixed model ID (claude:..., codex:..., opencode:..., gemini-cli:..., aider:..., or Gemini ID)." },
             { name: "effort", type: "string", required: false, desc: "Reasoning level supported by the selected model (auto, low, medium, high)." },
-            { name: "liveSearch", type: "boolean", required: false, desc: "Opt request into Codex live web search or Gemini Google Search alongside workspace tools." },
+            { name: "liveSearch", type: "boolean", required: false, desc: "Opt request into live web search alongside workspace tools where supported." },
             { name: "thinkingBudget", type: "number", required: false, desc: "Optional numeric thinking token budget (0 disables thinking output)." }
         ]
+    },
+    {
+        name: "agent_list_providers",
+        category: "Multi-Agent Runtime",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "List all 6 supported coding agent providers (Claude Code, Codex, OpenCode, Gemini, Gemini CLI, Aider) with live installation and authentication readiness.",
+        params: []
     },
     {
         name: "agent_list_queue",
@@ -484,6 +492,27 @@ export const MCP_TOOLS_DATA = [
         params: [
             { name: "path", type: "string", required: true, desc: "Relative destination file path inside the workspace." },
             { name: "content", type: "string", required: true, desc: "Complete UTF-8 file content to write." }
+        ]
+    },
+    {
+        name: "workspace_add_repo",
+        category: "Repositories & Projects",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Clone a Git repository (HTTPS, SSH, or owner/repo) into workspace/repos/ and optionally register it as a Milo project automatically.",
+        params: [
+            { name: "repo", type: "string", required: true, desc: "Repository URL or GitHub owner/repo shorthand." },
+            { name: "autoAddProject", type: "boolean", required: false, desc: "Automatically register the cloned directory as a Milo project (default true)." }
+        ]
+    },
+    {
+        name: "project_auto_sync",
+        category: "Repositories & Projects",
+        requiresUnlockKey: false,
+        supportsModelOptions: false,
+        description: "Scan workspace/repos/ for Git repositories and register any missing Milo projects automatically.",
+        params: [
+            { name: "maxDepth", type: "number", required: false, desc: "Maximum directory traversal depth (1 to 4, default 2)." }
         ]
     },
     {
@@ -593,6 +622,32 @@ export func buildMcpPayloads(toolName, modelId, effortLevel, liveSearch) {
             path: "notes/handoff.md",
             bytesWritten: 57,
             updatedAt: "2026-04-01T08:16:04.000Z"
+        }
+    } else if toolName === "agent_list_providers" {
+        argsObj = {}
+        resultObj = {
+            providers: [
+                { id: "claude", name: "Claude Code", ready: true },
+                { id: "codex", name: "Codex", ready: true },
+                { id: "opencode", name: "OpenCode", ready: true },
+                { id: "gemini", name: "Gemini", ready: true },
+                { id: "gemini-cli", name: "Gemini CLI", ready: true },
+                { id: "aider", name: "Aider", ready: false }
+            ]
+        }
+    } else if toolName === "workspace_add_repo" {
+        argsObj = { repo: "KennethanCeyer/milo", autoAddProject: true }
+        resultObj = {
+            repoPath: "repos/milo",
+            action: "cloned",
+            project: { id: "prj_milo", name: "milo", directory: "repos/milo" }
+        }
+    } else if toolName === "project_auto_sync" {
+        argsObj = { maxDepth: 2 }
+        resultObj = {
+            scanned: 6,
+            added: 2,
+            projects: ["repos/milo", "repos/uplift"]
         }
     } else {
         argsObj = {}

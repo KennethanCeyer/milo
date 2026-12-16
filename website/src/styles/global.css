@@ -203,7 +203,7 @@ pre {
   display: block;
   width: 28px;
   height: 28px;
-  object-fit: cover;
+  object-fit: contain;
   border-radius: 7px;
 }
 
@@ -1405,6 +1405,12 @@ pre {
   background-color: var(--bg-subtle);
   overflow: hidden;
   aspect-ratio: 390 / 844;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease;
+}
+
+.phone-card:hover .phone-frame {
+  transform: translateY(-4px);
+  border-color: var(--border-focus);
 }
 
 .phone-img {
@@ -1476,18 +1482,53 @@ html[data-theme="dark"] .theme-img-light {
   background-color: var(--bg-canvas);
 }
 
-/* Visual-first Hero with Live iPhone Frame */
+/* Visual-first Hero with 3D Animated iPhone Showcase */
 .hero-visual-wrap {
-  padding: 52px 0 48px;
+  padding: 52px 0 56px;
 }
 
 .hero-visual-grid {
   position: relative;
   z-index: 2;
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) 310px;
+  grid-template-columns: minmax(0, 1.08fr) minmax(300px, 370px);
   gap: var(--space-8);
   align-items: center;
+}
+
+.hero-agent-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 var(--space-6) 0;
+}
+
+.hero-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: border-color 0.18s ease, color 0.18s ease, background-color 0.18s ease;
+}
+
+.hero-agent-chip i {
+  font-size: 13px;
+  color: var(--text-primary);
+  opacity: 0.78;
+}
+
+.hero-agent-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  background-color: var(--bg-elevated);
 }
 
 .hero-mini-metrics {
@@ -1521,40 +1562,280 @@ html[data-theme="dark"] .theme-img-light {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-4);
+}
+
+.hero-phone-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 360px;
+  padding: 18px 28px 30px;
+  perspective: 1400px;
+  perspective-origin: 50% 48%;
+}
+
+.hero-phone-aura {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 230px;
+  height: 36px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, rgba(16, 18, 22, 0.24) 0%, rgba(16, 18, 22, 0.08) 48%, rgba(16, 18, 22, 0) 76%);
+  filter: blur(8px);
+  pointer-events: none;
+  animation: hero-aura-pulse 7.5s ease-in-out infinite;
+}
+
+html[data-theme="dark"] .hero-phone-aura {
+  background: radial-gradient(ellipse at center, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.05) 52%, rgba(255, 255, 255, 0) 78%);
+}
+
+.hero-phone-3d {
+  position: relative;
+  width: 268px;
+  transform-style: preserve-3d;
+  transform: rotateY(-10.5deg) rotateX(4.5deg) translateY(0px);
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: hero-phone-float 7.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+.hero-phone-3d.is-interactive {
+  animation: none;
+  transition: transform 0.14s ease-out;
+}
+
+/* Machined 3D metallic edge rail behind the chassis */
+.hero-phone-edge {
+  position: absolute;
+  inset: 1px -3px 1px -3px;
+  border-radius: 38px;
+  background: linear-gradient(145deg, #4b4d55 0%, #1c1d21 38%, #2e3036 68%, #111215 100%);
+  transform: translateZ(-10px) translateX(5px) translateY(2px);
+  pointer-events: none;
+}
+
+html[data-theme="dark"] .hero-phone-edge {
+  background: linear-gradient(145deg, #52555f 0%, #1f2025 42%, #3a3c44 72%, #18191d 100%);
+}
+
+/* Sculpted hardware side buttons */
+.hero-phone-hw-btn {
+  position: absolute;
+  width: 3px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #686b74 0%, #2a2c32 50%, #52555e 100%);
+  transform: translateZ(-2px);
+  pointer-events: none;
+}
+
+.hero-phone-hw-btn.is-action {
+  left: -3px;
+  top: 96px;
+  height: 22px;
+}
+
+.hero-phone-hw-btn.is-vol-up {
+  left: -3px;
+  top: 134px;
+  height: 40px;
+}
+
+.hero-phone-hw-btn.is-vol-down {
+  left: -3px;
+  top: 184px;
+  height: 40px;
+}
+
+.hero-phone-hw-btn.is-power {
+  right: -3px;
+  top: 148px;
+  height: 56px;
 }
 
 .hero-phone-device {
   position: relative;
-  width: 280px;
+  width: 100%;
   aspect-ratio: 390 / 844;
-  border-radius: 34px;
-  padding: 8px;
-  border: 1.5px solid var(--border-strong);
-  background-color: var(--bg-elevated);
+  border-radius: 38px;
+  padding: 9px;
+  border: 1.5px solid rgba(113, 113, 122, 0.55);
+  background: linear-gradient(155deg, #27272a 0%, #111215 48%, #202126 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+    18px 26px 46px -22px rgba(16, 18, 22, 0.34);
   overflow: hidden;
+  transform: translateZ(0);
 }
 
-.hero-phone-notch {
+html[data-theme="dark"] .hero-phone-device {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: linear-gradient(155deg, #2b2c32 0%, #101114 52%, #1d1e23 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.18),
+    16px 26px 50px -20px rgba(0, 0, 0, 0.85);
+}
+
+.hero-phone-island {
   position: absolute;
-  top: 14px;
+  top: 16px;
   left: 50%;
   transform: translateX(-50%);
-  width: 72px;
-  height: 16px;
+  width: 74px;
+  height: 18px;
   border-radius: 999px;
-  background-color: #000000;
-  z-index: 2;
-  opacity: 0.72;
+  background-color: #050506;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 6px;
+}
+
+.hero-phone-lens {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #52525b 0%, #18181b 62%, #09090b 100%);
+}
+
+.hero-phone-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 29px;
+  overflow: hidden;
+  background-color: #09090b;
 }
 
 .hero-phone-screen {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
-  border-radius: 26px;
   object-fit: cover;
-  background-color: #000000;
+  opacity: 0;
+  transform: scale(1.015);
+  transition: opacity 0.42s ease, transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hero-phone-screen.is-visible {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* Subtle diagonal glass reflection sheen */
+.hero-phone-glare {
+  position: absolute;
+  inset: 9px;
+  border-radius: 29px;
+  pointer-events: none;
+  z-index: 3;
+  background:
+    radial-gradient(circle at var(--glare-x, 28%) var(--glare-y, 20%), rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.04) 36%, rgba(255, 255, 255, 0) 68%),
+    linear-gradient(122deg, rgba(255, 255, 255, 0) 24%, rgba(255, 255, 255, 0.08) 46%, rgba(255, 255, 255, 0) 64%);
+  background-size: 100% 100%, 220% 220%;
+  animation: hero-glare-sweep 9s ease-in-out infinite;
+}
+
+.hero-phone-stage.is-hovering .hero-phone-glare {
+  animation: none;
+}
+
+/* Floating 3D depth HUD badges */
+.hero-float-chip {
+  position: absolute;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateZ(34px);
+}
+
+html[data-theme="dark"] .hero-float-chip {
+  background-color: rgba(16, 17, 20, 0.9);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.hero-float-chip.is-top {
+  top: 46px;
+  right: -24px;
+}
+
+.hero-float-chip.is-bottom {
+  bottom: 54px;
+  left: -26px;
+}
+
+.hero-float-chip i {
+  font-size: 12px;
+}
+
+.hero-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--text-primary);
+  animation: hero-dot-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes hero-phone-float {
+  0%, 100% {
+    transform: rotateY(-10.5deg) rotateX(4.5deg) translateY(0px);
+  }
+  50% {
+    transform: rotateY(-6deg) rotateX(6deg) translateY(-8px);
+  }
+}
+
+@keyframes hero-aura-pulse {
+  0%, 100% {
+    transform: translateX(-50%) scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: translateX(-50%) scale(0.9);
+    opacity: 0.62;
+  }
+}
+
+@keyframes hero-glare-sweep {
+  0%, 100% {
+    background-position: 0% 0%, 0% 0%;
+  }
+  50% {
+    background-position: 0% 0%, 100% 100%;
+  }
+}
+
+@keyframes hero-dot-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
 }
 
 .hero-phone-tabs {
@@ -1568,13 +1849,13 @@ html[data-theme="dark"] .theme-img-light {
 }
 
 .hero-phone-tab {
-  padding: 5px 11px;
+  padding: 5px 12px;
   border-radius: var(--radius-pill);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.18s ease, color 0.18s ease;
 }
 
 .hero-phone-tab:hover {
@@ -1585,6 +1866,19 @@ html[data-theme="dark"] .theme-img-light {
   background-color: var(--accent);
   color: var(--accent-contrast);
   font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-phone-3d,
+  .hero-phone-aura,
+  .hero-phone-glare,
+  .hero-chip-dot {
+    animation: none !important;
+  }
+  .hero-phone-screen,
+  .phone-frame {
+    transition: none !important;
+  }
 }
 
 /* Interactive 60fps 4-OS Federation Component */
@@ -1721,6 +2015,9 @@ html[data-theme="dark"] .theme-img-light {
   .hero-phone-col {
     margin-top: var(--space-4);
   }
+  .hero-phone-stage {
+    padding: 16px 20px 26px;
+  }
   .fed-spec-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1733,6 +2030,20 @@ html[data-theme="dark"] .theme-img-light {
 }
 
 @media (max-width: 640px) {
+  .hero-phone-stage {
+    padding: 12px 12px 24px;
+  }
+  .hero-phone-3d {
+    width: 244px;
+  }
+  .hero-float-chip.is-top {
+    right: -8px;
+    top: 34px;
+  }
+  .hero-float-chip.is-bottom {
+    left: -8px;
+    bottom: 40px;
+  }
   .hero-mini-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

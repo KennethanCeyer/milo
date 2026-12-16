@@ -1,52 +1,66 @@
 import { useState } from 'react'
 import { AsciiHeroCanvas } from '../components/AsciiHeroCanvas.upx'
 import { FederationLiveVisual } from '../components/FederationLiveVisual.upx'
+import { HeroPhoneShowcase } from '../components/HeroPhoneShowcase.upx'
 
 const IPHONE_SCREENS = [
     {
         id: "demo",
         label: "Live",
-        title: "Live Walkthrough",
+        title: "Live Multi-Agent Stream",
+        badge: "Live Stream",
         src: "/assets/milo_iphone_demo.webp",
-        alt: "Milo iPhone live walkthrough"
+        alt: "Milo mobile live streaming conversation"
     },
     {
         id: "sessions",
         label: "Sessions",
-        title: "Project Sessions",
+        title: "Smart Project Sessions",
+        badge: "Smart Sessions",
         src: "/assets/milo_iphone_sessions.webp",
-        alt: "Milo iPhone project sessions"
+        alt: "Milo mobile project sessions"
     },
     {
         id: "editor",
         label: "Editor",
         title: "CodeMirror 6",
+        badge: "CodeMirror 6",
         src: "/assets/milo_iphone_editor.webp",
-        alt: "Milo iPhone mobile code editor"
+        alt: "Milo mobile code editor"
     },
     {
         id: "light",
         label: "Light",
-        title: "Light Mode",
+        title: "Adaptive Light Mode",
+        badge: "Light Theme",
         src: "/assets/milo_iphone_light.webp",
-        alt: "Milo iPhone light mode chat"
+        alt: "Milo mobile light mode chat"
     }
 ]
 
+const SUPPORTED_AGENTS = [
+    { name: "Claude Code", icon: "ri-sparkling-2-line" },
+    { name: "Codex", icon: "ri-terminal-box-line" },
+    { name: "OpenCode", icon: "ri-code-s-slash-line" },
+    { name: "Gemini", icon: "ri-cpu-line" },
+    { name: "Gemini CLI", icon: "ri-command-line" },
+    { name: "Aider", icon: "ri-git-branch-line" }
+]
+
 const FEDERATION_SPEC = [
-    { key: "Transport", val: "Outbound TLS 1.3 mTLS & SSE / WebSocket (:8443)." },
-    { key: "Auth & Vault", val: "Offline Root CA, AES-256-GCM RAM vault, Passkey & 2FA." },
-    { key: "Queue", val: "SQLite WAL, 1 to 16 parallel sessions, ordered per thread." },
-    { key: "Pairing", val: "QR pairing from any desktop peer; Blue-Green reloads." }
+    { key: "Transport", val: "Outbound TLS 1.3 mTLS, Cloudflare Tunnel, SSE & WebSocket." },
+    { key: "Auth & Vault", val: "Passkeys, Scoped Device Tokens, mTLS, RAM-only Vault v2 & 2FA." },
+    { key: "Queue", val: "SQLite WAL, 1 to 16 parallel sessions, live Steer & Branch." },
+    { key: "Pairing", val: "QR & invite pairing across peers; zero-kill Blue-Green reloads." }
 ]
 
 const ARCH_LAYERS = [
-    { icon: "ri-server-line", path: "server/", title: "Uplift Edge", text: "Native LLVM 18 mTLS edge server, OpenAPI 3.1, sendfile SPA, and SSE/MCP proxy." },
-    { icon: "ri-database-2-line", path: "daemon/", title: "Multi-Agent Daemon", text: "Runs Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider in SQLite WAL." },
-    { icon: "ri-shield-keyhole-line", path: "crypto/", title: "RAM-Only Vault", text: "HKDF-SHA256 cert-bound keys, Buffer.fill(0) zeroization, and optional TOTP 2FA." },
-    { icon: "ri-folder-shield-2-line", path: "files/", title: "Workspace & Media", text: "Sandboxed explorer, HTTP 206 streaming, KTEX decoding, and mobile CodeMirror 6." },
-    { icon: "ri-smartphone-line", path: "mobile/", title: "iOS Client", text: "Flat monochrome Capacitor app with Swift core, usage charts, and rich media push." },
-    { icon: "ri-terminal-box-line", path: "mcp-bridge/", title: "15 MCP Tools", text: "Local stdio JSON-RPC 2.0 bridge over TLS 1.3 mTLS for desktop AI clients." }
+    { icon: "ri-server-line", path: "server/", title: "Uplift Edge", text: "Native LLVM 18 edge server with Passkey/mTLS auth, OpenAPI 3.1, sendfile SPA, and SSE/MCP proxy." },
+    { icon: "ri-database-2-line", path: "daemon/", title: "Multi-Agent Daemon", text: "Runs Claude Code, Codex, OpenCode, Gemini, Gemini CLI, and Aider across 1 to 16 parallel SQLite WAL sessions." },
+    { icon: "ri-shield-keyhole-line", path: "crypto/", title: "RAM-Only Vault v2", text: "Passkey PRF, mTLS, and passphrase DEK wrapping with Buffer.fill(0) zeroization and optional TOTP 2FA." },
+    { icon: "ri-folder-shield-2-line", path: "files/", title: "Workspace & Media", text: "Sandboxed explorer, HTTP 206 streaming, KTEX decoding, and mobile CodeMirror 6 editing." },
+    { icon: "ri-smartphone-line", path: "mobile/", title: "Mobile & iOS Client", text: "Flat monochrome PWA & Capacitor iOS app with drag-and-drop queue, usage charts, and media push." },
+    { icon: "ri-terminal-box-line", path: "mcp-bridge/", title: "25 MCP Tools", text: "Dual-mode stdio JSON-RPC 2.0 bridge over Scoped Device Tokens or TLS 1.3 mTLS." }
 ]
 
 const LOCAL_CMD = "git clone https://github.com/KennethanCeyer/milo.git"
@@ -68,19 +82,25 @@ export func HomePage({ navigate, theme }) {
         navigate(path)
     }
 
-    const currentScreen = IPHONE_SCREENS[activeScreen]
-
     return <div>
         <section className="hero-wrap hero-visual-wrap">
             <AsciiHeroCanvas theme={theme} />
             <div className="container">
                 <div className="hero-visual-grid">
                     <div className="hero-copy-col">
-                        <p className="section-eyebrow">iOS / macOS / Windows / Linux</p>
-                        <h1 className="hero-title">Code from your phone.<br />Run on every machine.</h1>
+                        <p className="section-eyebrow">Multi-Agent Daemon · iOS / macOS / Windows / Linux</p>
+                        <h1 className="hero-title">Code from your phone.<br />Run any agent, anywhere.</h1>
                         <p className="hero-desc">
-                            Dispatch multi-agent coding runs from iPhone, execute across federated workstations behind mTLS and a RAM-only vault, and receive final-response alerts with diffs and media.
+                            Orchestrate every major coding agent across your machines from one calm monochrome client. Secured with Passkeys, mTLS, and a RAM-only vault.
                         </p>
+
+                        <div className="hero-agent-strip" aria-label="Supported AI coding agents">
+                            {SUPPORTED_AGENTS.map((agent) => <span key={agent.name} className="hero-agent-chip">
+                                <i className={agent.icon} aria-hidden="true" />
+                                <span>{agent.name}</span>
+                            </span>)}
+                        </div>
+
                         <div className="btn-row">
                             <a href="/install" className="btn-primary" onClick={(e) => go(e, "/install")}>
                                 <i className="ri-terminal-line" aria-hidden="true" />
@@ -95,6 +115,7 @@ export func HomePage({ navigate, theme }) {
                                 <span>Docs</span>
                             </a>
                         </div>
+
                         <div className="install-bar">
                             <code className="install-cmd">{LOCAL_CMD}</code>
                             <button type="button" className="code-action-btn" onClick={copyCmd} aria-label="Copy clone command">
@@ -103,35 +124,19 @@ export func HomePage({ navigate, theme }) {
                         </div>
 
                         <div className="hero-mini-metrics">
-                            <div><strong className="tnum">4 OS Peers</strong><span>iOS, macOS, Win, Linux</span></div>
-                            <div><strong className="tnum">TLS 1.3 mTLS</strong><span>Offline Root CA</span></div>
-                            <div><strong className="tnum">RAM Vault</strong><span>AES-256-GCM</span></div>
-                            <div><strong className="tnum">15 MCP Tools</strong><span>HTTP + stdio</span></div>
+                            <div><strong className="tnum">6+ Agents</strong><span>Switch mid-session</span></div>
+                            <div><strong className="tnum">1–16 Parallel</strong><span>SQLite WAL queue</span></div>
+                            <div><strong className="tnum">RAM Vault v2</strong><span>Passkey & mTLS</span></div>
+                            <div><strong className="tnum">25 MCP Tools</strong><span>Token or mTLS</span></div>
                         </div>
                     </div>
 
-                    <div className="hero-phone-col">
-                        <div className="hero-phone-device">
-                            <div className="hero-phone-notch" aria-hidden="true" />
-                            <img
-                                src={currentScreen.src}
-                                alt={currentScreen.alt}
-                                className="hero-phone-screen"
-                            />
-                        </div>
-                        <div className="hero-phone-tabs" role="tablist" aria-label="iPhone screen preview">
-                            {IPHONE_SCREENS.map((s, idx) => <button
-                                key={s.id}
-                                type="button"
-                                role="tab"
-                                aria-selected={activeScreen === idx}
-                                className={"hero-phone-tab" + (activeScreen === idx ? " is-active" : "")}
-                                onClick={() => setActiveScreen(idx)}
-                            >
-                                {s.label}
-                            </button>)}
-                        </div>
-                    </div>
+                    <HeroPhoneShowcase
+                        screens={IPHONE_SCREENS}
+                        activeScreen={activeScreen}
+                        onSelectScreen={setActiveScreen}
+                        theme={theme}
+                    />
                 </div>
             </div>
         </section>
@@ -153,7 +158,7 @@ export func HomePage({ navigate, theme }) {
 
         <section className="section">
             <div className="container">
-                <p className="section-eyebrow">iPhone Client</p>
+                <p className="section-eyebrow">Mobile Client</p>
                 <h2 className="section-title">Real mobile screens in OLED Dark and Light</h2>
                 <div className="phone-gallery-grid">
                     {IPHONE_SCREENS.map((screen) => <figure key={screen.id} className="phone-card">

@@ -22,13 +22,13 @@ export func getRouteMeta(route) {
     if p === "/playground" {
         return {
             title: "Security & MCP Inspector | milo",
-            description: "Interactive mTLS certificate-bound vault lifecycle walkthrough and 10 tool Streamable HTTP MCP schema explorer."
+            description: "Interactive Passkey, mTLS, and RAM-only vault lifecycle walkthrough plus Streamable HTTP MCP schema explorer."
         }
     }
     if p === "/install" {
         return {
             title: "Setup & Operations | milo",
-            description: "Offline PKI provisioning, Blue-Green GCP e2-micro reloads, Codex device login vault reauthorization, and local stdio mcp-bridge setup."
+            description: "Offline PKI provisioning, Blue-Green GCP reloads, multi-agent vault setup, and dual-mode stdio mcp-bridge configuration."
         }
     }
     if p === "/docs" || p.startsWith("/docs/") {
@@ -43,12 +43,12 @@ export func getRouteMeta(route) {
         }
         return {
             title: "Reference Docs | milo",
-            description: "Architecture, certificate-bound key vault, multi-agent routing (Gemini, Codex, Claude Code, OpenCode, Gemini CLI, Aider), workspace KTEX viewer, mobile iOS client, and MCP bridge specification."
+            description: "Architecture, RAM-only Vault v2, multi-agent routing (Claude Code, Codex, OpenCode, Gemini, Gemini CLI, Aider), workspace KTEX viewer, mobile client, and MCP bridge specification."
         }
     }
     return {
-        title: "milo | Always-On Personal Agent Daemon",
-        description: "Always-on personal multi-agent daemon (Gemini, Codex, Claude Code, OpenCode, Gemini CLI, Aider) with an Uplift mTLS edge server, certificate-bound AES-256-GCM key vault, Streamable HTTP MCP bridge, and monochrome iOS client."
+        title: "milo | Always-On Personal Multi-Agent Daemon",
+        description: "Orchestrate Claude Code, Codex, OpenCode, Gemini, and Aider across your machines from one monochrome mobile client. Secured with Passkeys, mTLS, and a RAM-only vault."
     }
 }
 
