@@ -1981,6 +1981,7 @@ export class AgentRunner {
     notifyFingerprint?: string | null;
     db?: DaemonDatabase;
     queue?: SessionQueueOrchestrator;
+    internalMcp?: { url: string; token: string };
     onHostActionsChanged?: () => void;
     onJobWatchesChanged?: () => void;
     priorTurns?: Array<{ prompt: string; answer: string }>;

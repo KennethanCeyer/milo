@@ -50,6 +50,7 @@ export interface DaemonServerOptions {
   vault: RuntimeKeyVault;
   workspace: WorkspaceManager;
   queue: QueueManager;
+  mcp?: McpHandler;
   jobs?: BackgroundJobManager;
   supervisor?: JobSupervisor;
   push?: import('./push.js').CompletionPush;
@@ -88,16 +89,22 @@ export interface AuthContext {
 
 const MCP_READ_ONLY_TOOLS = new Set([
   'daemon_status',
+  'federation_status',
   'agent_list_queue',
   'agent_get_task',
   'workspace_list_files',
   'workspace_read_file',
   'project_list',
+  'session_list',
   'agent_list_providers',
   'host_action_list',
+  'host_actions_list',
   'job_watch_list',
+  'job_watches_list',
   'background_job_list',
   'background_job_check',
+  'steam_status',
+  'steam_list_runs',
   'steam_deploy_status',
   'steam_deploy_list_runs'
 ]);
@@ -206,7 +213,7 @@ export class DaemonServer {
   constructor(opts: DaemonServerOptions) {
     this.opts = opts;
     this.twoFactor = new TwoFactorManager(opts.db);
-    this.mcp = new McpHandler({
+    this.mcp = opts.mcp ?? new McpHandler({
       queue: opts.queue,
       workspace: opts.workspace,
       vault: opts.vault,

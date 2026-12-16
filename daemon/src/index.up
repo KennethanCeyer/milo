@@ -9,6 +9,8 @@ import { JobSupervisor } from './agent/supervisor.js';
 import { CompletionPush } from './push.js';
 import { SecurityMonitor } from './securityMonitor.js';
 import { QueueManager } from './queue/manager.js';
+import { McpHandler } from './mcp/handler.js';
+import { InternalMcpGateway } from './mcp/internal-gateway.js';
 import { DaemonServer } from './server.js';
 import { UpliftEdgeProcess, resolveUpliftServerBinary } from './uplift-edge.js';
 import { getEnvFirst, inspectProviders, resolveDefaultModel } from './agent/providers.js';
@@ -107,6 +109,18 @@ async func main(): Promise<void> {
     : undefined;
   const passkeyEnabled = getEnvFirst(['MILO_AUTH_PASSKEY_ENABLED'], '1') !== '0';
 
+  const mcp = new McpHandler({
+    queue,
+    workspace,
+    vault,
+    db,
+    jobs,
+    supervisor
+  });
+  const internalMcp = new InternalMcpGateway({ mcp, db });
+  const internalMcpUrl = await internalMcp.start();
+  queue.setInternalMcpGateway(internalMcp);
+
   const server = new DaemonServer({
     push,
     securityMonitor,
@@ -114,6 +128,7 @@ async func main(): Promise<void> {
     vault,
     workspace,
     queue,
+    mcp,
     jobs,
     supervisor,
     tls,
@@ -158,6 +173,7 @@ async func main(): Promise<void> {
       port: bound.port,
       webServer: upliftEdge ? 'uplift' : 'node-http',
       mode: tls ? 'direct-mtls' : 'proxy-mtls',
+      internalMcpUrl,
       vaultUnlocked: vault.isUnlocked(),
       workspaceDir
     })
@@ -173,6 +189,7 @@ async func main(): Promise<void> {
     await upliftEdge?.stop();
     await server.close();
     await queue.beginGracefulDrain(15_000);
+    await internalMcp.close();
     await push?.drain();
     db.close();
     console.log(JSON.stringify({ msg: 'Shutdown complete; vault memory zeroized' }));

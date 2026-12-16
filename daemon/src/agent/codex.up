@@ -65,6 +65,11 @@ enable_socks5 = false
 ` : '[permissions.milo.network]\nenabled = false\n');
 }
 
+export func buildCodexMcpConfig(internalMcp?: { url: string; token: string }): string {
+  if (!internalMcp?.url) return '';
+  return `\n[mcp_servers.milo]\nurl = ${JSON.stringify(internalMcp.url)}\nbearer_token_env_var = "MILO_INTERNAL_MCP_TOKEN"\n`;
+}
+
 const tools: Record<string, string> = {
   commandExecution: 'Terminal', fileChange: 'Edit files', webSearch: 'Search', mcpToolCall: 'Tool'
 };
@@ -83,7 +88,15 @@ type Rpc = {
   messages: AsyncGenerator<{ id?: number; method?: string; params?: unknown; result?: unknown; error?: unknown }>;
 };
 
-async func withCodex<T>(auth: CodexCredential, signal: AbortSignal, timeout: int, run: (rpc: Rpc) => Promise<T>, liveSearch = false, project?: string): Promise<T> {
+async func withCodex<T>(
+  auth: CodexCredential,
+  signal: AbortSignal,
+  timeout: int,
+  run: (rpc: Rpc) => Promise<T>,
+  liveSearch = false,
+  project?: string,
+  internalMcp?: { url: string; token: string }
+): Promise<T> {
   signal.throwIfAborted();
   const managed = 'open' in auth;
   const base = managed ? process.env.RUNTIME_DIRECTORY ?? '/dev/shm' : os.tmpdir();
@@ -93,10 +106,24 @@ async func withCodex<T>(auth: CodexCredential, signal: AbortSignal, timeout: int
   try {
     if (managed) closeLogin = auth.open(home);
     const store = managed ? 'file' : 'ephemeral';
-    fs.writeFileSync(path.join(home, 'config.toml'), `cli_auth_credentials_store = "${store}"\n` + (liveSearch ? 'web_search = "live"\n' : '') + projectPermissions(project), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(home, 'config.toml'),
+      `cli_auth_credentials_store = "${store}"\n` +
+        (liveSearch ? 'web_search = "live"\n' : '') +
+        projectPermissions(project) +
+        buildCodexMcpConfig(internalMcp),
+      { mode: 0o600 }
+    );
     const child = spawn(process.env.MILO_CODEX_BIN || process.env.AGY_CODEX_BIN || 'codex', ['app-server', '--stdio'], {
       cwd: home, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'],
-      env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, LANG: 'C.UTF-8', SystemRoot: process.env.SystemRoot }
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        CODEX_HOME: home,
+        LANG: 'C.UTF-8',
+        SystemRoot: process.env.SystemRoot,
+        ...(internalMcp?.token ? { MILO_INTERNAL_MCP_TOKEN: internalMcp.token } : {})
+      }
     });
     let launchFailed = false;
     const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
@@ -255,9 +282,12 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
       let thread: number | undefined;
       for await (const { method, id, params: p, result, error } of messages) {
         if (method === 'ready') {
+          const mcpGuidance = task.internalMcp
+            ? 'The "milo" MCP server is connected to the single-writer Milo daemon: use its session_list, session_create, agent_enqueue_task, agent_list_queue, agent_get_task, agent_cancel_task, agent_requeue_task, agent_steer_task, agent_reorder_queue, and host_actions_record tools to mutate queue/session state instead of modifying daemon.sqlite directly. '
+            : '';
           thread = request('thread/start', {
             cwd, model, ephemeral: true, approvalPolicy: 'never', permissions: 'milo',
-            developerInstructions: (task.liveSearch ? 'Use live web search for current facts or when requested. Cite source links. Keep private data out of public queries. ' : '') + 'Work only inside the active project. For Git requests use the terminal and check current access instead of assuming prior restrictions. Use git pull --ff-only on a clean branch. Never push or publish without explicit user authorization. If an action requires external host/admin intervention outside this sandbox, clearly document the exact command and note it for the host_actions queue. Link files as [name](workspace://' +
+            developerInstructions: (task.liveSearch ? 'Use live web search for current facts or when requested. Cite source links. Keep private data out of public queries. ' : '') + mcpGuidance + 'Work only inside the active project. For Git requests use the terminal and check current access instead of assuming prior restrictions. Use git pull --ff-only on a clean branch. Never push or publish without explicit user authorization. If an action requires external host/admin intervention outside this sandbox, clearly document the exact command and note it for the host_actions queue. Link files as [name](workspace://' +
               (workspace.toRelative(cwd) ? workspace.toRelative(cwd) + '/' : '') + 'relative/path).'
           });
           continue;
@@ -346,5 +376,5 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
       }
       clearInterval(steeringTimer);
     }
-  }, task.liveSearch, cwd);
+  }, task.liveSearch, cwd, task.internalMcp);
 }

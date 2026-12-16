@@ -17,6 +17,7 @@ import {
   type SessionQueueOrchestrator
 } from '../agent/runner.js';
 import { addOrGetProject } from '../mcp/projects.js';
+import type { InternalMcpGateway, InternalMcpLease } from '../mcp/internal-gateway.js';
 import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
 import type { JobWatchSnapshot } from '../agent/supervisor.js';
 import { estimateTokenCostUsd } from '../agent/usage.js';
@@ -60,6 +61,8 @@ export interface QueueManagerOptions {
   allowConcurrentCodex?: boolean;
   /** Optional path to passive federation audit.jsonl log for automatic peer discovery. */
   federationAuditPath?: string | null;
+  /** Optional loopback single-writer InternalMcpGateway for CLI-agent subprocesses. */
+  internalMcp?: InternalMcpGateway;
 }
 
 interface ActiveWorker {
@@ -95,6 +98,7 @@ export class QueueManager extends EventEmitter {
   private defaultMaxTaskRetries: number;
   private allowConcurrentCodex: boolean;
   private federationAuditPath: string | null;
+  private internalMcp?: InternalMcpGateway;
 
   private activeWorkers = new Map<string, ActiveWorker>();
   private retryTimer: NodeJS.Timeout | null = null;
@@ -130,8 +134,13 @@ export class QueueManager extends EventEmitter {
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000.0);
     this.defaultMaxTaskRetries = Math.max(0.0, Math.min(100.0, opts.defaultMaxTaskRetries ?? 20.0));
     this.federationAuditPath = opts.federationAuditPath ?? null;
+    this.internalMcp = opts.internalMcp;
     this.db.recoverInterruptedTasks();
     this.scheduleRetryWakeup();
+  }
+
+  setInternalMcpGateway(gateway: InternalMcpGateway | undefined): void {
+    this.internalMcp = gateway;
   }
 
   getConcurrencyConfig(): ConcurrencyConfig {
@@ -535,6 +544,7 @@ export class QueueManager extends EventEmitter {
   }
 
   private async executeSingleTask(task: TaskRecord, controller: AbortController): Promise<void> {
+    let mcpLease: InternalMcpLease | undefined;
     try {
       const provider = detectModelProvider(task.model);
       const credential =
@@ -550,6 +560,17 @@ export class QueueManager extends EventEmitter {
       const priorTurns = task.sessionId ? this.db.getSessionPriorTurns(task.sessionId, task.id) : [];
       const checkpoint = this.db.getTaskCheckpoint(task.id);
       const fallbackResumeSummary = checkpoint ? null : this.db.buildFallbackResumeSummary(task.id);
+      const notifyFingerprint = this.db.getTaskNotifyFingerprint(task.id);
+      if (this.internalMcp?.getUrl()) {
+        mcpLease = this.internalMcp.issueTaskLease({
+          taskId: task.id,
+          sessionId: task.sessionId,
+          clientCn: task.clientCn,
+          notifyFingerprint,
+          model: task.model,
+          effort: task.effort
+        });
+      }
       await this.runner.runTask({
         prompt: task.prompt,
         ...credential,
@@ -563,9 +584,10 @@ export class QueueManager extends EventEmitter {
         sessionId: task.sessionId,
         taskId: task.id,
         clientCn: task.clientCn,
-        notifyFingerprint: this.db.getTaskNotifyFingerprint(task.id),
+        notifyFingerprint,
         db: this.db,
         queue: this.createAgentQueueOrchestrator(),
+        internalMcp: mcpLease ? { url: mcpLease.url, token: mcpLease.token } : undefined,
         onHostActionsChanged: () => this.notifyHostActionsChanged(),
         onJobWatchesChanged: () => this.notifyJobWatchesChanged(),
         priorTurns,
@@ -678,6 +700,8 @@ export class QueueManager extends EventEmitter {
           this.emitTaskEvent(task.id, 'status', { status: 'failed', error: message });
         }
       }
+    } finally {
+      mcpLease?.release();
     }
   }
 

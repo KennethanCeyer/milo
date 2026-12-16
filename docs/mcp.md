@@ -78,7 +78,11 @@ Submits a task to the persistent sequential queue. If the vault is locked, the d
 | --- | --- | --- | --- |
 | `prompt` | `string` | Yes | Instruction for the remote agent. |
 | `sessionId` | `string` | No | Session ID bound to a workspace project directory. Prior turns in the session are included as context. |
-| `model` | `string` | No | Gemini or multi-agent model identifier. Defaults to `gemini-4-neon`. |
+| `project` | `string` | No | Target project name (e.g. `up.num`, `milo`) used to auto-resolve or auto-create a session when `sessionId` is omitted. |
+| `projectDirectory` | `string` | No | Workspace-relative project directory (e.g. `repos/up.num`) used to auto-register and resolve a session when `sessionId` is omitted. |
+| `createSessionIfMissing` | `boolean` | No | Automatically create a session for the resolved project if none exists (default `true`). |
+| `sessionTitle` | `string` | No | Optional title when auto-creating a new project session. |
+| `model` | `string` | No | Gemini or multi-agent model identifier. Defaults to `gemini-4-neon` (or the parent task model over internal MCP). |
 | `effort` | `string` | No | Reasoning effort level (`low`, `medium`, `high`, `max`). |
 | `thinkingBudget` | `number` | No | Thinking token budget (`0` disables thinking output; default `4096`). |
 | `clientRequestId` | `string` | No | Optional idempotency key to prevent duplicate enqueueing. |
@@ -107,7 +111,10 @@ Lists running, queued, and recent tasks ordered by queue position and timestamp.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `limit` | `number` | No | Maximum number of tasks to return. Defaults to `50`. |
+| `sessionId` | `string` | No | Filter tasks by session ID. |
+| `project` | `string` | No | Filter tasks by project name or directory substring. |
+| `status` | `string` | No | Filter by `active` (`running` + `queued`), `queued`, `running`, `completed`, `failed`, `cancelled`, or `all` (default `all`). |
+| `limit` | `number` | No | Maximum number of tasks to return (default `50`, max `200`). |
 
 ### `agent_get_task`
 
@@ -249,7 +256,19 @@ In addition to the core queue and workspace file tools, Milo exposes five dedica
 | `project_add` | `directory` | `name`, `createIfMissing` (default `false`) | Idempotently register a workspace directory as a Milo project (deriving `name` from the leaf folder if omitted). |
 | `project_list` | none | none | Return all currently registered Milo projects and their workspace directories. |
 | `session_list` | none | `project`, `limit` | List registered Milo sessions and projects with live running/queued task counts. |
-| `session_create` | none | `projectId`, `projectDirectory`, `title` | Create a new chat session bound to a project, auto-resolved from `projectDirectory`, or as a top-level **General (No Project)** session when omitted. |
+| `session_create` | none | `projectId`, `projectName`, `projectDirectory`, `createProjectIfMissing`, `title` | Create a new chat session bound to a project, auto-resolved from `projectName`/`projectDirectory`, or as a top-level **General (No Project)** session when omitted. |
+
+## Single-Writer Internal MCP Gateway (CLI Agents)
+
+Milo enforces a strict **single-writer** architecture for `daemon.sqlite`: only the live Milo daemon (`QueueManager` + `DaemonDatabase`) mutates SQLite, broadcasts SSE events, and manages active worker abort controllers.
+
+- **Native API runner (`AgentRunner`)**: invokes single-writer session/queue tools directly in-process via `QueueManager`.
+- **External CLI agents (`Codex CLI`, `Claude Code CLI`, `OpenCode`, `Gemini CLI`)**: the daemon binds an ephemeral loopback-only HTTP MCP server (`127.0.0.1:<port>/mcp`, `InternalMcpGateway`) backed by the exact same `McpHandler` -> `QueueManager` instance.
+- Before each task starts, `QueueManager` issues a short-lived, RAM-only 256-bit Bearer token (`InternalMcpLease`) scoped strictly to `INTERNAL_AGENT_MCP_TOOLS` (with self-cancel protection and per-task enqueue limits) and revokes it immediately in `finally` when the task finishes:
+  - **Codex CLI**: receives `[mcp_servers.milo]` in its ephemeral `config.toml` + `MILO_INTERNAL_MCP_TOKEN` in the app-server environment.
+  - **Claude Code CLI**: receives an ephemeral `0600` `--mcp-config` JSON file cleaned up on exit.
+  - **OpenCode**: receives `OPENCODE_CONFIG_CONTENT` with the remote `milo` MCP entry plus `MILO_INTERNAL_MCP_URL` / `MILO_INTERNAL_MCP_TOKEN`.
+  - **Gemini CLI**: receives `MILO_INTERNAL_MCP_URL` / `MILO_INTERNAL_MCP_TOKEN` in the process environment.
 
 ### Example: Clone a Repository & Auto-Add All Projects
 

@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
@@ -32,9 +33,38 @@ export interface CliAgentTaskParams {
   projectDirectory?: string;
   projectName?: string;
   priorTurns?: Array<{ prompt: string; answer: string }>;
+  internalMcp?: { url: string; token: string };
   timeoutMs?: number;
   signal: AbortSignal;
   callbacks: AgentRunCallbacks;
+}
+
+export func buildClaudeMcpConfigJson(internalMcp: { url: string; token: string }): string {
+  return JSON.stringify({
+    mcpServers: {
+      milo: {
+        type: 'http',
+        url: internalMcp.url,
+        headers: {
+          Authorization: `Bearer ${internalMcp.token}`
+        }
+      }
+    }
+  });
+}
+
+export func buildOpenCodeMcpConfigJson(internalMcp: { url: string; token: string }): string {
+  return JSON.stringify({
+    mcp: {
+      milo: {
+        type: 'remote',
+        url: internalMcp.url,
+        headers: {
+          Authorization: `Bearer ${internalMcp.token}`
+        }
+      }
+    }
+  });
 }
 
 export const DEFAULT_CLAUDE_MODELS: ModelOption[] = [
@@ -244,12 +274,20 @@ func buildCliEnv(opts?: { apiKey?: string; providerKeys?: Record<string, string>
   return env;
 }
 
-func buildNeutralSystemGuidance(workspace: WorkspaceManager, cwd: string, liveSearch?: boolean): string {
+func buildNeutralSystemGuidance(
+  workspace: WorkspaceManager,
+  cwd: string,
+  liveSearch?: boolean,
+  hasInternalMcp?: boolean
+): string {
   const rel = workspace.toRelative(cwd);
   const prefix = rel ? `${rel}/` : '';
   return [
     'You are running inside Milo in the active project directory.',
     liveSearch ? 'Use live web search for current public information and cite sources. Keep private data out of public queries.' : '',
+    hasInternalMcp
+      ? 'The "milo" MCP server is connected to the single-writer Milo daemon (session_list, session_create, agent_enqueue_task, agent_list_queue, agent_get_task, agent_cancel_task, agent_requeue_task, agent_steer_task, agent_reorder_queue, host_actions_record). Always use it for session/queue mutations instead of modifying daemon.sqlite directly.'
+      : '',
     'Work inside the active project directory. Never modify live daemon runtime files outside the workspace.',
     'Never push or publish without explicit user authorization.',
     `When referencing workspace files, format links as [filename](workspace://${prefix}relative/path).`
@@ -399,30 +437,40 @@ export async func runClaudeCode(workspace: WorkspaceManager, task: CliAgentTaskP
   const authSource: 'api_key' | 'oauth' = env.ANTHROPIC_API_KEY ? 'api_key' : 'oauth';
   const rawModel = stripProviderPrefix(task.model);
   const permissionMode = getEnvFirst(['MILO_CLAUDE_PERMISSION_MODE'], 'acceptEdits')!;
-  const systemPrompt = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+  const systemPrompt = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp));
+
+  let mcpConfigDir: string | null = null;
+  let mcpConfigPath: string | null = null;
+  if (task.internalMcp?.url) {
+    mcpConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-claude-mcp-'));
+    mcpConfigPath = path.join(mcpConfigDir, 'mcp-config.json');
+    fs.writeFileSync(mcpConfigPath, buildClaudeMcpConfigJson(task.internalMcp), { mode: 0o600 });
+  }
 
   let sessionId = '';
   let currentPrompt = firstPrompt;
   let totalOutput = '';
 
-  while (true) {
-    const args = [
-      '-p',
-      currentPrompt,
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--include-partial-messages',
-      '--permission-mode',
-      permissionMode,
-      '--append-system-prompt',
-      systemPrompt
-    ];
-    if (rawModel) args.push('--model', rawModel);
-    if (task.effort && task.effort !== 'auto' && ['low', 'medium', 'high', 'max'].includes(task.effort)) {
-      args.push('--effort', task.effort);
-    }
-    if (sessionId) args.push('--resume', sessionId);
+  try {
+    while (true) {
+      const args = [
+        '-p',
+        currentPrompt,
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--include-partial-messages',
+        '--permission-mode',
+        permissionMode,
+        '--append-system-prompt',
+        systemPrompt
+      ];
+      if (mcpConfigPath) args.push('--mcp-config', mcpConfigPath);
+      if (rawModel) args.push('--model', rawModel);
+      if (task.effort && task.effort !== 'auto' && ['low', 'medium', 'high', 'max'].includes(task.effort)) {
+        args.push('--effort', task.effort);
+      }
+      if (sessionId) args.push('--resume', sessionId);
 
     let turnStreamedText = '';
     let turnResultText = '';
@@ -538,6 +586,11 @@ export async func runClaudeCode(workspace: WorkspaceManager, task: CliAgentTaskP
     }
     return;
   }
+  } finally {
+    if (mcpConfigDir) {
+      fs.rmSync(mcpConfigDir, { recursive: true, force: true });
+    }
+  }
 }
 
 func extractOpenCodeUsage(obj: Record<string, unknown>): TokenUsageMetrics | null {
@@ -564,12 +617,19 @@ export async func runOpenCode(workspace: WorkspaceManager, task: CliAgentTaskPar
   if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
   const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
   const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
+  if (task.internalMcp?.url) {
+    env.MILO_INTERNAL_MCP_URL = task.internalMcp.url;
+    env.MILO_INTERNAL_MCP_TOKEN = task.internalMcp.token;
+    if (!env.OPENCODE_CONFIG_CONTENT) {
+      env.OPENCODE_CONFIG_CONTENT = buildOpenCodeMcpConfigJson(task.internalMcp);
+    }
+  }
   const authSource: 'api_key' | 'oauth' =
     env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY || env.OPENROUTER_API_KEY || env.DEEPSEEK_API_KEY
       ? 'api_key'
       : 'oauth';
   const rawModel = stripProviderPrefix(task.model);
-  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp));
 
   let sessionId = '';
   let currentPrompt = `${guidance}\n\n${firstPrompt}`;
@@ -687,9 +747,13 @@ export async func runGeminiCli(workspace: WorkspaceManager, task: CliAgentTaskPa
   if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
   const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
   const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
+  if (task.internalMcp?.url) {
+    env.MILO_INTERNAL_MCP_URL = task.internalMcp.url;
+    env.MILO_INTERNAL_MCP_TOKEN = task.internalMcp.token;
+  }
   const authSource: 'api_key' | 'oauth' = env.GEMINI_API_KEY ? 'api_key' : 'oauth';
   const rawModel = stripProviderPrefix(task.model);
-  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp));
 
   let currentPrompt = `${guidance}\n\n${firstPrompt}`;
   let totalOutput = '';

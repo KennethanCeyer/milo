@@ -4,9 +4,54 @@ import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { DaemonDatabase } from '../db/database.js';
 import type { BackgroundJobManager } from '../agent/jobs.js';
 import type { JobSupervisor } from '../agent/supervisor.js';
+import { MAX_AGENT_ENQUEUES_PER_TASK } from '../agent/runner.js';
 import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
 import { addOrGetProject, addWorkspaceRepo, autoSyncWorkspaceProjects } from './projects.js';
 import { inspectProviders } from '../agent/providers.js';
+
+export interface McpAuthContext {
+  clientCn: string;
+  fingerprint: string;
+  unlockKey?: string;
+  principalId?: string;
+  principalType?: 'mtls' | 'passkey' | 'device_token' | 'internal_agent';
+  scopes?: string[];
+  internalAgent?: boolean;
+  currentTaskId?: string;
+  currentSessionId?: string | null;
+  defaultModel?: string;
+  defaultEffort?: string;
+  notifyFingerprint?: string | null;
+  enqueuedCounter?: { count: number };
+  allowedTools?: Set<string>;
+}
+
+/**
+ * Least-privilege MCP tool allowlist for internal agent tasks connecting over
+ * the loopback single-writer InternalMcpGateway. All mutations still flow
+ * exclusively through QueueManager / DaemonDatabase inside the daemon process.
+ */
+export const INTERNAL_AGENT_MCP_TOOLS = new Set([
+  'daemon_status',
+  'federation_status',
+  'project_list',
+  'project_add',
+  'project_auto_sync',
+  'session_list',
+  'session_create',
+  'agent_enqueue_task',
+  'agent_list_queue',
+  'agent_get_task',
+  'agent_cancel_task',
+  'agent_requeue_task',
+  'agent_steer_task',
+  'agent_reorder_queue',
+  'host_actions_list',
+  'host_actions_record',
+  'host_actions_update',
+  'job_watches_list',
+  'job_watch_update'
+]);
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -25,12 +70,16 @@ export interface JsonRpcResponse {
 export const MCP_TOOLS = [
   {
     name: 'agent_enqueue_task',
-    description: 'Submit a new task to the Milo daemon sequential queue. Requires a valid client certificate unlock key.',
+    description: 'Submit a new task to the Milo daemon sequential queue through the single-writer QueueManager. Targets sessionId, or auto-resolves/creates a session from project/projectDirectory, or falls back to the active session.',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'Instruction or task prompt for the agent' },
         sessionId: { type: 'string', description: 'Optional session ID bound to a project directory' },
+        project: { type: 'string', description: 'Optional target project name (e.g. "up.num", "milo") when sessionId is omitted' },
+        projectDirectory: { type: 'string', description: 'Optional workspace-relative project directory (e.g. "repos/up.num") when sessionId is omitted' },
+        createSessionIfMissing: { type: 'boolean', description: 'Auto-create a session for the resolved project if none exists (default true)' },
+        sessionTitle: { type: 'string', description: 'Optional title when auto-creating a session' },
         model: {
           type: 'string',
           description:
@@ -50,11 +99,14 @@ export const MCP_TOOLS = [
   },
   {
     name: 'agent_list_queue',
-    description: 'List active, queued, and recent tasks in the Milo daemon queue.',
+    description: 'List active, queued, and recent tasks in the Milo daemon queue with optional session, project, and status filters.',
     inputSchema: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Maximum tasks to return (default 50)' }
+        sessionId: { type: 'string', description: 'Optional session ID filter' },
+        project: { type: 'string', description: 'Optional project name or directory substring filter' },
+        status: { type: 'string', description: 'Optional status filter: active (running+queued), queued, running, completed, failed, cancelled, or all (default all)' },
+        limit: { type: 'number', description: 'Maximum tasks to return (default 50, max 200)' }
       }
     }
   },
@@ -95,7 +147,8 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         taskId: { type: 'string', description: 'Target task ID' },
-        message: { type: 'string', description: 'Steering instruction to inject' }
+        message: { type: 'string', description: 'Steering instruction to inject' },
+        clientRequestId: { type: 'string', description: 'Optional idempotency key' }
       },
       required: ['taskId', 'message']
     }
@@ -387,8 +440,14 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         projectId: { type: 'string', description: 'Optional project ID (omit for a top-level General session without a project)' },
+        projectName: { type: 'string', description: 'Optional registered project name to bind (e.g. "up.num", "milo")' },
         projectDirectory: { type: 'string', description: 'Optional project directory to resolve or auto-register a project' },
-        title: { type: 'string', description: 'Optional session title' }
+        createProjectIfMissing: { type: 'boolean', description: 'If true, create the project directory when auto-registering' },
+        title: { type: 'string', description: 'Optional session title' },
+        executionTarget: { type: 'string', enum: ['local', 'federated'], description: 'Optional execution host target' },
+        hostName: { type: 'string', description: 'Optional execution host name' },
+        hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Optional execution host OS' },
+        peerId: { type: 'string', description: 'Optional federated peer identifier' }
       }
     }
   }
@@ -422,14 +481,7 @@ export class McpHandler {
 
   async handle(
     req: JsonRpcRequest,
-    auth: {
-      clientCn: string;
-      fingerprint: string;
-      unlockKey?: string;
-      principalId?: string;
-      principalType?: 'mtls' | 'passkey' | 'device_token';
-      scopes?: string[];
-    }
+    auth: McpAuthContext
   ): Promise<JsonRpcResponse | null> {
     const id = req.id ?? null;
 
@@ -459,10 +511,13 @@ export class McpHandler {
     }
 
     if (req.method === 'tools/list') {
+      const tools = auth.allowedTools
+        ? MCP_TOOLS.filter((t) => auth.allowedTools!.has(t.name))
+        : MCP_TOOLS;
       return {
         jsonrpc: '2.0',
         id,
-        result: { tools: MCP_TOOLS }
+        result: { tools }
       };
     }
 
@@ -471,6 +526,9 @@ export class McpHandler {
       const toolName = String(params.name ?? '');
       const args = (params.arguments ?? {}) as Record<string, unknown>;
       try {
+        if (auth.allowedTools && !auth.allowedTools.has(toolName)) {
+          throw new Error(`Tool "${toolName}" is not permitted for this MCP session`);
+        }
         const output = await this.callTool(toolName, args, auth);
         return {
           jsonrpc: '2.0',
@@ -499,15 +557,11 @@ export class McpHandler {
     };
   }
 
-  private unlockVaultForAuth(auth: {
-    clientCn: string;
-    fingerprint: string;
-    unlockKey?: string;
-    principalId?: string;
-    principalType?: 'mtls' | 'passkey' | 'device_token';
-    scopes?: string[];
-  }): void {
+  private unlockVaultForAuth(auth: McpAuthContext): void {
     if (this.vault.isUnlocked()) return;
+    if (auth.internalAgent) {
+      throw new Error('Vault is locked: internal agent cannot unlock the vault');
+    }
     if (!auth.unlockKey) {
       throw new Error('Vault is locked: request must include X-Client-Unlock-Key');
     }
@@ -524,39 +578,140 @@ export class McpHandler {
     this.vault.unlock(auth.fingerprint, auth.unlockKey);
   }
 
+  private resolveProjectId(args: Record<string, unknown>): string | null {
+    if (!this.db) return null;
+    const explicitId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+    if (explicitId) return explicitId;
+
+    const projectName = typeof args.projectName === 'string' && args.projectName.trim()
+      ? args.projectName.trim()
+      : (typeof args.project === 'string' ? args.project.trim() : '');
+    const projectDirectory = typeof args.projectDirectory === 'string' ? args.projectDirectory.trim() : '';
+
+    if (projectDirectory) {
+      const registered = addOrGetProject(
+        { db: this.db, workspace: this.workspace, queue: this.queue },
+        {
+          directory: projectDirectory,
+          name: projectName || undefined,
+          createIfMissing: args.createProjectIfMissing === true
+        }
+      );
+      return registered.project.id;
+    }
+
+    if (projectName) {
+      const needle = projectName.toLowerCase();
+      const projects = this.db.listProjects();
+      const exact = projects.find(
+        (p) => p.name.toLowerCase() === needle || p.directory.toLowerCase() === needle || p.directory.toLowerCase().endsWith(`/${needle}`)
+      );
+      if (exact) return exact.id;
+      const partial = projects.find(
+        (p) => p.name.toLowerCase().includes(needle) || p.directory.toLowerCase().includes(needle)
+      );
+      if (partial) return partial.id;
+      throw new Error(`Project not found: ${projectName}`);
+    }
+
+    return null;
+  }
+
+  private resolveSessionForEnqueue(args: Record<string, unknown>, auth: McpAuthContext): string | undefined {
+    const explicitSessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    if (explicitSessionId) return explicitSessionId;
+
+    const hasProjectHint =
+      (typeof args.project === 'string' && args.project.trim().length > 0) ||
+      (typeof args.projectDirectory === 'string' && args.projectDirectory.trim().length > 0);
+    if (hasProjectHint) {
+      if (!this.db) throw new Error('Sessions database is unavailable');
+      const projectId = this.resolveProjectId(args);
+      if (!projectId) throw new Error('Could not resolve target project');
+      const existing = this.db.listSessions().filter((s) => s.projectId === projectId);
+      if (existing.length > 0) return existing[0].id;
+      if (args.createSessionIfMissing === false) {
+        throw new Error(`No existing session found for project ${String(args.project ?? args.projectDirectory)}`);
+      }
+      const created = this.db.createSession({
+        projectId,
+        title: typeof args.sessionTitle === 'string' ? args.sessionTitle : undefined,
+        executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
+        hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+        hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+        peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+      });
+      this.queue.notifySessionsChanged();
+      return created.id;
+    }
+
+    return auth.currentSessionId ?? undefined;
+  }
+
   private async callTool(
     name: string,
     args: Record<string, unknown>,
-    auth: {
-      clientCn: string;
-      fingerprint: string;
-      unlockKey?: string;
-      principalId?: string;
-      principalType?: 'mtls' | 'passkey' | 'device_token';
-      scopes?: string[];
-    }
+    auth: McpAuthContext
   ): Promise<unknown> {
     switch (name) {
       case 'agent_enqueue_task': {
         this.unlockVaultForAuth(auth);
-        return this.queue.enqueue({
+        if (auth.enqueuedCounter && auth.enqueuedCounter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+          throw new Error(`Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`);
+        }
+        const resolvedSessionId = this.resolveSessionForEnqueue(args, auth);
+        const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
+        const effectiveModel = requestedModel ?? auth.defaultModel;
+        const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
+        const effectiveEffort =
+          requestedEffort ?? (!requestedModel || requestedModel === auth.defaultModel ? auth.defaultEffort : undefined);
+        const task = this.queue.enqueue({
           prompt: String(args.prompt ?? ''),
           clientCn: auth.clientCn,
-          sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,
-          model: typeof args.model === 'string' ? args.model : undefined,
+          sessionId: resolvedSessionId,
+          model: effectiveModel,
           liveSearch: args.liveSearch === true,
-          effort: typeof args.effort === 'string' ? args.effort : undefined,
+          effort: effectiveEffort,
           thinkingBudget: typeof args.thinkingBudget === 'number' ? args.thinkingBudget : undefined,
+          notifyFingerprint: auth.notifyFingerprint ?? undefined,
           clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined,
           executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
           hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
           hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
           peerId: typeof args.peerId === 'string' ? args.peerId : undefined
         });
+        if (auth.enqueuedCounter) auth.enqueuedCounter.count += 1;
+        return task;
       }
       case 'agent_list_queue': {
-        const limit = typeof args.limit === 'number' ? args.limit : 50;
-        return { tasks: this.queue.listTasks(limit) };
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit)))
+          : 50.0;
+        const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+        const projectFilter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+        const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : 'all';
+        let tasks = this.queue.listTasks(200, sessionId);
+        if (projectFilter && this.db) {
+          const matchingSessionIds = new Set(
+            this.db
+              .listSessions()
+              .filter(
+                (s) =>
+                  s.projectName.toLowerCase().includes(projectFilter) ||
+                  s.projectDirectory.toLowerCase().includes(projectFilter)
+              )
+              .map((s) => s.id)
+          );
+          tasks = tasks.filter((t) => t.sessionId !== null && matchingSessionIds.has(t.sessionId));
+        }
+        if (statusFilter && statusFilter !== 'all') {
+          if (statusFilter === 'active') {
+            tasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
+          } else {
+            tasks = tasks.filter((t) => t.status === statusFilter);
+          }
+        }
+        return { tasks: tasks.slice(0, int(limit)) };
       }
       case 'agent_get_task': {
         const detail = this.queue.getTaskDetail(String(args.taskId ?? ''));
@@ -569,10 +724,18 @@ export class McpHandler {
         return { tasks: this.queue.reorder(ids, sessionId) };
       }
       case 'agent_steer_task': {
-        return this.queue.steer(String(args.taskId ?? ''), String(args.message ?? ''));
+        return this.queue.steer(
+          String(args.taskId ?? ''),
+          String(args.message ?? ''),
+          typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined
+        );
       }
       case 'agent_cancel_task': {
-        return this.queue.deleteOrCancel(String(args.taskId ?? ''));
+        const taskId = String(args.taskId ?? '').trim();
+        if (auth.currentTaskId && taskId === auth.currentTaskId) {
+          throw new Error('Cannot cancel the currently executing task from within itself');
+        }
+        return this.queue.deleteOrCancel(taskId);
       }
       case 'workspace_list_files': {
         return { entries: this.workspace.listDirectory(typeof args.path === 'string' ? args.path : '') };
@@ -784,6 +947,12 @@ export class McpHandler {
         this.unlockVaultForAuth(auth);
         const taskId = String(args.taskId ?? '').trim();
         if (!taskId) throw new Error('taskId is required');
+        if (auth.currentTaskId && taskId === auth.currentTaskId) {
+          throw new Error('Cannot cancel the currently executing task from within itself');
+        }
+        if (auth.enqueuedCounter && auth.enqueuedCounter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+          throw new Error(`Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`);
+        }
         const original = this.queue.getTaskDetail(taskId);
         if (!original) throw new Error('Task not found');
         const cancelled =
@@ -803,6 +972,7 @@ export class McpHandler {
             typeof args.thinkingBudget === 'number' && Number.isFinite(args.thinkingBudget)
               ? args.thinkingBudget
               : original.thinkingBudget,
+          notifyFingerprint: auth.notifyFingerprint ?? undefined,
           liveSearch: original.liveSearch,
           clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined,
           executionTarget: original.executionTarget,
@@ -810,19 +980,12 @@ export class McpHandler {
           hostOs: original.hostOs,
           peerId: original.peerId
         });
+        if (auth.enqueuedCounter) auth.enqueuedCounter.count += 1;
         return { cancelled, task: requeued };
       }
       case 'session_create': {
         if (!this.db) throw new Error('Sessions database is unavailable');
-        let projectId: string | null =
-          typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : null;
-        if (!projectId && typeof args.projectDirectory === 'string' && args.projectDirectory.trim()) {
-          const proj = addOrGetProject(
-            { db: this.db, workspace: this.workspace, queue: this.queue },
-            { directory: args.projectDirectory.trim() }
-          );
-          projectId = proj.project.id;
-        }
+        const projectId = this.resolveProjectId(args);
         const session = this.db.createSession({
           projectId,
           title: typeof args.title === 'string' ? args.title : undefined,
