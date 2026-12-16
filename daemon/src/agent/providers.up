@@ -336,3 +336,11 @@ export func inspectProviders(vaultStatus: ProviderVaultStatus = {}): AgentProvid
     };
   });
 }
+
+export func resolveDefaultModel(providers: AgentProviderInfo[], configuredDefault?: string): string {
+  const explicit = configuredDefault?.trim();
+  if (explicit) return explicit;
+  const ready = providers.find((p) => p.available && p.configured) ?? providers.find((p) => p.available);
+  if (ready) return ready.defaultModel;
+  return 'codex:gpt-6.3-astra';
+}

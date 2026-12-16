@@ -2,7 +2,7 @@
 
 This guide walks you through setting up Milo from scratch, starting with a single always on cloud host and finishing with an optional 3 node federation mesh across Windows, macOS, and your cloud VM. It is written for developers who want a working personal agent daemon without reading the internal source code first.
 
-A basic Milo setup takes about 15 minutes and needs only Steps 1 through 3. Step 4 is optional; add it whenever your cloud VM needs help from a real macOS GPU desktop or a local Windows workstation to run GUI game tests, native builds, or delegated `agy` sessions.
+A basic Milo setup takes about 15 minutes and needs only Steps 1 through 3. Step 4 is optional; add it whenever your cloud VM needs help from a real macOS GPU desktop or a local Windows workstation to run GUI tests, native Xcode builds, or delegated multi-agent CLI sessions (`claude`, `codex`, `opencode`, `aider`, `gemini`, `agy`).
 
 <p align="center">
   <picture>
@@ -23,8 +23,8 @@ Gather these accounts and tools on your primary workstation before running the c
 | Primary workstation | macOS, Linux, or Windows with WSL2, Node.js 20 or newer, Git, and `gcloud` CLI | Local |
 | Cloud host | Ubuntu 24.04 LTS VM on GCP (`e2-micro` for light queues or `e2-standard-4` for parallel builds) | Cloud |
 | Domain | A hostname managed on Cloudflare, such as `milo.example.com` | Edge DNS |
-| Model credential | A Gemini API key, an optional Codex login, or both | Encrypted in vault |
-| Optional federation peer | A Mac in a logged in Aqua GUI session or a Windows machine running WSL2 with `upped` and `agy` | Local |
+| Model credential | Any combination of Claude Code, Codex, OpenCode, Aider, Gemini CLI, or provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) | Encrypted in vault or CLI login |
+| Optional federation peer | A Mac in a logged in Aqua GUI session or a Windows machine running WSL2 with `upped` and any supported coding CLI | Local |
 
 Once those prerequisites are ready, you can build Milo locally and generate the encrypted vault.
 
@@ -39,10 +39,10 @@ npm install
 npm run build
 ```
 
-Next, create the encrypted vault. Provisioning generates a random 256 bit Data Encryption Key, encrypts your API key with `AES-256-GCM`, and writes the server files and client credentials into separate folders under `$HOME/.milo`.
+Next, create the encrypted vault. Provisioning generates a random 256 bit Data Encryption Key, encrypts any optional provider keys you pass with `AES-256-GCM`, and writes the server files and client credentials into separate folders under `$HOME/.milo`. If you authenticate through CLI logins (`claude`, `codex`, `opencode`, `aider`), you can omit API key variables completely.
 
 ```bash
-GEMINI_API_KEY="<your-gemini-api-key>" node daemon/dist/cli/provision.js \
+ANTHROPIC_API_KEY="<optional>" OPENAI_API_KEY="<optional>" node daemon/dist/cli/provision.js \
   --out "$HOME/.milo" \
   --host "milo.example.com" \
   --port 8443 \
@@ -71,7 +71,7 @@ gcloud compute ssh --tunnel-through-iap \
   --command="sudo bash /tmp/setup-vm.sh"
 ```
 
-Upload only the `$HOME/.milo/server/` bundle to `/var/lib/agy-daemon/` on the VM, start the active slot (`agy-daemon@9001`), and verify the loopback health endpoint:
+Upload only the `$HOME/.milo/server/` bundle to `/var/lib/milo/` (or legacy `/var/lib/agy-daemon/` on existing hosts), start the active slot, and verify the loopback health endpoint:
 
 ```bash
 gcloud compute ssh --tunnel-through-iap \
@@ -138,7 +138,7 @@ With a Scoped Device Token issued from **Settings -> Security and Devices**:
 }
 ```
 
-Legacy mTLS bridges using `AGY_CA_CERT`, `AGY_CLIENT_CERT`, and `AGY_CLIENT_KEY` against port 8443 remain documented in the [MCP Bridge Reference](./mcp.md).
+mTLS bridges using `MILO_CA_CERT`, `MILO_CLIENT_CERT`, and `MILO_CLIENT_KEY` against port 8443 (with automatic `AGY_*` fallback) are documented in the [MCP Bridge Reference](./mcp.md).
 
 At this point your cloud Milo host is ready for daily use. Continue to Step 4 only if you also want Milo to coordinate directly with physical macOS or Windows machines.
 
@@ -150,7 +150,7 @@ A Linux cloud VM cannot render Metal graphics, open an interactive macOS desktop
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/federation_mesh_dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./assets/federation_mesh_light.svg">
-    <img src="./assets/federation_mesh_light.svg" alt="Three node federation mesh connecting Windows WSL2, Milo cloud host, and macOS Aqua GUI with delegated agy session lifecycle" width="900">
+    <img src="./assets/federation_mesh_light.svg" alt="Cross-OS federation mesh connecting Windows WSL2, Milo cloud host, and macOS Aqua GUI with delegated multi-agent session lifecycle" width="900">
   </picture>
 </p>
 
@@ -158,13 +158,13 @@ In the topology above, every peer connects outbound to `milo-vm` using an 80 bit
 
 ### Why each local node runs a small daemon
 
-When Milo decides a task requires macOS graphics or a local Windows environment, it needs a reliable receiver on that machine that stays connected, checks security rules, starts an `agy` session inside the right workspace, tracks its process ID, and sends the summary back when the run finishes. Running a lightweight user level daemon (`LaunchAgent` on macOS and `systemd --user` on Windows with WSL2) handles reconnects automatically and keeps every delegated session isolated and auditable.
+When Milo decides a task requires macOS graphics or a local Windows environment, it needs a reliable receiver on that machine that stays connected, checks security rules, starts the requested coding agent (`claude`, `codex`, `opencode`, `aider`, `gemini`, or `agy`) inside the right workspace, tracks its process ID, and sends the summary back when the run finishes. Running a lightweight user level daemon (`LaunchAgent` on macOS and `systemd --user` on Windows with WSL2) handles reconnects automatically and keeps every delegated session isolated and auditable.
 
 ### Set up the macOS runner
 
 On a MacBook or Mac mini, keep the machine logged into a graphical Aqua desktop session. If you run a headless Mac mini without a monitor, plug in an inexpensive HDMI dummy display adapter so macOS initializes a virtual GPU framebuffer for Metal and windowing frameworks. On a MacBook with its built in screen, disable AC sleep once with `sudo pmset -c sleep 0 displaysleep 0 disksleep 0`.
 
-Install `up`, `upped`, `agy`, and `gcloud`, clone your project repositories under `$HOME/workspace/`, and register the Aqua LaunchAgent:
+Install `up`, `upped`, `gcloud`, and at least one coding agent CLI (`claude`, `codex`, `opencode`, `aider`, `gemini`, or `agy`), clone your project repositories under `$HOME/workspace/`, and register the Aqua LaunchAgent:
 
 ```bash
 cd ~/workspace/milo-deploy
@@ -176,7 +176,7 @@ The installer verifies `session=Aqua`, registers `dev.uplang.milo-mac-federation
 
 ### Set up the Windows and WSL2 runner
 
-On Windows 11 with WSL2 (Ubuntu with systemd enabled), install `up`, `upped`, `agy`, and `gcloud`, then register the `win-runner` user service:
+On Windows 11 with WSL2 (Ubuntu with systemd enabled), install `up`, `upped`, `gcloud`, and your preferred coding agent CLI, then register the `win-runner` user service:
 
 ```bash
 cd ~/workspace/milo-deploy
@@ -198,9 +198,9 @@ Each federation daemon enforces 5 security guardrails before executing any reque
 
 1. **Peer allowlist**: Messages from peers outside `ALLOWED_PEERS` (`milo-vm`, `mac-runner`, `win-runner`) are dropped and logged.
 2. **Inbound attack scan**: Every incoming payload is scanned before parsing; attempts to steal SSH keys, environment secrets, or payment data are rejected and reported to `milo-vm`.
-3. **Workspace allowlist**: Delegated `agy` sessions can only run inside approved repository names under `$HOME/workspace/` with no path traversal.
+3. **Workspace allowlist**: Delegated agent sessions can only run inside approved repository names under `$HOME/workspace/` with no path traversal.
 4. **Concurrency and timeout limits**: Each runner caps simultaneous sessions (default 2) and enforces a wall clock timeout (default 900 seconds).
-5. **Outbound DLP redaction**: Log tails and `agy` summaries pass through a secret and PII scrubber before leaving the machine, and archived test bundles exclude `.key`, `.pem`, `.p12`, `.unlock`, and `.env` files.
+5. **Outbound DLP redaction**: Log tails and agent summaries pass through a secret and PII scrubber before leaving the machine, and archived test bundles exclude `.key`, `.pem`, `.p12`, `.unlock`, and `.env` files.
 
 ### Supported federation commands
 
@@ -210,23 +210,23 @@ Any of the 3 nodes can send structured JSON commands to another peer using `fed-
 | :--- | :--- | :--- |
 | `ping` | `win-runner -> mac-runner` | Returns OS, architecture, GUI session state, available workspaces, and active session count |
 | `run_test` | `milo-vm -> mac-runner` | Runs a pre audited recipe (`tests`, `lint`, `smoke`, `profile`) inside a detached Git worktree and uploads artifacts |
-| `session_start` | `milo-vm -> mac-runner` | Starts a managed `agy --print --output-format json` session in an allowlisted project, replies immediately with `session_ack`, and sends `session_done` with `conversationId` when finished |
-| `session_followup` | `milo-vm -> mac-runner` | Resumes the same `agy` conversation (`--conversation <conversationId>`) to re run a failed check or apply follow up instructions |
+| `session_start` | `milo-vm -> mac-runner` | Starts a managed CLI agent session (`auto`, `claude`, `codex`, `opencode`, `aider`, `gemini`, or `agy`) in an allowlisted project, replies immediately with `session_ack`, and sends `session_done` with `conversationId` when finished |
+| `session_followup` | `milo-vm -> mac-runner` | Resumes the same agent conversation to re run a failed check or apply follow up instructions |
 | `session_status` | `win-runner -> mac-runner` | Returns current status (`running`, `completed`, `failed`, `stopped`), exit code, and redacted output tail |
 | `session_list` | `milo-vm -> win-runner` | Lists recent managed sessions tracked by the peer daemon |
-| `session_stop` | `milo-vm -> mac-runner` | Terminates a running delegated `agy` session cleanly and confirms stop state |
+| `session_stop` | `milo-vm -> mac-runner` | Terminates a running delegated agent session cleanly and confirms stop state |
 
-### Example delegating a macOS GUI game test
+### Example delegating a macOS GUI test
 
-From Milo or your Windows workstation, start a managed `agy` session on `mac-runner`:
+From Milo or your Windows workstation, start a managed agent session on `mac-runner` (pass `--agent claude`, `--agent codex`, `--agent opencode`, or `auto`):
 
 ```bash
 ~/workspace/milo-deploy/scripts/fed-call.sh mac-runner session_start \
-  bluemartini \
-  "Launch the game in the Aqua GUI session, verify the title screen and combat scene render without crashes, and summarize any errors."
+  <your-repo> \
+  "Launch the app in the Aqua GUI session, verify the main screen renders without crashes, and summarize any errors."
 ```
 
-`mac-runner` immediately replies with `session_ack` containing a `sessionId` such as `fed_req_1797425000`. While `agy` runs in the background, `mac-runner` stays responsive to `ping` and `session_status` checks. When the test completes, `mac-runner` sends back `session_done` with the redacted summary and the `conversationId` so Milo can either close the loop or send a `session_followup` to inspect a failure further.
+`mac-runner` immediately replies with `session_ack` containing a `sessionId` such as `fed_req_1797425000`. While the agent runs in the background, `mac-runner` stays responsive to `ping` and `session_status` checks. When the run completes, `mac-runner` sends back `session_done` with the redacted summary and the `conversationId` so Milo can either close the loop or send a `session_followup` to inspect a failure further.
 
 ## Troubleshooting
 

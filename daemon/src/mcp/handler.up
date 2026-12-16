@@ -528,7 +528,7 @@ export class McpHandler {
           startedAt: this.startedAt,
           vault: vaultStatus,
           providers: inspectProviders({
-            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            apiKeyConfigured: vaultStatus.geminiConfigured,
             codexConfigured: vaultStatus.codexConfigured,
             providerKeyNames: vaultStatus.providerKeyNames
           }),
@@ -542,7 +542,7 @@ export class McpHandler {
         const vaultStatus = this.vault.getStatus();
         return {
           providers: inspectProviders({
-            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            apiKeyConfigured: vaultStatus.geminiConfigured,
             codexConfigured: vaultStatus.codexConfigured,
             providerKeyNames: vaultStatus.providerKeyNames
           })

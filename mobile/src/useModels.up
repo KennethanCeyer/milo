@@ -41,11 +41,19 @@ export func meetsModelMinimum(id: string) {
 }
 
 func resolveSelection(id: string, models: ModelOption[]) {
+  if (models.length > 0 && models.some(m => m.id === id)) return id;
+  if (models.length > 0) {
+    const provider = detectProvider(id);
+    const sameProvider = models.filter(m => (m.provider ?? detectProvider(m.id)) === provider);
+    if (sameProvider.length > 0) {
+      const preferred = PREFERRED_BY_PROVIDER[provider];
+      return (sameProvider.find(m => m.isDefault) ?? sameProvider.find(m => m.id === preferred) ?? sameProvider[0]).id;
+    }
+    return (models.find(m => m.isDefault) ?? models[0]).id;
+  }
   if (meetsModelMinimum(id)) return id;
   const provider = detectProvider(id);
-  const choices = models.filter(m => (m.provider ?? detectProvider(m.id)) === provider);
-  const preferred = PREFERRED_BY_PROVIDER[provider];
-  return (choices.find(m => m.isDefault) ?? choices.find(m => m.id === preferred) ?? choices[0])?.id ?? preferred;
+  return PREFERRED_BY_PROVIDER[provider];
 }
 
 export func useModels(api: DaemonApiClient) {

@@ -11,7 +11,7 @@ import { SecurityMonitor } from './securityMonitor.js';
 import { QueueManager } from './queue/manager.js';
 import { DaemonServer } from './server.js';
 import { UpliftEdgeProcess, resolveUpliftServerBinary } from './uplift-edge.js';
-import { getEnvFirst } from './agent/providers.js';
+import { getEnvFirst, inspectProviders, resolveDefaultModel } from './agent/providers.js';
 
 async func main(): Promise<void> {
   const defaultDataDir = fs.existsSync('/var/lib/milo')
@@ -28,12 +28,21 @@ async func main(): Promise<void> {
   const jobsDir = getEnvFirst(['MILO_JOBS_DIR', 'AGY_JOBS_DIR'], path.join(dataDir, 'jobs'))!;
   const host = getEnvFirst(['MILO_HOST', 'AGY_HOST'], '127.0.0.1')!;
   const port = Math.trunc(Number(getEnvFirst(['MILO_PORT', 'AGY_PORT'], '8443')));
-  const defaultModel = getEnvFirst(['MILO_DEFAULT_MODEL', 'AGY_DEFAULT_MODEL'], 'gemini-4-neon')!;
+  const configuredDefaultModel = getEnvFirst(['MILO_DEFAULT_MODEL', 'AGY_DEFAULT_MODEL']);
   const autoLockOnDrain = getEnvFirst(['MILO_AUTO_LOCK_ON_DRAIN', 'AGY_AUTO_LOCK_ON_DRAIN'], 'true') !== 'false';
   const maxConcurrentSessions = Number(getEnvFirst(['MILO_MAX_CONCURRENT_SESSIONS', 'AGY_MAX_CONCURRENT_SESSIONS'], '7'));
   const allowConcurrentCodex = getEnvFirst(['MILO_ALLOW_CONCURRENT_CODEX', 'AGY_ALLOW_CONCURRENT_CODEX'], 'true') !== 'false';
 
   const vault = RuntimeKeyVault.fromFile(vaultPath);
+  const vaultInfo = vault.getStatus();
+  const defaultModel = resolveDefaultModel(
+    inspectProviders({
+      apiKeyConfigured: vaultInfo.geminiConfigured,
+      codexConfigured: vaultInfo.codexConfigured,
+      providerKeyNames: vaultInfo.providerKeyNames
+    }),
+    configuredDefaultModel
+  );
   const db = new DaemonDatabase(dbPath);
   const workspace = new WorkspaceManager(workspaceDir);
   try {

@@ -5,7 +5,7 @@ This guide covers building Milo, generating the offline PKI and encrypted key va
 ## Prerequisites
 
 - Local machine with Node.js 24+, OpenSSL, `gcloud` CLI authenticated against your GCP project, and `gh` CLI (if you want the remote agent to pull private repositories or open pull requests).
-- A `GEMINI_API_KEY` set in your local shell during initial vault provisioning. Plaintext keys are never written to the server.
+- Optional provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) set in your local shell during initial vault provisioning, or omit them all for CLI-authenticated agents (`claude`, `codex`, `opencode`, `aider`). Plaintext keys are never written to the server.
 - For USB iPhone profile deployment: Python 3 with `pymobiledevice3` installed on the host connected to the iPhone.
 
 ## 1. Build All Workspaces
@@ -63,8 +63,9 @@ gcloud compute firewall-rules create milo-allow-iap-ssh \
 Run the provisioning CLI locally on your workstation. The private Root CA key (`ca.key`) and client unlock keys (`*.unlock`) stay strictly on your machine and are never uploaded to the VM.
 
 ```bash
-GEMINI_API_KEY="$GEMINI_API_KEY" node daemon/dist/cli/provision.js \
-  --out "$HOME/.agy-remote" \
+# All API key env vars are optional; pass only the providers you use
+ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}" OPENAI_API_KEY="${OPENAI_API_KEY:-}" node daemon/dist/cli/provision.js \
+  --out "$HOME/.milo" \
   --host "$SERVER_IP" \
   --port 8443 \
   --icon mobile/public/icon-192.png
@@ -72,8 +73,8 @@ GEMINI_API_KEY="$GEMINI_API_KEY" node daemon/dist/cli/provision.js \
 
 Provisioning creates two separate output sets:
 
-- **Upload to server (`~/.agy-remote/server/`)**: `ca.crt`, `server.crt`, `server.key`, and `vault.json` (AES-256-GCM ciphertext + per-client HKDF-wrapped DEKs; zero plaintext keys).
-- **Keep local (`~/.agy-remote/ca/` and `~/.agy-remote/clients/`)**: `ca.key`, `pc-mcp.{crt,key,unlock}`, `iphone.{crt,key,p12,unlock}`, and `milo-iphone.mobileconfig`.
+- **Upload to server (`~/.milo/server/`)**: `ca.crt`, `server.crt`, `server.key`, and `vault.json` (AES-256-GCM ciphertext + per-client HKDF-wrapped DEKs; zero plaintext keys).
+- **Keep local (`~/.milo/ca/` and `~/.milo/clients/`)**: `ca.key`, `pc-mcp.{crt,key,unlock}`, `iphone.{crt,key,p12,unlock}`, and `milo-iphone.mobileconfig`.
 
 ## 4. Harden the VM and Perform the Initial Deploy
 
@@ -100,10 +101,10 @@ Upload the server certificates, `vault.json`, compiled daemon, and mobile bundle
 tar -czf /tmp/milo-release.tar.gz server/dist/milo-server daemon/dist daemon/package.json package.json package-lock.json mobile/dist
 
 gcloud compute scp --tunnel-through-iap --project="$PROJECT_ID" --zone="$ZONE" \
-  "$HOME/.agy-remote/server/ca.crt" \
-  "$HOME/.agy-remote/server/server.crt" \
-  "$HOME/.agy-remote/server/server.key" \
-  "$HOME/.agy-remote/server/vault.json" \
+  "$HOME/.milo/server/ca.crt" \
+  "$HOME/.milo/server/server.crt" \
+  "$HOME/.milo/server/server.key" \
+  "$HOME/.milo/server/vault.json" \
   /tmp/milo-release.tar.gz \
   milo-daemon:/tmp/
 
@@ -197,7 +198,7 @@ All target GCP identifiers (`MILO_GCP_WIF_PROVIDER`, `MILO_GCP_SERVICE_ACCOUNT`,
 With the iPhone connected over USB and unlocked:
 
 ```bash
-python -m pymobiledevice3 profile install "$HOME/.agy-remote/clients/milo-iphone.mobileconfig"
+python -m pymobiledevice3 profile install "$HOME/.milo/clients/milo-iphone.mobileconfig"
 ```
 
 Then complete the two one-time iOS steps on the device:
@@ -213,9 +214,9 @@ Check status, SSE delivery, and vault auto-lock over mTLS from your local workst
 
 ```bash
 curl -sS \
-  --cacert "$HOME/.agy-remote/ca/ca.crt" \
-  --cert "$HOME/.agy-remote/clients/pc-mcp.crt" \
-  --key "$HOME/.agy-remote/clients/pc-mcp.key" \
+  --cacert "$HOME/.milo/ca/ca.crt" \
+  --cert "$HOME/.milo/clients/pc-mcp.crt" \
+  --key "$HOME/.milo/clients/pc-mcp.key" \
   "https://${SERVER_IP}:8443/api/status"
 ```
 

@@ -38,13 +38,16 @@ export class ModelCatalog {
     if (this.last && age < (force ? 10_000.0 : this.last.stale.length ? 60_000.0 : 3_600_000.0)) return Promise.resolve(this.last);
     const vaultStatus = vault.getStatus();
     const providers = inspectProviders({
-      apiKeyConfigured: vaultStatus.authorizedClients > 0,
+      apiKeyConfigured: vaultStatus.geminiConfigured,
       codexConfigured: vaultStatus.codexConfigured,
       providerKeyNames: vaultStatus.providerKeyNames
     });
     # A running task may own a CLI refresh token. Never open a second copy while active.
     if (queue.isProcessing()) {
-      return Promise.resolve(this.last ?? { models: [], stale: ['gemini', 'codex'], providers });
+      const busyStale: AgentProviderId[] = providers
+        .filter((p) => (p.id === 'gemini' && vaultStatus.geminiConfigured) || (p.id === 'codex' && vaultStatus.codexConfigured))
+        .map((p) => p.id);
+      return Promise.resolve(this.last ?? { models: [], stale: busyStale, providers });
     }
     const locked = !vault.isUnlocked();
     if (locked) {
@@ -63,12 +66,23 @@ export class ModelCatalog {
         }
       };
 
-      const providerMap = new Map(providers.map((p) => [p.id, p]));
+      const unlockedStatus = vault.getStatus();
+      const refreshedProviders = inspectProviders({
+        apiKeyConfigured: unlockedStatus.geminiConfigured,
+        codexConfigured: unlockedStatus.codexConfigured,
+        providerKeyNames: unlockedStatus.providerKeyNames
+      });
+      const providerMap = new Map(refreshedProviders.map((p) => [p.id, p]));
       # Synchronously capture vault credentials before relocking in finally.
-      const geminiKey = vault.getDecryptedKey();
-      const loads: Array<Promise<void>> = [refresh('gemini', () => listGeminiModels(geminiKey))];
+      const geminiKey = vault.getOptionalDecryptedKey();
+      const loads: Array<Promise<void>> = [];
+      if (geminiKey.length > 0) {
+        loads.push(refresh('gemini', () => listGeminiModels(geminiKey)));
+      } else {
+        this.cache.gemini = [];
+      }
 
-      if (vaultStatus.codexConfigured) {
+      if (unlockedStatus.codexConfigured) {
         const codexAuth = vault.getCodexAuth();
         loads.push(refresh('codex', () => listCodexModels(codexAuth)));
       } else {
@@ -105,7 +119,7 @@ export class ModelCatalog {
         for (const id of AGENT_PROVIDER_ORDER) {
           ordered.push(...this.cache[id]);
         }
-        this.last = { models: ordered, stale, providers };
+        this.last = { models: ordered, stale, providers: refreshedProviders };
         return this.last;
       }).finally(() => { this.pending = undefined; });
       return this.pending;

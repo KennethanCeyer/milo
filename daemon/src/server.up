@@ -1070,7 +1070,7 @@ export class DaemonServer {
           },
           vault: vaultStatus,
           providers: inspectProviders({
-            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            apiKeyConfigured: vaultStatus.geminiConfigured,
             codexConfigured: vaultStatus.codexConfigured,
             providerKeyNames: vaultStatus.providerKeyNames
           }),
@@ -1482,7 +1482,7 @@ export class DaemonServer {
         const vaultStatus = this.opts.vault.getStatus();
         sendJson(res, 200, {
           providers: inspectProviders({
-            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            apiKeyConfigured: vaultStatus.geminiConfigured,
             codexConfigured: vaultStatus.codexConfigured,
             providerKeyNames: vaultStatus.providerKeyNames
           })
@@ -1927,7 +1927,7 @@ export class DaemonServer {
         const summary = buildUsageSummary(records, {
           range,
           source,
-          apiKeyConfigured: vaultStatus.authorizedClients > 0,
+          apiKeyConfigured: vaultStatus.geminiConfigured,
           codexConfigured: Boolean(vaultStatus.codexConfigured)
         });
         sendJson(res, 200, summary);

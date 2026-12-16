@@ -2,7 +2,7 @@
 
 import os
 
-## Configuration parameters for `MiloUpliftServer`, populated from Milo's standard `AGY_*` environment variables.
+## Configuration parameters for `MiloUpliftServer`, populated from Milo's standard `MILO_*` environment variables (with backwards-compatible `AGY_*` fallback).
 class MiloServerConfig {
     host: str
     port: int

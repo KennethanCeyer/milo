@@ -10,6 +10,7 @@ import {
   inspectProviders,
   isSafeModelSlug,
   providerDisplayName,
+  resolveDefaultModel,
   stripProviderPrefix,
   validateModelId
 } from '../src/agent/providers.js';
@@ -718,6 +719,45 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
     } finally {
       await server.close();
       db.close();
+    }
+  });
+
+  it('discovers Claude/OpenCode models via ModelCatalog and resolves default model cleanly without GEMINI_API_KEY', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-nogemini-'));
+    const fakeClaude = path.join(tmp, 'claude');
+    fs.writeFileSync(fakeClaude, '#!/bin/sh\necho "{}"\n', { mode: 0o755 });
+    const origClaude = process.env.MILO_CLAUDE_BIN;
+    process.env.MILO_CLAUDE_BIN = fakeClaude;
+    try {
+      const fp = 'b'.repeat(64);
+      const { vault: vaultFile, clientUnlockKeys } = createEncryptedVault(
+        '',
+        [{ label: 'pc-mcp', fingerprint: fp }],
+        { anthropic: 'sk-ant-test-key-9999' }
+      );
+      const vault = new RuntimeKeyVault(vaultFile);
+      expect(vault.getStatus().geminiConfigured).toBe(false);
+
+      const db = new DaemonDatabase(path.join(tmp, 'daemon.sqlite'));
+      const workspace = new WorkspaceManager(path.join(tmp, 'ws'));
+      const runner = new AgentRunner({ workspace });
+      const queue = new QueueManager({ db, vault, runner });
+      try {
+        const catalog = new ModelCatalog();
+        const res = await catalog.read(vault, queue, fp, clientUnlockKeys['pc-mcp'], true);
+        expect(res.providers.find((p) => p.id === 'gemini')?.available).toBe(false);
+        expect(res.providers.find((p) => p.id === 'claude')?.available).toBe(true);
+        expect(res.models.some((m) => m.id.startsWith('claude:'))).toBe(true);
+        expect(res.models.some((m) => m.provider === 'gemini')).toBe(false);
+        expect(resolveDefaultModel(res.providers)).toBe('claude:claude-sonnet-4-6');
+        expect(resolveDefaultModel(res.providers, 'opencode:openai/gpt-5')).toBe('opencode:openai/gpt-5');
+      } finally {
+        db.close();
+      }
+    } finally {
+      if (origClaude === undefined) delete process.env.MILO_CLAUDE_BIN;
+      else process.env.MILO_CLAUDE_BIN = origClaude;
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
