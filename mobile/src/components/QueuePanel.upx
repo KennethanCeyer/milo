@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent, PointerEvent } from 'react';
 import type { TaskRecord } from '../api/client';
 import { modelLabel } from '../utils/formatError';
+import { beginSelection, endSelection, pulse } from '../utils/haptics';
 
 interface QueuePanelProps {
   tasks: TaskRecord[];
@@ -8,6 +10,104 @@ interface QueuePanelProps {
   onSteer: (taskId: string, message: string) => Promise<void>;
   onDeleteOrCancel: (taskId: string) => Promise<void>;
   onInspectTask: (taskId: string) => void;
+  onReorderError?: (message: string) => void;
+}
+
+interface SlotMetric {
+  top: number;
+  height: number;
+}
+
+interface ActiveDrag {
+  taskId: string;
+  pointerId: number;
+  startY: number;
+  currentY: number;
+  offsetY: number;
+  itemHeight: number;
+  stride: number;
+  originIndex: number;
+  targetIndex: number;
+  listTop: number;
+  startScrollTop: number;
+  slotMetrics: SlotMetric[];
+  scrollEl: HTMLElement | null;
+  handleEl: HTMLElement | null;
+}
+
+const EDGE_ZONE = 56.0;
+const MAX_SCROLL_STEP = 12.0;
+const ITEM_GAP = 8.0;
+
+func findScrollParent(el: HTMLElement | null): HTMLElement | null {
+  let node = el?.parentElement ?? null;
+  while (node) {
+    const style = window.getComputedStyle(node);
+    const overflowY = style.overflowY;
+    const isScrollable = (overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight;
+    if (isScrollable || node.matches('.wu-sheet-panel, .main-viewport')) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
+func computeShiftForIndex(idx: number, originIndex: number, targetIndex: number, stride: number): number {
+  if (idx === originIndex) return 0.0;
+  if (originIndex < targetIndex && idx > originIndex && idx <= targetIndex) return -stride;
+  if (originIndex > targetIndex && idx >= targetIndex && idx < originIndex) return stride;
+  return 0.0;
+}
+
+func computeTargetIndexFromPointer(
+  pointerY: number,
+  originIndex: number,
+  slotMetrics: SlotMetric[],
+  scrollDelta: number
+): number {
+  const count = Number(slotMetrics.length);
+  if (count < 2.0) return originIndex;
+
+  let nextIndex = originIndex;
+  for (let i = originIndex + 1.0; i < count; i += 1.0) {
+    const mid = slotMetrics[i].top - scrollDelta + slotMetrics[i].height / 2.0;
+    if (pointerY > mid) {
+      nextIndex = i;
+    }
+  }
+  if (nextIndex === originIndex) {
+    for (let i = 0.0; i < originIndex; i += 1.0) {
+      const mid = slotMetrics[i].top - scrollDelta + slotMetrics[i].height / 2.0;
+      if (pointerY < mid) {
+        nextIndex = i;
+        break;
+      }
+    }
+  }
+  return nextIndex;
+}
+
+func clampIndex(val: number, lo: number, hi: number): number {
+  if (val < lo) return lo;
+  if (val > hi) return hi;
+  return val;
+}
+
+func reorderIdList(ids: string[], fromIndex: number, toIndex: number): string[] {
+  const next = [...ids];
+  const [moved] = next.splice(fromIndex, 1.0);
+  next.splice(toIndex, 0.0, moved);
+  return next;
+}
+
+func isSameOrder(a: string[], b: string[]): boolean {
+  const len = Number(a.length);
+  if (len !== Number(b.length)) return false;
+  for (let i = 0.0; i < len; i += 1.0) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 export func QueuePanel({
@@ -15,26 +115,368 @@ export func QueuePanel({
   onReorder,
   onSteer,
   onDeleteOrCancel,
-  onInspectTask
+  onInspectTask,
+  onReorderError
 }: QueuePanelProps) {
   const [steerOpenId, setSteerOpenId] = useState<string | null>(null);
   const [steerDraft, setSteerDraft] = useState('');
+  const [optimisticOrder, setOptimisticOrder] = useState<string[] | null>(null);
+  const [reorderPending, setReorderPending] = useState(false);
+  const [reorderError, setReorderError] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState('');
+  const [dragState, setDragState] = useState<ActiveDrag | null>(null);
+
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const handleRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const dragRef = useRef<ActiveDrag | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const reorderSeqRef = useRef<number>(0.0);
 
   const running = tasks.find((t) => t.status === 'running') ?? null;
-  const queued = tasks
-    .filter((t) => t.status === 'queued')
-    .sort((a, b) => a.position - b.position);
+
+  const queuedFromProps = useMemo(
+    () =>
+      tasks
+        .filter((t) => t.status === 'queued')
+        .sort((a, b) => a.position - b.position),
+    [tasks]
+  );
+
+  const queued = useMemo(() => {
+    if (!optimisticOrder) return queuedFromProps;
+    const byId = new Map(queuedFromProps.map((t) => [t.id, t]));
+    const ordered: TaskRecord[] = [];
+    const seen = new Set<string>();
+    for (const id of optimisticOrder) {
+      const found = byId.get(id);
+      if (found && !seen.has(id)) {
+        ordered.push(found);
+        seen.add(id);
+      }
+    }
+    for (const item of queuedFromProps) {
+      if (!seen.has(item.id)) ordered.push(item);
+    }
+    return ordered;
+  }, [queuedFromProps, optimisticOrder]);
+
+  const queuedRef = useRef<TaskRecord[]>(queued);
+  queuedRef.current = queued;
+
   const finished = tasks.filter(
     (t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled'
   );
 
-  const moveQueued = async (index: int, delta: -1 | 1) => {
-    const target = index + delta;
-    if (target < 0 || target >= queued.length) return;
-    const ids = queued.map((t) => t.id);
-    const [moved] = ids.splice(index, 1);
-    ids.splice(target, 0, moved);
-    await onReorder(ids);
+  const stopAutoScroll = useCallback(() => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  }, []);
+
+  const releaseDrag = useCallback((drag: ActiveDrag | null) => {
+    stopAutoScroll();
+    endSelection();
+    if (drag?.handleEl) {
+      try {
+        drag.handleEl.releasePointerCapture?.(drag.pointerId);
+      } catch {
+        # Pointer capture may already be released or unsupported in jsdom
+      }
+    }
+    dragRef.current = null;
+    setDragState(null);
+  }, [stopAutoScroll]);
+
+  const measureSlotMetrics = useCallback((items: TaskRecord[]): { listTop: number; metrics: SlotMetric[] } => {
+    const listRect = listRef.current?.getBoundingClientRect();
+    const listTop = listRect ? listRect.top : 0.0;
+    const metrics: SlotMetric[] = [];
+    let cursorTop = listTop;
+    for (const item of items) {
+      const el = itemRefs.current.get(item.id);
+      const rect = el?.getBoundingClientRect();
+      const height = rect && rect.height > 0.0 ? rect.height : 64.0;
+      const top = rect && rect.height > 0.0 ? rect.top : cursorTop;
+      metrics.push({ top, height });
+      cursorTop = top + height + ITEM_GAP;
+    }
+    return { listTop, metrics };
+  }, []);
+
+  # Protect active drag if SSE queue_updated changes queued items or moves the dragged item to running.
+  useEffect(() => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const nextOrigin = Number(queued.findIndex((t) => t.id === drag.taskId));
+    if (nextOrigin < 0.0) {
+      releaseDrag(drag);
+      setAnnouncement('Drag cancelled because task is no longer queued.');
+      return;
+    }
+    if (nextOrigin !== drag.originIndex || drag.slotMetrics.length !== queued.length) {
+      const { listTop, metrics } = measureSlotMetrics(queued);
+      const clampedTarget = clampIndex(drag.targetIndex, 0.0, Number(queued.length) - 1.0);
+      const updated: ActiveDrag = {
+        ...drag,
+        originIndex: nextOrigin,
+        targetIndex: clampedTarget,
+        listTop,
+        slotMetrics: metrics,
+        startScrollTop: drag.scrollEl ? drag.scrollEl.scrollTop : 0.0
+      };
+      dragRef.current = updated;
+      setDragState(updated);
+    }
+  }, [queued, releaseDrag, measureSlotMetrics]);
+
+  # Cleanup RAF & haptics on unmount, and allow Escape to cancel active drag without closing sheet.
+  useEffect(() => {
+    const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape' && dragRef.current) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        releaseDrag(dragRef.current);
+        setAnnouncement('Reorder cancelled.');
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown, { capture: true });
+      stopAutoScroll();
+      endSelection();
+    };
+  }, [releaseDrag, stopAutoScroll]);
+
+  const commitReorder = useCallback(async (
+    nextIds: string[],
+    liveMessage: string,
+    focusTaskId?: string
+  ) => {
+    const currentIds = queuedRef.current.map((t) => t.id);
+    if (isSameOrder(currentIds, nextIds)) return;
+
+    const mySeq = reorderSeqRef.current + 1.0;
+    reorderSeqRef.current = mySeq;
+    setOptimisticOrder(nextIds);
+    setReorderPending(true);
+    setReorderError(null);
+    setAnnouncement(liveMessage);
+
+    if (focusTaskId) {
+      window.requestAnimationFrame(() => {
+        handleRefs.current.get(focusTaskId)?.focus();
+      });
+    }
+
+    try {
+      await onReorder(nextIds);
+      if (reorderSeqRef.current === mySeq) {
+        setOptimisticOrder(null);
+        setReorderPending(false);
+      }
+    } catch (err) {
+      if (reorderSeqRef.current === mySeq) {
+        setOptimisticOrder(null);
+        setReorderPending(false);
+      }
+      pulse('error');
+      const msg = err instanceof Error && err.message ? err.message : 'Failed to reorder queue';
+      setReorderError(msg);
+      setAnnouncement('Could not reorder queue. Restored previous order.');
+      onReorderError?.(msg);
+    }
+  }, [onReorder, onReorderError]);
+
+  const moveQueuedTo = useCallback(async (
+    fromIndex: number,
+    toIndex: number,
+    focusHandle = false
+  ) => {
+    const items = queuedRef.current;
+    const count = Number(items.length);
+    if (fromIndex < 0.0 || fromIndex >= count) return;
+    if (toIndex < 0.0 || toIndex >= count || fromIndex === toIndex) return;
+    const ids = items.map((t) => t.id);
+    const movedTask = items[fromIndex];
+    const nextIds = reorderIdList(ids, fromIndex, toIndex);
+    pulse('step');
+    const label = toIndex === 0.0
+      ? `Moved "${movedTask.prompt.slice(0, 40)}" to top (#1).`
+      : `Moved "${movedTask.prompt.slice(0, 40)}" to position #${toIndex + 1.0} of ${items.length}.`;
+    await commitReorder(nextIds, label, focusHandle ? movedTask.id : undefined);
+  }, [commitReorder]);
+
+  const updateDragAtPointer = useCallback((clientY: number) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const currentScrollTop = drag.scrollEl ? drag.scrollEl.scrollTop : 0.0;
+    const scrollDelta = currentScrollTop - drag.startScrollTop;
+    const offsetY = (clientY - drag.startY) + scrollDelta;
+    const nextTarget = computeTargetIndexFromPointer(
+      clientY,
+      drag.originIndex,
+      drag.slotMetrics,
+      scrollDelta
+    );
+    if (nextTarget !== drag.targetIndex) {
+      pulse('step');
+      setAnnouncement(`Position #${nextTarget + 1.0} of ${drag.slotMetrics.length}`);
+    }
+    const updated: ActiveDrag = {
+      ...drag,
+      currentY: clientY,
+      offsetY,
+      targetIndex: nextTarget
+    };
+    dragRef.current = updated;
+    setDragState(updated);
+  }, []);
+
+  const scheduleAutoScroll = useCallback(() => {
+    if (rafRef.current !== null) return;
+    let step: () => void = () => {};
+    step = () => {
+      rafRef.current = null;
+      const drag = dragRef.current;
+      const scrollEl = drag?.scrollEl;
+      if (!drag || !scrollEl) return;
+
+      const rect = scrollEl.getBoundingClientRect();
+      const maxScroll = Math.max(0.0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      if (maxScroll <= 0.0 || rect.height <= 0.0) return;
+
+      let delta = 0.0;
+      if (drag.currentY < rect.top + EDGE_ZONE && scrollEl.scrollTop > 0.0) {
+        const ratio = Math.min(1.0, (rect.top + EDGE_ZONE - drag.currentY) / EDGE_ZONE);
+        delta = -Math.max(2.0, Math.round(ratio * MAX_SCROLL_STEP));
+      } else if (drag.currentY > rect.bottom - EDGE_ZONE && scrollEl.scrollTop < maxScroll) {
+        const ratio = Math.min(1.0, (drag.currentY - (rect.bottom - EDGE_ZONE)) / EDGE_ZONE);
+        delta = Math.max(2.0, Math.round(ratio * MAX_SCROLL_STEP));
+      }
+
+      if (delta !== 0.0) {
+        const nextTop = Math.max(0.0, Math.min(maxScroll, scrollEl.scrollTop + delta));
+        if (nextTop !== scrollEl.scrollTop) {
+          scrollEl.scrollTop = nextTop;
+          updateDragAtPointer(drag.currentY);
+        }
+        rafRef.current = window.requestAnimationFrame(step);
+      }
+    };
+    rafRef.current = window.requestAnimationFrame(step);
+  }, [updateDragAtPointer]);
+
+  const handleDragPointerDown = (e: PointerEvent<HTMLButtonElement>, taskId: string, idx: number) => {
+    if (queued.length < 2) return;
+    if (e.isPrimary === false) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    e.preventDefault();
+    const handleEl = e.currentTarget;
+    try {
+      handleEl.setPointerCapture?.(e.pointerId);
+    } catch {
+      # Ignore capture errors in environments without pointer capture
+    }
+
+    const { listTop, metrics } = measureSlotMetrics(queued);
+    const itemHeight = metrics[idx]?.height ?? 64.0;
+    const scrollEl = findScrollParent(listRef.current);
+    const nextDrag: ActiveDrag = {
+      taskId,
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      currentY: e.clientY,
+      offsetY: 0.0,
+      itemHeight,
+      stride: itemHeight + ITEM_GAP,
+      originIndex: idx,
+      targetIndex: idx,
+      listTop,
+      startScrollTop: scrollEl ? scrollEl.scrollTop : 0.0,
+      slotMetrics: metrics,
+      scrollEl,
+      handleEl
+    };
+
+    dragRef.current = nextDrag;
+    setDragState(nextDrag);
+    setReorderError(null);
+    beginSelection();
+    pulse('start');
+    setAnnouncement(`Picked up task #${idx + 1.0}. Drag up or down to change priority.`);
+  };
+
+  const handleDragPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    updateDragAtPointer(e.clientY);
+    if (drag.scrollEl) {
+      const rect = drag.scrollEl.getBoundingClientRect();
+      if (e.clientY < rect.top + EDGE_ZONE || e.clientY > rect.bottom - EDGE_ZONE) {
+        scheduleAutoScroll();
+      } else {
+        stopAutoScroll();
+      }
+    }
+  };
+
+  const handleDragPointerUp = (e: PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    const { taskId, targetIndex } = drag;
+    releaseDrag(drag);
+
+    const currentItems = queuedRef.current;
+    const currentOrigin = Number(currentItems.findIndex((t) => t.id === taskId));
+    if (currentOrigin < 0.0) return;
+    const clampedTarget = clampIndex(targetIndex, 0.0, Number(currentItems.length) - 1.0);
+    if (clampedTarget !== currentOrigin) {
+      const nextIds = reorderIdList(currentItems.map((t) => t.id), currentOrigin, clampedTarget);
+      const movedTask = currentItems[currentOrigin];
+      void commitReorder(
+        nextIds,
+        `Dropped "${movedTask.prompt.slice(0, 40)}" at position #${clampedTarget + 1.0} of ${currentItems.length}.`
+      );
+    } else {
+      setAnnouncement(`Kept task at position #${currentOrigin + 1.0}.`);
+    }
+  };
+
+  const handleDragPointerCancel = (e: PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    releaseDrag(drag);
+    setAnnouncement('Reorder cancelled.');
+  };
+
+  const handleDragLostCapture = () => {
+    if (dragRef.current) {
+      releaseDrag(dragRef.current);
+      setAnnouncement('Reorder cancelled.');
+    }
+  };
+
+  const handleHandleKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const count = Number(queued.length);
+    if (count < 2.0) return;
+    if (e.key === 'ArrowUp' && idx > 0.0) {
+      e.preventDefault();
+      void moveQueuedTo(idx, idx - 1.0, true);
+    } else if (e.key === 'ArrowDown' && idx < count - 1.0) {
+      e.preventDefault();
+      void moveQueuedTo(idx, idx + 1.0, true);
+    } else if (e.key === 'Home' && idx > 0.0) {
+      e.preventDefault();
+      void moveQueuedTo(idx, 0.0, true);
+    } else if (e.key === 'End' && idx < count - 1.0) {
+      e.preventDefault();
+      void moveQueuedTo(idx, count - 1.0, true);
+    }
   };
 
   const submitSteer = async (taskId: string) => {
@@ -45,8 +487,30 @@ export func QueuePanel({
     setSteerOpenId(null);
   };
 
+  const indicatorMetric =
+    dragState && dragState.targetIndex !== dragState.originIndex
+      ? dragState.slotMetrics[dragState.targetIndex]
+      : null;
+
+  const indicatorTop = indicatorMetric && dragState
+    ? Math.max(0.0, indicatorMetric.top - dragState.listTop)
+    : 0.0;
+
   return (
     <div className="section-stack" data-testid="queue-panel">
+      <span id="queue-dnd-instructions" className="sr-only">
+        Drag handle or press Arrow Up, Arrow Down, Home, or End to reorder queued tasks.
+      </span>
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="queue-live-region"
+      >
+        {announcement}
+      </div>
+
       <div>
         <div className="section-header">
           <h2 className="section-title">Running</h2>
@@ -117,9 +581,15 @@ export func QueuePanel({
         <div className="section-header">
           <h2 className="section-title">Queued</h2>
           <span className="mono" style={{ fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)' }}>
-            {queued.length} pending
+            {queued.length} pending{queued.length > 1 ? ' · drag handle to sort' : ''}
           </span>
         </div>
+        {reorderError && (
+          <div className="queue-inline-error" role="alert" data-testid="queue-reorder-error">
+            <i className="ri-error-warning-line" aria-hidden="true" />
+            <span>{reorderError}</span>
+          </div>
+        )}
         {queued.length === 0 ? (
           <div className="queue-item">
             <span style={{ color: 'var(--text-tertiary)', fontSize: 'var(--text-sm)' }}>
@@ -127,73 +597,157 @@ export func QueuePanel({
             </span>
           </div>
         ) : (
-          <div className="queue-list">
-            {queued.map((task, idx) => (
-              <div key={task.id} className="queue-item" data-testid={`queue-item-${task.id}`}>
-                <div className="queue-item-top">
-                  <div className="queue-item-title">
-                    <span className="queue-index">#{idx + 1}</span>
-                    {task.prompt}
-                  </div>
-                </div>
-                <div className="queue-actions">
-                  <button
-                    type="button"
-                    className="action-pill"
-                    aria-label="Move up"
-                    disabled={idx === 0}
-                    onClick={() => void moveQueued(idx, -1)}
-                  >
-                    <i className="ri-arrow-up-s-line" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="action-pill"
-                    aria-label="Move down"
-                    disabled={idx === queued.length - 1}
-                    onClick={() => void moveQueued(idx, 1)}
-                  >
-                    <i className="ri-arrow-down-s-line" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="action-pill accent"
-                    onClick={() => setSteerOpenId(steerOpenId === task.id ? null : task.id)}
-                  >
-                    <i className="ri-compass-3-line" aria-hidden="true" />
-                    <span>Steer</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="action-pill danger"
-                    aria-label="Delete task"
-                    onClick={() => void onDeleteOrCancel(task.id)}
-                  >
-                    <i className="ri-delete-bin-6-line" aria-hidden="true" />
-                  </button>
-                </div>
-                {steerOpenId === task.id && (
-                  <form
-                    className="steer-inline-form"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void submitSteer(task.id);
-                    }}
-                  >
-                    <input
-                      className="steer-inline-input"
-                      value={steerDraft}
-                      onChange={(e) => setSteerDraft(e.target.value)}
-                      placeholder="Attach steering note..."
-                      aria-label="Attach steering note"
-                    />
-                    <button type="submit" className="action-pill accent">
-                      Apply
+          <div
+            ref={listRef}
+            className={`queue-list${dragState ? ' is-dragging-list' : ''}`}
+            data-testid="queue-queued-list"
+          >
+            {indicatorMetric && dragState && (
+              <div
+                className="queue-drop-indicator"
+                data-testid="queue-drop-indicator"
+                aria-hidden="true"
+                style={{
+                  transform: `translate3d(0, ${indicatorTop}px, 0)`,
+                  height: `${dragState.itemHeight}px`
+                }}
+              />
+            )}
+            {queued.map((task, rawIdx) => {
+              const idx = Number(rawIdx);
+              const isDragged = dragState?.taskId === task.id;
+              const shiftY = dragState
+                ? (isDragged
+                    ? dragState.offsetY
+                    : computeShiftForIndex(idx, dragState.originIndex, dragState.targetIndex, dragState.stride))
+                : 0.0;
+              const itemStyle = dragState
+                ? { transform: `translate3d(0, ${shiftY}px, 0)` }
+                : undefined;
+              const itemClass = [
+                'queue-item',
+                'queue-item-queued',
+                isDragged ? 'is-dragging' : '',
+                dragState && !isDragged ? 'is-shifting' : '',
+                reorderPending ? 'is-reordering' : ''
+              ]
+                .filter(Boolean)
+                .join(' ');
+
+              return (
+                <div
+                  key={task.id}
+                  ref={(node) => {
+                    if (node) {
+                      itemRefs.current.set(task.id, node);
+                    } else {
+                      itemRefs.current.delete(task.id);
+                    }
+                  }}
+                  className={itemClass}
+                  style={itemStyle}
+                  data-testid={`queue-item-${task.id}`}
+                  data-dragging={isDragged ? 'true' : undefined}
+                >
+                  <div className="queue-item-top">
+                    <button
+                      ref={(node) => {
+                        if (node) {
+                          handleRefs.current.set(task.id, node);
+                        } else {
+                          handleRefs.current.delete(task.id);
+                        }
+                      }}
+                      type="button"
+                      className="queue-drag-handle"
+                      data-testid={`queue-drag-handle-${task.id}`}
+                      aria-label={`Drag to reorder task #${idx + 1.0}: ${task.prompt.slice(0, 60)}`}
+                      aria-roledescription="draggable"
+                      aria-describedby="queue-dnd-instructions"
+                      disabled={queued.length < 2}
+                      onPointerDown={(e) => handleDragPointerDown(e, task.id, idx)}
+                      onPointerMove={handleDragPointerMove}
+                      onPointerUp={handleDragPointerUp}
+                      onPointerCancel={handleDragPointerCancel}
+                      onLostPointerCapture={handleDragLostCapture}
+                      onKeyDown={(e) => handleHandleKeyDown(e, idx)}
+                    >
+                      <i className="ri-draggable" aria-hidden="true" />
                     </button>
-                  </form>
-                )}
-              </div>
-            ))}
+                    <div className="queue-item-title">
+                      <span className="queue-index">#{idx + 1.0}</span>
+                      {task.prompt}
+                    </div>
+                  </div>
+                  <div className="queue-actions">
+                    <button
+                      type="button"
+                      className="action-pill"
+                      aria-label="Move to top"
+                      title="Move to top"
+                      disabled={idx === 0.0}
+                      onClick={() => void moveQueuedTo(idx, 0.0)}
+                    >
+                      <i className="ri-skip-up-line" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="action-pill"
+                      aria-label="Move up"
+                      disabled={idx === 0.0}
+                      onClick={() => void moveQueuedTo(idx, idx - 1.0)}
+                    >
+                      <i className="ri-arrow-up-s-line" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="action-pill"
+                      aria-label="Move down"
+                      disabled={idx === Number(queued.length) - 1.0}
+                      onClick={() => void moveQueuedTo(idx, idx + 1.0)}
+                    >
+                      <i className="ri-arrow-down-s-line" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="action-pill accent"
+                      onClick={() => setSteerOpenId(steerOpenId === task.id ? null : task.id)}
+                    >
+                      <i className="ri-compass-3-line" aria-hidden="true" />
+                      <span>Steer</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="action-pill danger"
+                      aria-label="Delete task"
+                      onClick={() => void onDeleteOrCancel(task.id)}
+                    >
+                      <i className="ri-delete-bin-6-line" aria-hidden="true" />
+                    </button>
+                  </div>
+                  {steerOpenId === task.id && (
+                    <form
+                      className="steer-inline-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void submitSteer(task.id);
+                      }}
+                    >
+                      <input
+                        className="steer-inline-input"
+                        value={steerDraft}
+                        onChange={(e) => setSteerDraft(e.target.value)}
+                        placeholder="Attach steering note..."
+                        aria-label="Attach steering note"
+                      />
+                      <button type="submit" className="action-pill accent">
+                        Apply
+                      </button>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

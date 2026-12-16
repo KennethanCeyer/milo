@@ -20,6 +20,8 @@ trap cleanup EXIT
 OPT_DIR="${TMP_ROOT}/opt"
 STATIC_DIR="${TMP_ROOT}/mobile-dist"
 FALLBACK_DIR="${OPT_DIR}/mobile-good"
+# Isolate default DB path so tests never inspect a live host daemon.sqlite
+export MILO_DB_PATH="${TMP_ROOT}/idle.sqlite"
 
 make_release_bundle() {
   local version="$1"

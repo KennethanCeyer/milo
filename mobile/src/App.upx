@@ -50,6 +50,39 @@ interface AppProps {
 
 const THEME_STORAGE_KEY = 'milo_theme_pref_v1';
 
+func applyOptimisticReorder(tasks: TaskRecord[], orderedIds: string[]): TaskRecord[] {
+  const queued = tasks
+    .filter((t) => t.status === 'queued')
+    .sort((a, b) => a.position - b.position);
+  const queuedSet = new Set(queued.map((t) => t.id));
+  const validOrdered: string[] = [];
+  const validSet = new Set<string>();
+  for (const id of orderedIds) {
+    if (queuedSet.has(id) && !validSet.has(id)) {
+      validOrdered.push(id);
+      validSet.add(id);
+    }
+  }
+  if (validOrdered.length < 2) return tasks;
+
+  const finalOrder = queued.map((t) => t.id);
+  const slots: int[] = [];
+  for (let i: int = 0; i < queued.length; i += 1) {
+    if (validSet.has(queued[i].id)) slots.push(i);
+  }
+  for (let k: int = 0; k < slots.length; k += 1) {
+    finalOrder[slots[k]] = validOrdered[k];
+  }
+  const posById = new Map<string, number>();
+  finalOrder.forEach((id, idx) => {
+    posById.set(id, idx + 1);
+  });
+  return tasks.map((t) => {
+    const nextPos = posById.get(t.id);
+    return nextPos !== undefined ? { ...t, position: nextPos } : t;
+  });
+}
+
 func resolveTheme(pref: ThemePreference): 'light' | 'dark' {
   if (pref === 'light') return 'light';
   if (pref === 'dark') return 'dark';
@@ -1142,9 +1175,24 @@ export func App({ apiClient }: AppProps) {
         open={queueSheetOpen}
         tasks={sessionTasks}
         onReorder={async (ids) => {
-          const res = await api.reorderQueue(ids);
-          setTasks(res.tasks);
-          showToast('Queue reordered');
+          const prevTasks = tasks;
+          const prevRevision = queueRevision.current;
+          setTasks((current) => applyOptimisticReorder(current, ids));
+          try {
+            const res = await api.reorderQueue(ids, activeSession?.id);
+            queueRevision.current++;
+            setTasks(res.tasks);
+            showToast('Queue reordered');
+          } catch (err) {
+            if (queueRevision.current === prevRevision) {
+              setTasks(prevTasks);
+            } else {
+              void api.listQueue().then((q) => setTasks(q.tasks)).catch(() => {});
+            }
+            const reason = err instanceof Error ? err.message : 'Failed to reorder queue';
+            showToast(formatErrorMessage(reason).summary);
+            throw err;
+          }
         }}
         onSteer={async (id, message) => {
           await api.steerTask(id, message);

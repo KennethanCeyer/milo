@@ -250,8 +250,8 @@ export class QueueManager extends EventEmitter {
     return this.db.getTaskDetail(id);
   }
 
-  reorder(orderedIds: string[]): TaskRecord[] {
-    const tasks = this.db.reorderQueuedTasks(orderedIds);
+  reorder(orderedIds: string[], sessionId?: string): TaskRecord[] {
+    const tasks = this.db.reorderQueuedTasks(orderedIds, sessionId);
     this.broadcast('queue_updated', { tasks });
     return tasks;
   }

@@ -693,10 +693,11 @@ export class DaemonApiClient {
     });
   }
 
-  reorderQueue(orderedIds: string[]): Promise<{ tasks: TaskRecord[] }> {
+  reorderQueue(orderedIds: string[], sessionId?: string): Promise<{ tasks: TaskRecord[] }> {
+    const payload: Record<string, unknown> = sessionId ? { orderedIds, sessionId } : { orderedIds };
     return this.request('/api/queue/reorder', {
       method: 'PATCH',
-      body: JSON.stringify({ orderedIds })
+      body: JSON.stringify(payload)
     });
   }
 

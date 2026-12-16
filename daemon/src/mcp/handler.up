@@ -66,7 +66,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'agent_reorder_queue',
-    description: 'Reorder pending queued tasks by specifying their IDs in desired execution order.',
+    description: 'Reorder pending queued tasks by specifying their IDs in desired execution order. Optionally pass sessionId to restrict reordering to that session without displacing other sessions.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -74,6 +74,10 @@ export const MCP_TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description: 'Ordered array of queued task IDs'
+        },
+        sessionId: {
+          type: 'string',
+          description: 'Optional session ID scope'
         }
       },
       required: ['orderedIds']
@@ -465,7 +469,8 @@ export class McpHandler {
       }
       case 'agent_reorder_queue': {
         const ids = Array.isArray(args.orderedIds) ? args.orderedIds.map(String) : [];
-        return { tasks: this.queue.reorder(ids) };
+        const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+        return { tasks: this.queue.reorder(ids, sessionId) };
       }
       case 'agent_steer_task': {
         return this.queue.steer(String(args.taskId ?? ''), String(args.message ?? ''));

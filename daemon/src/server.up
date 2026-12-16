@@ -865,10 +865,14 @@ export class DaemonServer {
         return;
       }
 
-      if (pathname === '/api/queue/reorder' && method === 'PATCH') {
+      if (
+        (pathname === '/api/queue/reorder' && method === 'PATCH') ||
+        (pathname === '/api/tasks/reorder' && method === 'POST')
+      ) {
         const body = await readJsonBody(req);
         const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds.map(String) : [];
-        const tasks = this.opts.queue.reorder(orderedIds);
+        const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+        const tasks = this.opts.queue.reorder(orderedIds, sessionId);
         this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_reorder', orderedIds.join(','));
         sendJson(res, 200, { tasks });
         return;

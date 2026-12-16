@@ -314,6 +314,7 @@ test "milo in-process route groups openapi 3.1 schema and auth policy with mock 
     assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/queue"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/queue"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("PATCH", "/api/queue/reorder"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/tasks/reorder"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/queue/task-9"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/queue/task-9"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/queue/task-9/steer"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)

@@ -1096,29 +1096,46 @@ export class DaemonDatabase {
     return this.getTask(id);
   }
 
-  reorderQueuedTasks(orderedIds: string[]): TaskRecord[] {
-    const queued = this.db
-      .prepare(`SELECT id FROM tasks WHERE status = 'queued' ORDER BY position ASC, created_at ASC`)
-      .all() as Array<{ id: string }>;
-    const queuedSet = new Set(queued.map((q) => q.id));
+  reorderQueuedTasks(orderedIds: string[], sessionId?: string): TaskRecord[] {
+    const scopeSession = typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId.trim() : null;
+    const selectQueued = this.db.prepare(
+      `SELECT id, session_id FROM tasks WHERE status = 'queued' ORDER BY position ASC, created_at ASC`
+    );
+    const update = this.db.prepare(`UPDATE tasks SET position = ? WHERE id = ? AND status = 'queued'`);
 
-    const finalOrder: string[] = [];
-    const seen = new Set<string>();
-    for (const id of orderedIds) {
-      if (queuedSet.has(id) && !seen.has(id)) {
-        finalOrder.push(id);
-        seen.add(id);
-      }
-    }
-    for (const q of queued) {
-      if (!seen.has(q.id)) {
-        finalOrder.push(q.id);
-      }
-    }
-
-    const update = this.db.prepare(`UPDATE tasks SET position = ? WHERE id = ?`);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const queued = selectQueued.all() as Array<{ id: string; session_id: string | null }>;
+      const queuedMap = new Map<string, string | null>();
+      for (const q of queued) {
+        queuedMap.set(q.id, q.session_id ? String(q.session_id) : null);
+      }
+
+      const validOrdered: string[] = [];
+      const validSet = new Set<string>();
+      for (const id of orderedIds) {
+        if (!queuedMap.has(id) || validSet.has(id)) continue;
+        if (scopeSession !== null && queuedMap.get(id) !== scopeSession) continue;
+        validOrdered.push(id);
+        validSet.add(id);
+      }
+
+      # In-place slot permutation: only permute the global slots currently occupied
+      # by the valid reordered subset so other sessions' queued tasks keep their exact
+      # relative global positions and newly enqueued tasks are never displaced.
+      const finalOrder = queued.map((q) => q.id);
+      if (validOrdered.length > 0) {
+        const occupiedSlots: int[] = [];
+        for (let i: int = 0; i < queued.length; i += 1) {
+          if (validSet.has(queued[i].id)) {
+            occupiedSlots.push(i);
+          }
+        }
+        for (let k: int = 0; k < occupiedSlots.length; k += 1) {
+          finalOrder[occupiedSlots[k]] = validOrdered[k];
+        }
+      }
+
       finalOrder.forEach((id, idx) => {
         update.run(idx + 1, id);
       });

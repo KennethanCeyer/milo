@@ -355,6 +355,15 @@ class MiloQueueRoutes {
     func retryNow(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
+## Nested `/api/tasks` route alias group for queued task priority reordering.
+@routeGroup("/tasks", parent = MiloApiGroup, tag = "queue")
+class MiloTasksRoutes {
+    ## Reorders pending queued tasks via POST alias.
+    @post("/reorder")
+    @apiSummary("Reorder pending queued tasks")
+    func reorder(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
 ## Nested `/api/files` route group for sandboxed workspace browsing and editing.
 @routeGroup("/files", parent = MiloApiGroup, tag = "workspace")
 class MiloFilesRoutes {

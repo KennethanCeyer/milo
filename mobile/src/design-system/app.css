@@ -1274,10 +1274,28 @@ button {
   color: var(--text-tertiary);
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .queue-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+}
+
+.queue-list.is-dragging-list {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .queue-item {
@@ -1287,10 +1305,95 @@ button {
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
+  border: 1px solid transparent;
 }
 
 .queue-item.running {
   background: var(--accent-soft);
+}
+
+.queue-item-queued {
+  position: relative;
+  z-index: 1;
+  will-change: transform;
+}
+
+.queue-item.is-shifting {
+  transition: transform 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.queue-item.is-dragging {
+  z-index: 4;
+  background: var(--bg-elevated);
+  border-color: var(--border-focus);
+  transition: none;
+}
+
+.queue-item.is-reordering {
+  opacity: 0.92;
+}
+
+.queue-drop-indicator {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 0;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-focus);
+  border-top: 2px solid var(--accent);
+  background: var(--bg-canvas);
+  pointer-events: none;
+  transition: transform 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.queue-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  margin: -4px 0 -4px -8px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.queue-drag-handle:hover:not(:disabled),
+.queue-drag-handle:focus-visible {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.queue-drag-handle:active:not(:disabled),
+.queue-item.is-dragging .queue-drag-handle {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  cursor: grabbing;
+}
+
+.queue-drag-handle:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.queue-inline-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-focus);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
 }
 
 .queue-item-top {
