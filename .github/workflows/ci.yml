@@ -6,13 +6,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test-and-audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -59,6 +62,8 @@ jobs:
       - run: npm install
       - run: npm run build
       - run: npm run test:coverage
+      - name: Run infra/gcp Blue-Green deploy & rollback tests
+        run: bash infra/gcp/test-deploy-release.sh
       - name: Build milo.uplang.dev website
         working-directory: website
         run: |
@@ -66,3 +71,109 @@ jobs:
           npm run build
           test -f dist/index.html
           test -f dist/sitemap.xml
+      - name: Package Blue-Green release bundle
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/milo-release-bundle
+          tar -czf /tmp/milo-release-bundle/milo-update.tar.gz \
+            server/dist/milo-server \
+            daemon/dist \
+            mobile/dist \
+            infra/gcp/blue-green-reload.sh
+          (cd /tmp/milo-release-bundle && sha256sum milo-update.tar.gz > milo-update.tar.gz.sha256)
+          cp infra/gcp/deploy-release.sh /tmp/milo-release-bundle/deploy-release.sh
+          chmod +x /tmp/milo-release-bundle/deploy-release.sh
+          ls -lh /tmp/milo-release-bundle
+      - name: Upload Blue-Green release bundle
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: milo-release-bundle
+          path: /tmp/milo-release-bundle
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy-gcp:
+    name: Deploy Blue-Green to GCP VM (WIF + IAP)
+    needs: test-and-audit
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.MILO_CD_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-gcp-production
+      cancel-in-progress: false
+    steps:
+      - name: Verify required CD secrets are configured
+        env:
+          WIF_PROVIDER: ${{ secrets.MILO_GCP_WIF_PROVIDER }}
+          SERVICE_ACCOUNT: ${{ secrets.MILO_GCP_SERVICE_ACCOUNT }}
+          GCP_PROJECT: ${{ secrets.MILO_GCP_PROJECT }}
+          GCP_ZONE: ${{ secrets.MILO_GCP_ZONE }}
+          GCP_VM: ${{ secrets.MILO_GCP_VM }}
+        run: |
+          set -euo pipefail
+          for v in WIF_PROVIDER SERVICE_ACCOUNT GCP_PROJECT GCP_ZONE GCP_VM; do
+            if [ -z "${!v}" ]; then
+              echo "ERROR: Missing required secret for ${v}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: milo-release-bundle
+          path: /tmp/milo-release-bundle
+
+      - name: Verify release bundle SHA-256 checksum
+        working-directory: /tmp/milo-release-bundle
+        run: sha256sum -c milo-update.tar.gz.sha256
+
+      - name: Authenticate to Google Cloud via OIDC (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.MILO_GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.MILO_GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Upload release bundle over IAP and run atomic Blue-Green reload
+        env:
+          GCP_PROJECT: ${{ secrets.MILO_GCP_PROJECT }}
+          GCP_ZONE: ${{ secrets.MILO_GCP_ZONE }}
+          GCP_VM: ${{ secrets.MILO_GCP_VM }}
+          RUN_ID: ${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          REMOTE_TAR="/tmp/milo-update-${RUN_ID}.tar.gz"
+          REMOTE_SHA="/tmp/milo-update-${RUN_ID}.tar.gz.sha256"
+          REMOTE_SCRIPT="/tmp/milo-deploy-${RUN_ID}.sh"
+
+          gcloud compute scp --quiet --tunnel-through-iap \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            /tmp/milo-release-bundle/milo-update.tar.gz \
+            "${GCP_VM}:${REMOTE_TAR}"
+
+          gcloud compute scp --quiet --tunnel-through-iap \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            /tmp/milo-release-bundle/milo-update.tar.gz.sha256 \
+            "${GCP_VM}:${REMOTE_SHA}"
+
+          gcloud compute scp --quiet --tunnel-through-iap \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            /tmp/milo-release-bundle/deploy-release.sh \
+            "${GCP_VM}:${REMOTE_SCRIPT}"
+
+          gcloud compute ssh --quiet --tunnel-through-iap \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            "$GCP_VM" \
+            --command="sudo bash -euo pipefail -c 'trap \"rm -f ${REMOTE_TAR} ${REMOTE_SHA} ${REMOTE_SCRIPT}\" EXIT; chmod +x ${REMOTE_SCRIPT}; ${REMOTE_SCRIPT} ${REMOTE_TAR} ${REMOTE_SHA} ${COMMIT_SHA}'"

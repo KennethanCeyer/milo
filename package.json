@@ -10,6 +10,7 @@
   "scripts": {
     "build:server": "mkdir -p server/dist && UP_PATH=server/src:../uplift/src up build -O3 -o server/dist/milo-server server/src/main.up",
     "test:server": "UP_PATH=server/src:../uplift/src up test --coverage --no-cache server/tests/milo_server_test.up",
+    "test:infra": "bash infra/gcp/test-deploy-release.sh",
     "lint:server": "up lint server/src/ server/tests/",
     "build": "npm run build:server && npm run build --workspace=daemon && npm run build --workspace=mcp-bridge && npm run build --workspace=mobile",
     "pair:iphone": "node daemon/dist/cli/pair-qr.js",

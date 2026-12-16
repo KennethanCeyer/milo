@@ -170,6 +170,26 @@ EOF
 
 `blue-green-reload.sh` starts the standby systemd slot, polls `http://127.0.0.1:<next>/internal/health` until ready, atomically rewrites `/etc/nginx/conf.d/agy-upstream.inc`, runs `nginx -t && systemctl reload nginx`, waits 2 seconds for in-flight requests to drain, and stops the previous slot.
 
+### Automated Blue-Green CD (GitHub Actions + GCP Workload Identity Federation)
+
+To close the continuous self-improvement loop without relaxing VM sandbox boundaries or storing static GCP JSON keys, `.github/workflows/ci.yml` includes a guarded `deploy-gcp` job that executes **only** after `test-and-audit` passes completely on `main`:
+
+1. `test-and-audit` compiles `server`, `daemon`, `mcp-bridge`, `mobile`, and `website`, runs all unit/coverage/infra-rollback tests, and packages a SHA-256 verified `milo-release-bundle` artifact on `ubuntu-24.04`.
+2. `deploy-gcp` activates only when the repository variable `MILO_CD_ENABLED` is `true`. It authenticates to GCP via keyless OIDC (**Workload Identity Federation**, restricted to `refs/heads/main`), uploads the bundle over **IAP** (`gcloud compute scp --tunnel-through-iap`), and runs `infra/gcp/deploy-release.sh`.
+3. `deploy-release.sh` verifies the SHA-256 checksum, acquires a deploy lock (`flock`), snapshots current live artifacts, atomically replaces `milo-server`, `daemon/dist`, and `mobile-dist`, and runs `blue-green-reload.sh`. If the standby slot fails `/internal/health`, all artifacts are automatically rolled back while the previous live slot continues serving traffic with zero downtime. On success, `/opt/antigravity-remote/mobile-good` is refreshed to the newly verified UI bundle.
+
+Bootstrap GCP WIF, least-privilege IAP/OS Login IAM roles, and masked GitHub Actions secrets in one command from your authenticated workstation:
+
+```bash
+./infra/gcp/setup-wif-cd.sh \
+  --project "$PROJECT_ID" \
+  --zone "$ZONE" \
+  --vm milo-daemon \
+  --repo "<owner>/<repo>"
+```
+
+All target GCP identifiers (`MILO_GCP_WIF_PROVIDER`, `MILO_GCP_SERVICE_ACCOUNT`, `MILO_GCP_PROJECT`, `MILO_GCP_ZONE`, `MILO_GCP_VM`) are stored as GitHub Secrets so they remain masked in Actions logs even on a public repository. Pass `--dry-run` to preview every `gcloud` and `gh` command first.
+
 ## 6. Deploy the iPhone Profile Over USB
 
 `milo-iphone.mobileconfig` bundles three iOS payloads: the private Root CA certificate, the iPhone's `.p12` mTLS client identity, and a full-screen Home Screen Web Clip whose URL carries the device-only pairing fragment (`https://<server-ip>:8443/#pair=<unlockKey>`). URL fragments are never sent over HTTP; the app stores the key in `localStorage` on first launch and scrubs `#pair=...` from the address bar.

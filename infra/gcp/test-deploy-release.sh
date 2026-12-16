@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Automated test suite for infra/gcp shell scripts and deploy-release.sh rollback guarantees.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "=== 1. Bash syntax check for all infra/gcp/*.sh scripts ==="
+for f in "${SCRIPT_DIR}"/*.sh; do
+  bash -n "$f"
+  echo "  OK syntax: $(basename "$f")"
+done
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/milo-deploy-release-test.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+OPT_DIR="${TMP_ROOT}/opt"
+STATIC_DIR="${TMP_ROOT}/mobile-dist"
+FALLBACK_DIR="${OPT_DIR}/mobile-good"
+
+make_release_bundle() {
+  local version="$1"
+  local out_tar="$2"
+  local include_mobile="${3:-1}"
+  local src="${TMP_ROOT}/bundle-${version}"
+  rm -rf "$src"
+  mkdir -p "${src}/server/dist" "${src}/daemon/dist" "${src}/mobile/dist" "${src}/infra/gcp"
+  printf '#!/bin/sh\necho "milo-server %s"\n' "$version" > "${src}/server/dist/milo-server"
+  chmod +x "${src}/server/dist/milo-server"
+  printf 'export const VERSION = "%s";\n' "$version" > "${src}/daemon/dist/index.js"
+  if [ "$include_mobile" = "1" ]; then
+    printf '<!doctype html><title>milo %s</title>\n' "$version" > "${src}/mobile/dist/index.html"
+  fi
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${src}/infra/gcp/blue-green-reload.sh"
+  tar -czf "$out_tar" -C "$src" .
+  sha256sum "$out_tar" > "${out_tar}.sha256"
+}
+
+assert_contains() {
+  local file="$1"
+  local expected="$2"
+  if ! grep -qF "$expected" "$file"; then
+    echo "ASSERTION FAILED: expected '${expected}' in ${file}" >&2
+    cat "$file" >&2
+    exit 1
+  fi
+}
+
+echo "=== 2. Happy path deploy + SHA-256 verification + mobile-good update ==="
+V1_TAR="${TMP_ROOT}/v1.tar.gz"
+make_release_bundle "v1.0.0" "$V1_TAR"
+
+RELOAD_OK="${TMP_ROOT}/reload-ok.sh"
+cat > "$RELOAD_OK" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "mock reload ok"
+EOF
+chmod +x "$RELOAD_OK"
+
+MILO_OPT_DIR="$OPT_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_RELOAD_CMD="$RELOAD_OK" \
+MILO_SKIP_CHOWN=1 \
+  bash "${SCRIPT_DIR}/deploy-release.sh" "$V1_TAR" "${V1_TAR}.sha256" "abc1234"
+
+assert_contains "${OPT_DIR}/server/dist/milo-server" "milo-server v1.0.0"
+assert_contains "${OPT_DIR}/daemon/dist/index.js" "v1.0.0"
+assert_contains "${STATIC_DIR}/index.html" "milo v1.0.0"
+assert_contains "${FALLBACK_DIR}/index.html" "milo v1.0.0"
+assert_contains "${OPT_DIR}/.last-release" "commit=abc1234"
+echo "  PASS happy path"
+
+echo "=== 3. Rejects SHA-256 mismatch before mutating live state ==="
+V2_TAR="${TMP_ROOT}/v2.tar.gz"
+make_release_bundle "v2.0.0" "$V2_TAR"
+BAD_SHA="${TMP_ROOT}/bad.sha256"
+echo "0000000000000000000000000000000000000000000000000000000000000000  v2.tar.gz" > "$BAD_SHA"
+
+if MILO_OPT_DIR="$OPT_DIR" \
+   MILO_STATIC_DIR="$STATIC_DIR" \
+   MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+   MILO_RELOAD_CMD="$RELOAD_OK" \
+   MILO_SKIP_CHOWN=1 \
+   bash "${SCRIPT_DIR}/deploy-release.sh" "$V2_TAR" "$BAD_SHA" "badsha" >/dev/null 2>&1; then
+  echo "ASSERTION FAILED: expected SHA-256 mismatch to fail" >&2
+  exit 1
+fi
+assert_contains "${STATIC_DIR}/index.html" "milo v1.0.0"
+echo "  PASS checksum guard"
+
+echo "=== 4. Rejects incomplete archive missing mobile/dist/index.html ==="
+BROKEN_TAR="${TMP_ROOT}/broken.tar.gz"
+make_release_bundle "v2-broken" "$BROKEN_TAR" 0
+
+if MILO_OPT_DIR="$OPT_DIR" \
+   MILO_STATIC_DIR="$STATIC_DIR" \
+   MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+   MILO_RELOAD_CMD="$RELOAD_OK" \
+   MILO_SKIP_CHOWN=1 \
+   bash "${SCRIPT_DIR}/deploy-release.sh" "$BROKEN_TAR" "${BROKEN_TAR}.sha256" "broken" >/dev/null 2>&1; then
+  echo "ASSERTION FAILED: expected incomplete archive to fail" >&2
+  exit 1
+fi
+assert_contains "${STATIC_DIR}/index.html" "milo v1.0.0"
+echo "  PASS bundle validation guard"
+
+echo "=== 5. Automatically rolls back all artifacts when Blue-Green reload fails ==="
+RELOAD_FAIL="${TMP_ROOT}/reload-fail.sh"
+cat > "$RELOAD_FAIL" <<'EOF'
+#!/usr/bin/env bash
+echo "simulated standby slot health failure" >&2
+exit 1
+EOF
+chmod +x "$RELOAD_FAIL"
+
+if MILO_OPT_DIR="$OPT_DIR" \
+   MILO_STATIC_DIR="$STATIC_DIR" \
+   MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+   MILO_RELOAD_CMD="$RELOAD_FAIL" \
+   MILO_SKIP_CHOWN=1 \
+   bash "${SCRIPT_DIR}/deploy-release.sh" "$V2_TAR" "${V2_TAR}.sha256" "v2fail" >/dev/null 2>&1; then
+  echo "ASSERTION FAILED: expected failed reload to return non-zero" >&2
+  exit 1
+fi
+
+assert_contains "${OPT_DIR}/server/dist/milo-server" "milo-server v1.0.0"
+assert_contains "${OPT_DIR}/daemon/dist/index.js" "v1.0.0"
+assert_contains "${STATIC_DIR}/index.html" "milo v1.0.0"
+assert_contains "${FALLBACK_DIR}/index.html" "milo v1.0.0"
+echo "  PASS automatic rollback"
+
+echo "=== 6. setup-wif-cd.sh --dry-run smoke test ==="
+DRY_OUT="$(bash "${SCRIPT_DIR}/setup-wif-cd.sh" \
+  --project "demo-project" \
+  --zone "us-west1-b" \
+  --vm "milo-vm" \
+  --repo "example/milo" \
+  --dry-run)"
+echo "$DRY_OUT" | grep -q "workload-identity-pools"
+echo "$DRY_OUT" | grep -q "roles/iap.tunnelResourceAccessor"
+echo "$DRY_OUT" | grep -q "roles/compute.osAdminLogin"
+echo "$DRY_OUT" | grep -q "MILO_GCP_WIF_PROVIDER"
+echo "$DRY_OUT" | grep -q "MILO_CD_ENABLED"
+echo "  PASS setup-wif-cd.sh dry-run"
+
+echo "All infra/gcp deploy & rollback tests passed!"
