@@ -1,4 +1,35 @@
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type ExecutionTarget = 'local' | 'federated';
+export type HostOs = 'windows' | 'macos' | 'linux' | 'cloud';
+export type FederationPeerStatus = 'online' | 'idle' | 'offline';
+
+export interface FederationNodeInfo {
+  peerId: string;
+  hostName: string;
+  hostOs: HostOs;
+  executionTarget: ExecutionTarget;
+  status: FederationPeerStatus;
+  activeTasks: number;
+  queuedTasks: number;
+  arch?: string | null;
+  agents?: string[];
+  lastSeenAt: string;
+  isLocal?: boolean;
+}
+
+export interface FederationSummary {
+  localHost: {
+    hostName: string;
+    hostOs: HostOs;
+    peerId: string;
+  };
+  nodes: FederationNodeInfo[];
+  connectedPeers: number;
+  activeFederatedTasks: number;
+  queuedFederatedTasks: number;
+  activeLocalTasks: number;
+  queuedLocalTasks: number;
+}
 
 export interface ProjectRecord {
   id: string;
@@ -18,6 +49,11 @@ export interface SessionRecord {
   taskCount: number;
   runningCount: number;
   queuedCount: number;
+  executionTarget?: ExecutionTarget;
+  hostName?: string;
+  hostOs?: HostOs;
+  peerId?: string | null;
+  federatedActiveCount?: number;
 }
 
 export interface TwoFactorStatus {
@@ -80,6 +116,10 @@ export interface TaskRecord {
   attachments?: { name: string; path: string; mime: string; size: number }[];
   clientCn: string;
   clientRequestId?: string | null;
+  executionTarget?: ExecutionTarget;
+  hostName?: string;
+  hostOs?: HostOs;
+  peerId?: string | null;
   retryCount?: number;
   maxRetries?: number;
   nextRetryAt?: string | null;
@@ -267,6 +307,7 @@ export interface DaemonStatusResponse {
   providers?: import('../utils/formatError').AgentProviderInfo[];
   twoFactor?: TwoFactorStatus;
   concurrency?: ConcurrencySettings;
+  federation?: FederationSummary;
   activeTaskId: string | null;
   activeTaskIds?: string[];
   pendingHostActions?: number;
@@ -876,9 +917,13 @@ export class DaemonApiClient {
     return this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
   }
 
-  listQueue(sessionId?: string): Promise<{ tasks: TaskRecord[]; activeTaskId: string | null; activeTaskIds?: string[]; vault: VaultStatus }> {
+  listQueue(sessionId?: string): Promise<{ tasks: TaskRecord[]; activeTaskId: string | null; activeTaskIds?: string[]; federation?: FederationSummary; vault: VaultStatus }> {
     const q = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
     return this.request(`/api/queue${q}`);
+  }
+
+  getFederation(): Promise<{ federation: FederationSummary }> {
+    return this.request('/api/federation');
   }
 
   getTaskDetail(taskId: string): Promise<{ task: TaskDetail }> {
@@ -1057,11 +1102,13 @@ export class DaemonApiClient {
       jobWatches?: JobWatchSnapshot[];
       vault: VaultStatus;
       concurrency?: ConcurrencySettings;
+      federation?: FederationSummary;
       activeTaskId: string | null;
       activeTaskIds?: string[];
     }) => void;
     onQueueUpdated?: (data: { tasks: TaskRecord[] }) => void;
     onSessionsUpdated?: (data: { projects: ProjectRecord[]; sessions: SessionRecord[] }) => void;
+    onFederationUpdated?: (data: { federation: FederationSummary }) => void;
     onHostActionsUpdated?: (data: { actions: HostActionRecord[]; pendingCount: number }) => void;
     onJobWatchesUpdated?: (data: { watches: JobWatchSnapshot[]; activeCount: number }) => void;
     onSettingsUpdated?: (data: { concurrency?: ConcurrencySettings }) => void;
@@ -1133,6 +1180,10 @@ export class DaemonApiClient {
       es.addEventListener('sessions_updated', (e) => {
         if (disposed || currentEs !== es) return;
         handlers.onSessionsUpdated?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('federation_updated', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onFederationUpdated?.(JSON.parse((e as MessageEvent).data));
       });
       es.addEventListener('host_actions_updated', (e) => {
         if (disposed || currentEs !== es) return;

@@ -56,7 +56,7 @@ Milo connects **iOS**, **macOS**, **Windows**, and **Linux** around one encrypte
 | **Nodes and Roles** | **iOS**: mobile controller, QR pairing, rich push alerts. **Linux**: cloud relay hub, SQLite WAL queue, headless CI. **macOS**: Apple Silicon builds, Xcode and USB iPhone patching. **Windows**: native desktop builds, WSL2, and Playwright E2E. |
 | **Transport** | Outbound TLS 1.3 mTLS and WebSocket / SSE tunnels through the Uplift edge server (`:8443`) and Cloudflare Tunnel; no inbound home firewall ports required. |
 | **Auth and Encryption** | Offline Root CA (`ca.key` stays off the server), SHA-256 certificate fingerprint binding, AES-256-GCM RAM vault with HKDF-SHA256 wrapped keys, optional RFC 6238 TOTP 2FA, and zero-`.p12` Passkey device tokens. |
-| **Task Routing** | SQLite WAL queue on the relay hub (`POST /api/queue`, `POST /mcp`) running up to 7 parallel sessions by default (adjustable 1 to 16) while preserving strict sequential turn order inside each session. |
+| **Task Routing** | SQLite WAL queue on the relay hub (`POST /api/queue`, `POST /mcp`) running up to 7 parallel sessions by default (adjustable 1 to 16) while preserving strict sequential turn order inside each session. Tasks and sessions track `executionTarget` (`local` vs `federated`), `hostName`, `hostOs` (`windows`, `macos`, `linux`, `cloud`), and `peerId`, surfaced live across the home view, session header, queue banner, queue cards, and turn headers via SSE (`federation_updated`). |
 | **Media and Artifacts** | Sandboxed workspace file explorer with HTTP `206 Partial Content` streaming, Klei `.tex` (KTEX) to PNG decoding, and final-response push attachments (image, audio, video). |
 | **Pairing and Failover** | Any federated desktop node can issue one-time encrypted QR pairing (`npm run pair:iphone`); Blue-Green slots (`9001` / `9002`) handle zero-downtime reloads while queued runs survive disconnects. |
 
@@ -137,11 +137,11 @@ See the [iPhone Native App Install Guide](./docs/iphone-install.md) for Develope
 
 ## MCP Tools
 
-The daemon exposes 15 tools at `POST /mcp` (protocol `2025-03-26`) and via `mcp-bridge/`:
+The daemon exposes 17 tools at `POST /mcp` (protocol `2025-03-26`) and via `mcp-bridge/`:
 
 | Tool | Purpose |
 | --- | --- |
-| `agent_enqueue_task` | Enqueue a prompt and unlock the RAM vault with `X-Client-Unlock-Key`. |
+| `agent_enqueue_task` | Enqueue a prompt (with optional `executionTarget`, `hostName`, `hostOs`, `peerId`) and unlock the RAM vault with `X-Client-Unlock-Key`. |
 | `agent_list_queue` | List running, queued, and recent tasks. |
 | `agent_get_task` | Fetch events, thinking trace, tool calls, answer, and steerings. |
 | `agent_reorder_queue` | Reorder pending queued tasks. |
@@ -155,7 +155,9 @@ The daemon exposes 15 tools at `POST /mcp` (protocol `2025-03-26`) and via `mcp-
 | `project_add` | Idempotently register a workspace directory as a Milo project. |
 | `project_auto_sync` | Auto-discover Git repositories under `repos/` and register missing projects. |
 | `session_create` | Create a project-scoped session or a top-level General chat session. |
-| `daemon_status` | Report uptime, vault lock state, and queue depth. |
+| `federation_status` | Inspect connected federation nodes (Cloud VM, macOS, Windows, Linux) and active/queued delegated task counts. |
+| `federation_register_peer` | Register or heartbeat an external federated peer node with its OS, architecture, and agent list. |
+| `daemon_status` | Report uptime, vault lock state, federation summary, and queue depth. |
 
 ## Architecture
 

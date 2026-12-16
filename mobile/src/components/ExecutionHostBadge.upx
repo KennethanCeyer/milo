@@ -1,0 +1,57 @@
+import type { ExecutionTarget, HostOs } from '../api/client';
+import { hostOsIcon, hostOsLabel, resolveExecutionHost } from '../utils/executionHost';
+
+interface ExecutionHostBadgeProps {
+  executionTarget?: ExecutionTarget;
+  hostName?: string;
+  hostOs?: HostOs;
+  peerId?: string | null;
+  compact?: boolean;
+  emphasis?: 'default' | 'inverted';
+  testId?: string;
+}
+
+export func ExecutionHostBadge({
+  executionTarget,
+  hostName,
+  hostOs,
+  peerId,
+  compact = false,
+  emphasis = 'default',
+  testId = 'execution-host-badge'
+}: ExecutionHostBadgeProps) {
+  const host = resolveExecutionHost({ executionTarget, hostName, hostOs, peerId });
+  const osIcon = hostOsIcon(host.hostOs);
+  const osText = hostOsLabel(host.hostOs);
+  const cls = [
+    'exec-host-badge',
+    host.isFederated ? 'is-federated' : 'is-local',
+    compact ? 'is-compact' : '',
+    emphasis === 'inverted' ? 'is-inverted' : ''
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <span
+      className={cls}
+      data-testid={testId}
+      data-execution-target={host.executionTarget}
+      data-host-os={host.hostOs}
+      data-peer-id={host.peerId ?? ''}
+      title={`${host.isFederated ? 'Federated' : 'Local'} · ${host.hostName} (${osText})`}
+    >
+      <i className={`${osIcon} exec-host-os-icon`} aria-hidden="true" />
+      {host.isFederated ? (
+        compact ? (
+          <i className="ri-share-forward-line exec-host-relay-icon" aria-hidden="true" />
+        ) : (
+          <span className="exec-host-prefix">Federated ·</span>
+        )
+      ) : !compact ? (
+        <span className="exec-host-prefix">Local ·</span>
+      ) : null}
+      <span className="exec-host-name">{host.hostName}</span>
+    </span>
+  );
+}

@@ -707,7 +707,29 @@ test "milo uplift server 2fa repo and project auto-sync routes" {
         ["PATCH", "/api/job-watches/w1"],
         ["DELETE", "/api/job-watches/w1"],
         ["POST", "/api/projects/auto-sync"],
-        ["POST", "/api/repos/add"]
+        ["POST", "/api/repos/add"],
+        ["GET", "/api/providers"],
+        ["GET", "/api/usage"],
+        ["GET", "/api/push"],
+        ["PUT", "/api/push"],
+        ["DELETE", "/api/push"],
+        ["POST", "/api/queue/tsk_1/retry-now"],
+        ["PATCH", "/api/queue/tsk_1/host"],
+        ["POST", "/api/tasks/reorder"],
+        ["GET", "/api/federation"],
+        ["POST", "/api/federation/peers/heartbeat"],
+        ["DELETE", "/api/federation/peers/mac-studio"],
+        ["GET", "/api/host-actions"],
+        ["POST", "/api/host-actions"],
+        ["PATCH", "/api/host-actions/hst_1"],
+        ["DELETE", "/api/host-actions/hst_1"],
+        ["GET", "/api/jobs"],
+        ["GET", "/api/jobs/job_1"],
+        ["POST", "/api/jobs/job_1/stop"],
+        ["GET", "/api/job-watches"],
+        ["POST", "/api/job-watches/wat_1/check-now"],
+        ["PATCH", "/api/job-watches/wat_1"],
+        ["DELETE", "/api/job-watches/wat_1"]
     ]
     for i in range(len(routes)) {
         m = routes[i][0]
@@ -722,6 +744,151 @@ test "milo uplift server 2fa repo and project auto-sync routes" {
         assertEq(res.statusCode, 200)
     }
 
+    # Exercise plain JSON stub fallback without status pipe and proxy wire header builders
+    mock.stub("milo.upstream", "{\"federation\":true}")
+    plainReq = HttpRequest()
+    plainReq.method = "GET"
+    plainReq.path = "/api/federation"
+    plainReq.rawQuery = "refresh=1"
+    plainReq.headers = authHeaders
+    plainReq.valid = true
+    plainReq.complete = true
+    plainRes = app.handle(plainReq)
+    assertEq(plainRes.statusCode, 200)
+    assertTrue(plainRes.body.contains("federation"))
+
+    app.release()
+    mock.resetAll()
+}
+
+## Background TCP responder for health probe and in-process proxy coverage tests.
+## @param listenFd Bound blocking listener socket fd.
+## @returns 1 when all 3 test connections finish.
+func runProxyCoverageResponder(listenFd: int) -> int {
+    # 1) Health probe response
+    cfd1 = net.accept(listenFd)
+    if cfd1 >= 0 {
+        net.readFd(cfd1, 1024)
+        net.writeAllFd(cfd1, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        net.closeFd(cfd1)
+    }
+    # 2) In-process proxy non-empty response
+    cfd2 = net.accept(listenFd)
+    if cfd2 >= 0 {
+        net.readFd(cfd2, 4096)
+        net.writeAllFd(cfd2, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        net.closeFd(cfd2)
+    }
+    # 3) In-process proxy empty response (EOF immediately)
+    cfd3 = net.accept(listenFd)
+    if cfd3 >= 0 {
+        net.readFd(cfd3, 4096)
+        net.closeFd(cfd3)
+    }
+    net.closeFd(listenFd)
+    return 1
+}
+
+test "milo proxy wire builder and unavailable upstream coverage" {
+    mock.resetAll()
+    assertFalse(probeMiloUpstreamHealth("127.0.0.1", 0))
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "s-wire"
+    cfg.upstreamHost = "127.0.0.1"
+    cfg.upstreamPort = 1
+    app = buildMiloApp(cfg)
+
+    h = Map<str, str>()
+    h["x-proxy-secret"] = "s-wire"
+    h["x-client-cert-verify"] = "SUCCESS"
+    h["x-client-cert-fingerprint"] = "FEEDFACE"
+    h["x-client-cert-cn"] = "win-pc"
+    h["x-client-cert-pem"] = "PEMDATA"
+    h["x-client-unlock-key"] = "uk-1"
+    h["authorization"] = "Bearer tok"
+    h["origin"] = "https://milo.uplang.dev"
+    h["sec-fetch-site"] = "same-origin"
+    h["x-forwarded-host"] = "milo.uplang.dev"
+    h["x-forwarded-proto"] = "https"
+    h["x-milo-2fa-token"] = "tfa-tok"
+    h["x-milo-2fa-code"] = "654321"
+    h["cookie"] = "a=b"
+    h["content-type"] = "application/json"
+    h["accept"] = "text/event-stream"
+    h["range"] = "bytes=0-10"
+    h["if-none-match"] = "\"etag\""
+    h["last-event-id"] = "42"
+    h["x-idempotency-key"] = "idem-1"
+
+    req = HttpRequest()
+    req.method = "POST"
+    req.path = "/api/federation/peers/heartbeat"
+    req.rawQuery = "v=1"
+    req.headers = h
+    req.body = "{\"peerId\":\"win-pc\"}"
+    req.valid = true
+    req.complete = true
+
+    cfgMap = Map<str, str>()
+    cfgMap["upstreamHost"] = "127.0.0.1"
+    cfgMap["upstreamPort"] = "1"
+    cfgMap["proxySecret"] = "s-wire"
+    c = Context(req, HttpResponse(), -1, 0, cfgMap)
+    c.setLocal("auth.mode", "mtls")
+    c.setLocal("auth.fingerprint", "FEEDFACE")
+    c.setLocal("auth.cn", "win-pc")
+    c.setLocal("auth.unlockKey", "uk-1")
+    wire = buildUpstreamWireRequest(c)
+    assertTrue(wire.contains("X-Client-Cert-Pem: PEMDATA"))
+    assertTrue(wire.contains("X-Milo-2FA-Token: tfa-tok"))
+    assertTrue(wire.contains("X-Milo-2FA-Code: 654321"))
+    assertTrue(wire.contains("Range: bytes=0-10"))
+    assertTrue(wire.contains("If-None-Match: \"etag\""))
+    assertTrue(wire.contains("Last-Event-ID: 42"))
+    assertTrue(wire.contains("X-Idempotency-Key: idem-1"))
+    assertTrue(wire.contains("Content-Length: 19"))
+
+    # Unreachable upstream port returns 502 cleanly
+    res502 = app.handle(req)
+    assertEq(res502.statusCode, 502)
+
+    # Real TCP upstream for probeMiloUpstreamHealth (200 OK) and in-process forwardToMiloDaemon (empty + non-empty)
+    lfd = net.listenBlocking("127.0.0.1", 0, 8)
+    upPort = net.port(lfd)
+    assertTrue(upPort > 0)
+
+    responder = up runProxyCoverageResponder(lfd)
+
+    time.sleepMs(10)
+    assertTrue(probeMiloUpstreamHealth("127.0.0.1", upPort))
+
+    cfgLive = MiloServerConfig("127.0.0.1", 0, 1)
+    cfgLive.trustedProxySecret = "s-wire"
+    cfgLive.upstreamHost = "127.0.0.1"
+    cfgLive.upstreamPort = upPort
+    appLive = buildMiloApp(cfgLive)
+
+    reqOk = HttpRequest()
+    reqOk.method = "GET"
+    reqOk.path = "/api/federation"
+    reqOk.headers = h
+    reqOk.valid = true
+    reqOk.complete = true
+    resOk = appLive.handle(reqOk)
+    assertEq(resOk.statusCode, 200)
+
+    reqEmpty = HttpRequest()
+    reqEmpty.method = "GET"
+    reqEmpty.path = "/api/federation"
+    reqEmpty.headers = h
+    reqEmpty.valid = true
+    reqEmpty.complete = true
+    resEmpty = appLive.handle(reqEmpty)
+    assertEq(resEmpty.statusCode, 502)
+
+    assertEq(down responder, 1)
+    appLive.release()
     app.release()
     mock.resetAll()
 }

@@ -4,6 +4,7 @@ This guide walks through every core workflow in **Milo**, from starting project-
 
 > [!NOTE]
 > **Key capabilities covered in this guide**
+> - **Federation node summary and OS execution badges**: See at a glance whether sessions and queued tasks execute locally on the **Cloud VM** or are delegated to a federated **macOS**, **Windows**, or **Linux** machine, with native OS icons across the home view, session header, inline queue banner, queue sheet, and turn headers.
 > - **Top-level General Chat and smart home ordering**: Start standalone sessions at the top of the home view without creating a project. Projects with active sessions stay prioritized on top, while projects without sessions stay collapsed at the bottom by default.
 > - **Auto-scrolled project picker**: Tapping `+` on any project or creating a new project inside the sheet automatically selects it and scrolls the option list straight into view.
 > - **Token usage and estimated API cost dashboard**: Inspect total tokens, estimated API-key billing, share donut chart, and individually expandable breakdowns by model, project, or session.
@@ -14,7 +15,7 @@ This guide walks through every core workflow in **Milo**, from starting project-
 
 ## Table of Contents
 
-1. [Step 1: Home View, Top-Level General Chat, and Collapsible Empty Projects](#step-1-home-view-top-level-general-chat-and-collapsible-empty-projects)
+1. [Step 1: Home View, Federation Summary Bar, General Chat, and Collapsible Empty Projects](#step-1-home-view-federation-summary-bar-general-chat-and-collapsible-empty-projects)
 2. [Step 2: New Session Sheet and Auto-Scrolled Project Picker](#step-2-new-session-sheet-and-auto-scrolled-project-picker)
 3. [Step 3: Chat Stream, Think Trace, Effort Slider, and Inline Queue Controls](#step-3-chat-stream-think-trace-effort-slider-and-inline-queue-controls)
 4. [Step 4: Sandboxed File Explorer, Code Editor, and Host Actions](#step-4-sandboxed-file-explorer-code-editor-and-host-actions)
@@ -23,20 +24,21 @@ This guide walks through every core workflow in **Milo**, from starting project-
 7. [Step 7: 2FA Verification Gate and Lost-Device Recovery](#step-7-2fa-verification-gate-and-lost-device-recovery)
 8. [Step 8: Local MCP Repository Cloning and Project Auto-Sync](#step-8-local-mcp-repository-cloning-and-project-auto-sync)
 9. [Step 9: Token Usage, Estimated API Cost, Share Chart, and Expandable Breakdown](#step-9-token-usage-estimated-api-cost-share-chart-and-expandable-breakdown)
-10. [Frequently Asked Questions](#frequently-asked-questions)
+10. [Step 10: Federation Execution Targets and OS Indicators](#step-10-federation-execution-targets-and-os-indicators)
+11. [Frequently Asked Questions](#frequently-asked-questions)
 
 ---
 
-## Step 1: Home View, Top-Level General Chat, and Collapsible Empty Projects
+## Step 1: Home View, Federation Summary Bar, General Chat, and Collapsible Empty Projects
 
-Opening Milo lands on the **Sessions** home screen. Top-level **General (No project)** chats sit at the very top, followed immediately by **projects that have existing sessions** sorted by recent activity. Any **projects without sessions** are grouped at the bottom and collapsed by default so large workspaces stay uncluttered.
+Opening Milo lands on the **Sessions** home screen. A compact **Federation Summary Bar** at the top shows your local **Cloud VM** and any connected federated **macOS**, **Windows**, or **Linux** nodes along with live delegated task counts. Beneath it, **General (No project)** chats sit above **projects that have existing sessions** sorted by recent activity, while **projects without sessions** stay collapsed at the bottom by default.
 
-![Step 1: Milo Home view showing top-level General sessions, active projects first, collapsed empty projects group, and usage dashboard button](./images/guide-01-home-general.png)
+![Step 1: Milo Home view showing federation node summary bar, top-level General sessions, federated session rows with OS badges, and collapsed empty projects group](./images/guide-01-home-general.png)
 
-1. **Top-Level General Sessions (No Project)**: Start standalone conversations anchored at the workspace root (`/`) without creating or selecting a project. Ideal for quick questions, release planning, or cross-repository reviews. Tap `+` on the right to start a General chat immediately.
-2. **Active Projects Prioritized First**: Projects with active or past sessions appear directly beneath General, sorted by most recent update so ongoing work stays one tap away.
-3. **Collapsible Empty Projects Group (Collapsed by Default)**: Projects with zero sessions are collected under `Projects without sessions` at the bottom and collapsed by default. Expand the section whenever you want to launch a first session in an idle project or clean up unused entries.
-4. **Token Usage and Settings Header Actions**: Tap the pie chart icon to open the Token Usage and Estimated Cost dashboard, or tap the top-right settings icon to manage models, reasoning effort, parallel sessions, vault lock, and optional 2FA.
+1. **Live Federation Node Summary Bar**: Displays every connected node (`Cloud VM`, `Mac Studio`, `Windows PC`, `Linux GPU`) with its OS icon, online/idle/offline indicator, and active or queued delegated task counts. On narrow mobile screens, node pills scroll horizontally on a single line without wrapping.
+2. **Top-Level General Sessions (No Project)**: Start standalone conversations anchored at the workspace root (`/`) without creating or selecting a project. Each session row displays a compact execution host badge showing whether it runs locally on the Cloud VM or on a federated peer.
+3. **Federated Session Rows with OS Icons**: Projects with active or federated sessions are prioritized directly below General with single-line OS badges (`Apple`, `Windows`, `Ubuntu`, `Cloud`) indicating where each session runs.
+4. **Collapsible Empty Projects Group (Collapsed by Default)**: Projects with zero sessions are collected under `Projects without sessions` at the bottom and collapsed by default. Expand the section whenever you want to launch a first session in an idle project or clean up unused entries.
 
 ---
 
@@ -163,6 +165,24 @@ Tap the **pie chart icon** in the top bar (or open **Settings -> View Token Usag
 2. **Share Donut Chart and Interactive Legend**: Switch between `Model`, `Project`, and `Session` dimensions and toggle `Tokens` vs `Cost` share in a flat SVG donut chart. Tapping any legend row expands its matching card below.
 3. **Expand All or Collapse All**: Reveal detailed metrics for every item simultaneously or collapse back to a compact overview.
 4. **Per-Item Collapsible Detail View**: Expand any model, project, or session row to inspect `Input`, `Output`, `Thinking`, and `Cached` tokens, turn counts, share percentages, and applied per-1M pricing (`$in/$out per 1M`). Deleting a project or session later preserves historical usage totals cleanly.
+
+---
+
+## Step 10: Federation Execution Targets and OS Indicators
+
+When Milo runs tasks across both the local Cloud VM and federated workstations (**macOS**, **Windows**, or remote **Linux**), every surface clearly distinguishes where work executes using flat monochrome badges and native OS icons.
+
+![Step 10: Federation execution host badges and OS icons across the queue sheet, running task card, and queued task list](./images/guide-10-federation-hosts.png)
+
+1. **Connected Nodes and Delegated Load**: Both the **Sessions** home screen and the **Queue** sheet display the live Federation Summary Bar (`online` node ratio, active/queued delegated task count, and per-node status pills).
+2. **Active Federated Execution Badge**: Tasks running on an external node display an inverted monochrome badge (`Federated · Mac Studio`, `Federated · Windows PC`, `Federated · Linux GPU`) paired with the target OS icon (`Apple`, `Windows`, `Ubuntu`, or `Cloud`). Local jobs default cleanly to `Local · Cloud VM`.
+3. **Per-Task Queued OS & Node Badges**: Every queued card, completed history item, turn response header, live session header, and inline queue banner displays its non-wrapping execution host badge so you can reorder or steer work with full awareness of the target machine.
+
+### Execution Host API and MCP Controls
+
+- **Inspect connected nodes**: `GET /api/federation` (or MCP tool `federation_status`) returns the local Cloud VM node, connected federated peers, and active/queued counts.
+- **Heartbeat a federated peer**: `POST /api/federation/peers/heartbeat` (or MCP tool `federation_register_peer`) registers or refreshes a peer with `peerId`, `hostName`, `hostOs` (`windows` | `macos` | `linux` | `cloud`), `status`, `arch`, and `agents`.
+- **Delegate or reassign a task host**: Pass `executionTarget: "federated"`, `hostName`, `hostOs`, and `peerId` to `POST /api/queue`, `POST /api/sessions`, or MCP `agent_enqueue_task`, or update an existing task live via `PATCH /api/queue/:id/host`. Changes broadcast immediately over SSE (`federation_updated`, `queue_updated`, `sessions_updated`).
 
 ---
 

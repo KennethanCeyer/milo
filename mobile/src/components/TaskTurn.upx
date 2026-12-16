@@ -1,10 +1,11 @@
 import { WorkspaceImage } from './Attachments';
 import { memo, useMemo, useState } from 'react';
 import type { TaskRecord, TaskEventRecord } from '../api/client';
-import { effortLabel, isCodex, modelLabel } from '../utils/formatError';
+import { detectProvider, effortLabel, modelLabel, providerIcon, providerLabel } from '../utils/formatError';
 import { formatDuration } from '../utils/fileLinks';
 import { summarizeEvents } from '../utils/taskStream';
 import { ErrorCard } from './ErrorCard';
+import { ExecutionHostBadge } from './ExecutionHostBadge';
 import { RichMessage } from './RichMessage';
 import { ThinkFoldView } from './ThinkFoldView';
 
@@ -62,7 +63,7 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
   const retryInSec = retryWaiting && task.nextRetryAt
     ? Math.max(0.0, Math.round((Date.parse(task.nextRetryAt) - Date.now()) / 1000.0))
     : 0.0;
-  const codex = isCodex(task.model);
+  const provider = detectProvider(task.model);
   const emptyCompleted = task.status === 'completed' && !content.trim() && events !== undefined;
   const isAlertCheckIn = checkIn !== null && (
     checkIn.reason === 'process_failed' ||
@@ -113,16 +114,23 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
         </div>
       )}
       <div className="response-meta">
-        <i className={codex ? 'ri-openai-fill' : 'ri-gemini-fill'} aria-hidden="true" />
-        <strong>{codex ? 'Codex' : 'Antigravity'}</strong>
-        {task.model !== 'codex' && <span>{modelLabel(task.model)}</span>}
+        <i className={providerIcon(provider)} aria-hidden="true" />
+        <strong>{providerLabel(provider)}</strong>
+        {task.model !== provider && <span>{modelLabel(task.model)}</span>}
         {task.effort && <span>{effortLabel(task.effort)}</span>}
+        <ExecutionHostBadge
+          executionTarget={task.executionTarget}
+          hostName={task.hostName}
+          hostOs={task.hostOs}
+          peerId={task.peerId}
+          testId={`turn-host-${task.id}`}
+        />
         {task.status === 'completed' && !steps.length && task.startedAt && task.completedAt && (
           <span className="mono">{formatDuration((Date.parse(task.completedAt) - Date.parse(task.startedAt)) / 1000.0)}</span>
         )}
         {task.status === 'completed' && <span className="status-tag completed">Done</span>}
         {retryWaiting && <span className="status-tag retrying">Retrying {task.retryCount}/{task.maxRetries ?? 20}</span>}
-        {task.status === 'cancelled' && <span>Stopped</span>}
+        {task.status === 'cancelled' && <span className="status-tag">Stopped</span>}
         {task.status === 'failed' && <span className="status-tag failed">Failed</span>}
       </div>
       <ThinkFoldView task={task} events={events ?? empty} steps={steps} onOpenFile={onOpenFile} onToast={onToast} />

@@ -429,6 +429,30 @@ class MiloQueueRoutes {
     @post("/:id/retry-now")
     @apiSummary("Immediately retry a queued task waiting in backoff")
     func retryNow(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Updates the execution host (local Cloud VM or federated peer) on a task.
+    @patch("/:id/host")
+    @apiSummary("Update execution host metadata for a task")
+    func updateHost(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/federation` route group for connected federation nodes and heartbeats.
+@routeGroup("/federation", parent = MiloApiGroup, tag = "federation")
+class MiloFederationRoutes {
+    ## Lists local Cloud VM and connected federated peer nodes with active task counts.
+    @get("/")
+    @apiSummary("Inspect connected federation nodes and delegated task counts")
+    func status(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Registers or heartbeats a federated peer node.
+    @post("/peers/heartbeat")
+    @apiSummary("Register or heartbeat a federated peer node")
+    func heartbeat(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Removes a registered federation peer node.
+    @delete("/peers/:peerId")
+    @apiSummary("Remove a federation peer node")
+    func removePeer(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/tasks` route alias group for queued task priority reordering.

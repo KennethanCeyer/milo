@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import { StatusBadge } from 'wrapup';
 import { TapButton } from './TapButton';
-import type { ProjectRecord, SessionRecord } from '../api/client';
+import { ExecutionHostBadge } from './ExecutionHostBadge';
+import { FederationSummaryBar } from './FederationSummaryBar';
+import type { FederationSummary, ProjectRecord, SessionRecord, TaskRecord } from '../api/client';
 
 export const NO_PROJECT_SENTINEL = '__none__';
 export const CREATE_PROJECT_SENTINEL = '__create_project__';
@@ -9,6 +11,8 @@ export const CREATE_PROJECT_SENTINEL = '__create_project__';
 interface SessionsHomeViewProps {
   projects: ProjectRecord[];
   sessions: SessionRecord[];
+  federation?: FederationSummary | null;
+  tasks?: TaskRecord[];
   onOpenSession: (sessionId: string) => void;
   onNewSession: (projectId?: string) => void;
   onQuickGeneralSession?: () => Promise<void>;
@@ -31,16 +35,28 @@ func renderSessionRow(
       >
         <div className="session-row-top">
           <span className="session-row-title">{ses.title}</span>
-          {ses.runningCount > 0 ? (
-            <StatusBadge tone="running" label="Running" />
-          ) : ses.queuedCount > 0 ? (
-            <StatusBadge tone="neutral" label={`${ses.queuedCount} queued`} mono={true} />
-          ) : null}
+          <div className="session-row-badges">
+            {ses.runningCount > 0 ? (
+              <StatusBadge tone="running" label="Running" />
+            ) : ses.queuedCount > 0 ? (
+              <StatusBadge tone="neutral" label={`${ses.queuedCount} queued`} mono={true} />
+            ) : null}
+          </div>
         </div>
-        <span className="mono session-row-sub">
-          {ses.taskCount} {ses.taskCount === 1 ? 'turn' : 'turns'}
-          {activeCount > 0 ? ` · ${activeCount} active` : ''}
-        </span>
+        <div className="session-row-meta">
+          <ExecutionHostBadge
+            executionTarget={ses.executionTarget}
+            hostName={ses.hostName}
+            hostOs={ses.hostOs}
+            peerId={ses.peerId}
+            compact
+            testId={`session-host-${ses.id}`}
+          />
+          <span className="mono session-row-sub">
+            {ses.taskCount} {ses.taskCount === 1 ? 'turn' : 'turns'}
+            {activeCount > 0 ? ` · ${activeCount} active` : ''}
+          </span>
+        </div>
       </TapButton>
       <button
         type="button"
@@ -57,6 +73,8 @@ func renderSessionRow(
 export func SessionsHomeView({
   projects,
   sessions,
+  federation,
+  tasks,
   onOpenSession,
   onNewSession,
   onQuickGeneralSession,
@@ -144,6 +162,8 @@ export func SessionsHomeView({
 
   return (
     <div className="section-stack" data-testid="sessions-home">
+      <FederationSummaryBar federation={federation} tasks={tasks} />
+
       <section className="project-group general-group" data-testid="general-sessions-group">
         <div className="project-group-header">
           <div className="project-group-title-wrap">

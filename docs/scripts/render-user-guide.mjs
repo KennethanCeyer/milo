@@ -62,8 +62,8 @@ const fontFacesCss = [
   .filter(Boolean)
   .join('\n');
 
-async function auditDesign(page, label) {
-  const report = await page.evaluate(() => {
+async function auditDesign(page, label, checkNoWrap = false) {
+  const report = await page.evaluate((verifyNoWrap) => {
     const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
     const allEls = Array.from(document.querySelectorAll('*'));
     const shadows = [];
@@ -76,41 +76,55 @@ async function auditDesign(page, label) {
     const emojiMatch = text.match(/\p{Extended_Pictographic}/u);
     const hangulMatch = text.match(/[\uAC00-\uD7A3]/);
     const literalEntity = /&(amp|lt|gt|quot);/.exec(text);
-      const wrappedBadges = [];
-      const badgeSel = '.wu-status-tag, .status-tag, .action-pill, .nav-badge, .twofa-chip, .usage-filter-chip, .concurrency-status-pill, .empty-projects-count';
-      for (const el of document.querySelectorAll(badgeSel)) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) continue;
-        const st = getComputedStyle(el);
-        if (rect.height > 36 || st.whiteSpace !== 'nowrap') {
-          wrappedBadges.push(`${el.className}(${Math.round(rect.height)}px,${st.whiteSpace})`);
-        }
+    const wrappedBadges = [];
+    const badgeSel = [
+      '.exec-host-badge',
+      '.federation-node-pill',
+      '.federation-metric-chip',
+      '.wu-status-tag',
+      '.wu-status-badge',
+      '.status-tag',
+      '.action-pill',
+      '.effort-trigger-pill',
+      '.nav-badge',
+      '.twofa-chip',
+      '.usage-filter-chip',
+      '.concurrency-status-pill',
+      '.empty-projects-count'
+    ].join(', ');
+    for (const el of Array.from(document.querySelectorAll(badgeSel))) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      const st = window.getComputedStyle(el);
+      if (rect.height > 36 || st.whiteSpace !== 'nowrap' || (verifyNoWrap && st.flexShrink !== '0')) {
+        wrappedBadges.push(`${el.className}(${Math.round(rect.height)}px,${st.whiteSpace},shrink=${st.flexShrink})`);
       }
-      const stretchedToasts = [];
-      for (const el of document.querySelectorAll('.toast-bar, .wu-toast')) {
-        const rect = el.getBoundingClientRect();
-        if (rect.height > 52) {
-          stretchedToasts.push(`${el.className}(${Math.round(rect.height)}px)`);
-        }
+    }
+    const stretchedToasts = [];
+    for (const el of Array.from(document.querySelectorAll('.toast-bar, .wu-toast'))) {
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 52) {
+        stretchedToasts.push(`${el.className}(${Math.round(rect.height)}px)`);
       }
-      return {
-        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-        shadows,
-        emoji: emojiMatch ? emojiMatch[0] : null,
-        hangul: hangulMatch ? hangulMatch[0] : null,
-        literalEntity: literalEntity ? literalEntity[0] : null,
-        wrappedBadges,
-        stretchedToasts
-      };
-    });
-    assert.equal(report.overflow, false, `[${label}] Horizontal overflow detected`);
-    assert.equal(report.shadows.length, 0, `[${label}] Drop shadow violation: ${report.shadows.join(', ')}`);
-    assert.equal(report.emoji, null, `[${label}] Emoji violation: ${report.emoji}`);
-    assert.equal(report.hangul, null, `[${label}] Non-English Hangul violation: ${report.hangul}`);
-    assert.equal(report.literalEntity, null, `[${label}] Unescaped HTML entity violation: ${report.literalEntity}`);
-    assert.equal(report.wrappedBadges.length, 0, `[${label}] Badge wrapping violation: ${report.wrappedBadges.join(', ')}`);
-    assert.equal(report.stretchedToasts.length, 0, `[${label}] Stretched toast violation: ${report.stretchedToasts.join(', ')}`);
-  }
+    }
+    return {
+      overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      shadows,
+      emoji: emojiMatch ? emojiMatch[0] : null,
+      hangul: hangulMatch ? hangulMatch[0] : null,
+      literalEntity: literalEntity ? literalEntity[0] : null,
+      wrappedBadges,
+      stretchedToasts
+    };
+  }, checkNoWrap);
+  assert.equal(report.overflow, false, `[${label}] Horizontal overflow detected`);
+  assert.equal(report.shadows.length, 0, `[${label}] Drop shadow violation: ${report.shadows.join(', ')}`);
+  assert.equal(report.emoji, null, `[${label}] Emoji violation: ${report.emoji}`);
+  assert.equal(report.hangul, null, `[${label}] Non-English Hangul violation: ${report.hangul}`);
+  assert.equal(report.literalEntity, null, `[${label}] Unescaped HTML entity violation: ${report.literalEntity}`);
+  assert.equal(report.wrappedBadges.length, 0, `[${label}] Badge/pill wrapping violation: ${report.wrappedBadges.join(', ')}`);
+  assert.equal(report.stretchedToasts.length, 0, `[${label}] Stretched toast violation: ${report.stretchedToasts.join(', ')}`);
+}
 
 async function boxOf(page, selector, nth = 0) {
   const loc = page.locator(selector).nth(nth);
@@ -386,6 +400,74 @@ async function runMiloLiveCapture(browser) {
   ];
   db.createSession({ projectId: null, title: 'Architecture planning and release checklist' });
   const coreSes = db.createSession({ projectId: seededProjects[0].id, title: 'API routing and 2FA security audit' });
+  const macSes = db.createSession({
+    projectId: seededProjects[1].id,
+    title: 'iOS native build and signing',
+    executionTarget: 'federated',
+    hostName: 'Mac Studio',
+    hostOs: 'macos',
+    peerId: 'mac-studio'
+  });
+
+  db.upsertFederationPeer({
+    peerId: 'mac-studio',
+    hostName: 'Mac Studio',
+    hostOs: 'macos',
+    status: 'online',
+    arch: 'arm64',
+    agents: ['codex', 'claude']
+  });
+  db.upsertFederationPeer({
+    peerId: 'win-workstation',
+    hostName: 'Windows PC',
+    hostOs: 'windows',
+    status: 'online',
+    arch: 'x86_64',
+    agents: ['codex', 'opencode']
+  });
+  db.upsertFederationPeer({
+    peerId: 'linux-gpu',
+    hostName: 'Linux GPU',
+    hostOs: 'linux',
+    status: 'idle',
+    arch: 'x86_64',
+    agents: ['claude', 'aider']
+  });
+
+  const fedRunTask = db.createTask({
+    prompt: 'Sign iOS Capacitor build on Mac Studio',
+    model: 'codex:gpt-6.3-astra',
+    thinkingBudget: 4096,
+    clientCn: 'iphone-15',
+    sessionId: macSes.id,
+    executionTarget: 'federated',
+    hostName: 'Mac Studio',
+    hostOs: 'macos',
+    peerId: 'mac-studio'
+  });
+  db.updateTaskStatus(fedRunTask.id, 'running');
+  db.createTask({
+    prompt: 'Run Playwright visual regression on Windows PC',
+    model: 'claude:claude-sonnet-4-5',
+    thinkingBudget: 4096,
+    clientCn: 'iphone-15',
+    sessionId: macSes.id,
+    executionTarget: 'federated',
+    hostName: 'Windows PC',
+    hostOs: 'windows',
+    peerId: 'win-workstation'
+  });
+  db.createTask({
+    prompt: 'Verify Linux GPU CUDA benchmark',
+    model: 'gemini-4-neon',
+    thinkingBudget: 4096,
+    clientCn: 'iphone-15',
+    sessionId: macSes.id,
+    executionTarget: 'federated',
+    hostName: 'Linux GPU',
+    hostOs: 'linux',
+    peerId: 'linux-gpu'
+  });
 
   db.recordTokenUsage({
     sessionId: coreSes.id,
@@ -513,43 +595,113 @@ async function runMiloLiveCapture(browser) {
     // STEP 1: Home View with Top-Level General Chat, Active Projects First, Collapsed Empty Projects Group, Usage & Settings
     await page.goto(`${baseUrl}/#pair=${encodeURIComponent(unlockKey)}`, { waitUntil: 'networkidle' });
     await page.waitForSelector('[data-testid="general-sessions-group"]');
+    await page.waitForSelector('[data-testid="federation-summary-bar"]');
     await page.waitForSelector('[data-testid="toggle-empty-projects-btn"]');
     await page.waitForTimeout(250);
     const emptyExpandedInit = await page.getAttribute('[data-testid="toggle-empty-projects-btn"]', 'aria-expanded');
     assert.equal(emptyExpandedInit, 'false', 'Empty projects group must be collapsed by default');
-    await auditDesign(page, 'milo-home');
+    await auditDesign(page, 'milo-home-390-dark', true);
+
+    // Narrow 320px iPhone SE anti-wrapping & Light/Dark layout regression gate
+    await page.setViewportSize({ width: 320, height: 667 });
+    await page.waitForTimeout(150);
+    await auditDesign(page, 'milo-home-320-dark', true);
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await page.waitForTimeout(120);
+    await auditDesign(page, 'milo-home-320-light', true);
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(150);
+
     const shot1 = await page.screenshot();
     await renderAnnotatedShot(browser, {
       outPath: path.join(outDir, 'guide-01-home-general.png'),
-      kicker: 'STEP 01 / MILO HOME',
-      title: 'General Chat, Active Projects First, and Collapsed Empty Projects',
-      subtitle: 'Active projects stay on top while idle projects collapse at the bottom',
+      kicker: 'STEP 01 / MILO HOME AND FEDERATION',
+      title: 'Federation Node Bar, General Chat, and Active Projects First',
+      subtitle: 'See connected Cloud VM, macOS, Windows, and Linux nodes right at the top',
       screenshotBuf: shot1,
       shotWidth: 390,
       shotHeight: 844,
       callouts: [
         {
-          box: await boxOf(page, '[data-testid="general-sessions-group"]'),
-          title: 'Top-Level General Sessions (No Project)',
-          desc: 'Start standalone chats across your entire workspace at the top of the home view without creating or selecting a project.'
+          box: await boxOf(page, '[data-testid="federation-summary-bar"]'),
+          title: 'Live Federation Node Summary Bar',
+          desc: 'Shows connected Cloud VM and external macOS, Windows, and Linux peers with live OS icons and active delegated task counts.'
         },
         {
-          box: await boxOf(page, `[data-testid="project-group-${seededProjects[0].id}"]`),
-          title: 'Active Projects Prioritized First',
-          desc: 'Projects with existing sessions are sorted by recent activity directly below General so active work is always one tap away.'
+          box: await boxOf(page, '[data-testid="general-sessions-group"]'),
+          title: 'Top-Level General Sessions (No Project)',
+          desc: 'Start standalone chats across your workspace without creating a project; each row shows its Cloud VM or federated execution host.'
+        },
+        {
+          box: await boxOf(page, `[data-testid="project-group-${seededProjects[1].id}"]`),
+          title: 'Federated Session Rows with OS Icons',
+          desc: 'Projects with active or federated sessions rise to the top with crisp single-line OS badges showing where tasks run.'
         },
         {
           box: await boxOf(page, '[data-testid="toggle-empty-projects-btn"]'),
           title: 'Collapsible Empty Projects Group',
-          desc: 'Projects with zero sessions are grouped at the bottom and collapsed by default to keep the home screen focused.'
-        },
-        {
-          box: await boxOf(page, '[data-testid="usage-btn"]'),
-          title: 'Token Usage and Cost Dashboard',
-          desc: 'Tap the pie chart icon in the header to open API token totals, estimated USD spend, share chart, and expandable item details.'
+          desc: 'Projects with zero sessions stay collapsed at the bottom by default to keep the home screen focused.'
         }
       ]
     });
+
+    // STEP 10: Federated session live header, inline queue banner, and Queue Sheet with OS badges (also verified at 320px)
+    await page.locator(`[data-testid="session-row-${macSes.id}"] .session-row-main`).click();
+    await page.waitForSelector('[data-testid="session-header-host-badge"]');
+    await page.waitForSelector('[data-testid="queue-banner-host-badge"]');
+    await page.waitForTimeout(200);
+    await auditDesign(page, 'milo-federated-session-390-dark', true);
+    await page.setViewportSize({ width: 320, height: 667 });
+    await page.waitForTimeout(120);
+    await auditDesign(page, 'milo-federated-session-320-dark', true);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(120);
+
+    await page.click('[data-testid="inline-queue-btn"]');
+    await page.waitForSelector('[data-testid="queue-panel"]');
+    await page.waitForTimeout(220);
+    await auditDesign(page, 'milo-federated-queue-390-dark', true);
+    await page.setViewportSize({ width: 320, height: 667 });
+    await page.waitForTimeout(120);
+    await auditDesign(page, 'milo-federated-queue-320-dark', true);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(150);
+
+    const shot10 = await page.screenshot();
+    await renderAnnotatedShot(browser, {
+      outPath: path.join(outDir, 'guide-10-federation-hosts.png'),
+      kicker: 'STEP 10 / FEDERATION EXECUTION TARGETS',
+      title: 'Execution Host Badges and OS Icons Across Queue, Header, and Home',
+      subtitle: 'Distinguish Local Cloud VM runs from delegated macOS, Windows, and Linux jobs',
+      screenshotBuf: shot10,
+      shotWidth: 390,
+      shotHeight: 844,
+      callouts: [
+        {
+          box: await boxOf(page, '[data-testid="inline-queue-sheet"] [data-testid="federation-summary-bar"]'),
+          title: 'Connected Nodes and Delegated Load',
+          desc: 'Inspect online peers and active/queued federated work directly inside the queue sheet without leaving your session.'
+        },
+        {
+          box: await boxOf(page, `[data-testid="queue-host-${fedRunTask.id}"]`),
+          title: 'Active Federated Execution Badge',
+          desc: 'Inverted monochrome pill with native OS icon (Apple, Windows, Ubuntu, or Cloud) highlights tasks running on an external node.'
+        },
+        {
+          box: await boxOf(page, '[data-testid="queue-queued-list"] [data-execution-target="federated"]', 0),
+          title: 'Per-Task Queued OS & Node Badges',
+          desc: 'Every queued item carries a non-wrapping OS badge while you drag handles to reorder priority on mobile or desktop.'
+        }
+      ]
+    });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.click('[aria-label="Back to sessions"]');
+    await page.waitForSelector('[data-testid="sessions-home"]');
+    await page.waitForTimeout(150);
 
     // STEP 9: Token Usage and Estimated Cost Analytics Sheet
     await page.click('[data-testid="usage-btn"]');

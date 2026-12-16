@@ -8,6 +8,7 @@ import {
   isRetryableClientError,
   type AuthSessionResponse,
   type DaemonStatusResponse,
+  type FederationSummary,
   type HostActionRecord,
   type JobWatchSnapshot,
   type ProjectRecord,
@@ -15,6 +16,7 @@ import {
   type TaskRecord,
   type TaskStatus
 } from './api/client';
+import { ExecutionHostBadge } from './components/ExecutionHostBadge';
 import { createClientRequestId, loadOutbox, saveOutbox, type OutboxItem } from './utils/outbox';
 import { DraftFiles, encodeFiles, maxBytes } from './components/Attachments';
 import { TaskTurn } from './components/TaskTurn';
@@ -129,6 +131,7 @@ export func App({ apiClient }: AppProps) {
   const flushingOutboxRef = useRef(false);
   const [hostActions, setHostActions] = useState<HostActionRecord[]>([]);
   const [jobWatches, setJobWatches] = useState<JobWatchSnapshot[]>([]);
+  const [federation, setFederation] = useState<FederationSummary | null>(null);
   const [connected, setConnected] = useState<boolean | null>(null);
   const lastStreamAt = useRef(0.0);
   const queueRevision = useRef(0);
@@ -266,6 +269,7 @@ export func App({ apiClient }: AppProps) {
       const st = await api.getStatus();
       setAuthRequired(false);
       setStatus(st);
+      if (st.federation) setFederation(st.federation);
       if (st.twoFactor?.enabled && !st.twoFactor.verified) {
         return;
       }
@@ -277,6 +281,7 @@ export func App({ apiClient }: AppProps) {
       ]);
       setProjects(sesRes.projects);
       setSessions(sesRes.sessions);
+      if (q.federation) setFederation(q.federation);
       if (ha) setHostActions(ha.actions);
       if (jw) setJobWatches(jw.watches);
       if (queueRevision.current === revision) setTasks(q.tasks);
@@ -312,11 +317,13 @@ export func App({ apiClient }: AppProps) {
         if (snap.sessions) setSessions(snap.sessions);
         if (snap.hostActions) setHostActions(snap.hostActions);
         if (snap.jobWatches) setJobWatches(snap.jobWatches);
+        if (snap.federation) setFederation(snap.federation);
         setTasks(snap.tasks);
         setStatus((prev) => (prev ? {
           ...prev,
           vault: snap.vault,
           concurrency: snap.concurrency ?? prev.concurrency,
+          federation: snap.federation ?? prev.federation,
           activeTaskId: snap.activeTaskId,
           activeTaskIds: snap.activeTaskIds
         } : prev));
@@ -325,6 +332,10 @@ export func App({ apiClient }: AppProps) {
       onSessionsUpdated: ({ projects: nextProjects, sessions: nextSessions }) => {
         setProjects(nextProjects);
         setSessions(nextSessions);
+      },
+      onFederationUpdated: ({ federation: nextFederation }) => {
+        setFederation(nextFederation);
+        setStatus((prev) => (prev ? { ...prev, federation: nextFederation } : prev));
       },
       onHostActionsUpdated: ({ actions: nextActions }) => {
         setHostActions(nextActions);
@@ -831,11 +842,21 @@ export func App({ apiClient }: AppProps) {
               </TapButton>
               <div className="top-session-info">
                 <span className="brand-title">{activeSession.title}</span>
-                <span className="mono top-session-sub">
-                  {activeSession.projectId
-                    ? `${activeSession.projectName} · /${activeSession.projectDirectory}`
-                    : 'General · No project'}
-                </span>
+                <div className="top-session-meta">
+                  <span className="mono top-session-sub">
+                    {activeSession.projectId
+                      ? `${activeSession.projectName} · /${activeSession.projectDirectory}`
+                      : 'General · No project'}
+                  </span>
+                  <ExecutionHostBadge
+                    executionTarget={(activeTask ?? queued[0] ?? activeSession).executionTarget}
+                    hostName={(activeTask ?? queued[0] ?? activeSession).hostName}
+                    hostOs={(activeTask ?? queued[0] ?? activeSession).hostOs}
+                    peerId={(activeTask ?? queued[0] ?? activeSession).peerId}
+                    compact
+                    testId="session-header-host-badge"
+                  />
+                </div>
               </div>
             </>
           ) : (
@@ -940,6 +961,8 @@ export func App({ apiClient }: AppProps) {
           <SessionsHomeView
             projects={projects}
             sessions={sessions}
+            federation={federation}
+            tasks={tasks}
             onOpenSession={(id) => {
               setActiveSessionId(id);
             }}
@@ -1082,6 +1105,16 @@ export func App({ apiClient }: AppProps) {
                     {queuedCount > 0 ? `${queuedCount} queued` : activeTask && modelLabel(activeTask.model) + ' running'}
                     {queuedCount > 0 && <span className="queue-preview">Next · {queued[0].prompt}</span>}
                   </span>
+                  {(activeTask ?? queued[0]) && (
+                    <ExecutionHostBadge
+                      executionTarget={(activeTask ?? queued[0]).executionTarget}
+                      hostName={(activeTask ?? queued[0]).hostName}
+                      hostOs={(activeTask ?? queued[0]).hostOs}
+                      peerId={(activeTask ?? queued[0]).peerId}
+                      compact
+                      testId="queue-banner-host-badge"
+                    />
+                  )}
                   <i className="ri-arrow-right-s-line" aria-hidden="true" />
                 </TapButton>
                 {activeTask && <>
@@ -1252,6 +1285,7 @@ export func App({ apiClient }: AppProps) {
       <InlineQueueSheet
         open={queueSheetOpen}
         tasks={sessionTasks}
+        federation={federation}
         onReorder={async (ids) => {
           const prevTasks = tasks;
           const prevRevision = queueRevision.current;

@@ -2,6 +2,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  formatPeerDisplayName,
+  normalizeExecutionHost,
+  normalizeHostOs,
+  normalizePeerStatus,
+  resolveDefaultLocalHost,
+  type ExecutionHostMeta,
+  type ExecutionTarget,
+  type FederationPeerRecord,
+  type FederationPeerStatus,
+  type HostOs
+} from '../federation.js';
 
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
@@ -23,6 +35,11 @@ export interface SessionRecord {
   taskCount: number;
   runningCount: number;
   queuedCount: number;
+  executionTarget: ExecutionTarget;
+  hostName: string;
+  hostOs: HostOs;
+  peerId: string | null;
+  federatedActiveCount: number;
 }
 
 export interface TwoFactorConfigRecord {
@@ -170,6 +187,10 @@ export interface TaskRecord {
   effort?: string;
   clientCn: string;
   clientRequestId?: string | null;
+  executionTarget: ExecutionTarget;
+  hostName: string;
+  hostOs: HostOs;
+  peerId: string | null;
   retryCount: number;
   maxRetries: number;
   nextRetryAt: string | null;
@@ -682,6 +703,17 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_auth_invites_code_hash ON auth_invites(code_hash);
+
+      CREATE TABLE IF NOT EXISTS federation_peers (
+        peer_id TEXT PRIMARY KEY,
+        host_name TEXT NOT NULL,
+        host_os TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'online',
+        arch TEXT,
+        agents_json TEXT NOT NULL DEFAULT '[]',
+        last_seen_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
 
     # Safe migration: allow project_id NULL on sessions created by older schemas
@@ -714,6 +746,20 @@ export class DaemonDatabase {
       }
     }
 
+    const sessionColsAfter = this.db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>;
+    if (!sessionColsAfter.some((c) => c.name === 'execution_target')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'local'`);
+    }
+    if (!sessionColsAfter.some((c) => c.name === 'host_name')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN host_name TEXT NOT NULL DEFAULT 'Cloud VM'`);
+    }
+    if (!sessionColsAfter.some((c) => c.name === 'host_os')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN host_os TEXT NOT NULL DEFAULT 'cloud'`);
+    }
+    if (!sessionColsAfter.some((c) => c.name === 'peer_id')) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN peer_id TEXT`);
+    }
+
     # Safe migration for existing databases created before session_id existed
     const cols = this.db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>;
     this.db.exec('CREATE TABLE IF NOT EXISTS push_subscriptions (fingerprint TEXT PRIMARY KEY, subscription TEXT NOT NULL)');
@@ -726,6 +772,18 @@ export class DaemonDatabase {
     }
     if (!cols.some((c) => c.name === 'client_request_id')) {
       this.db.exec(`ALTER TABLE tasks ADD COLUMN client_request_id TEXT`);
+    }
+    if (!cols.some((c) => c.name === 'execution_target')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'local'`);
+    }
+    if (!cols.some((c) => c.name === 'host_name')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN host_name TEXT NOT NULL DEFAULT 'Cloud VM'`);
+    }
+    if (!cols.some((c) => c.name === 'host_os')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN host_os TEXT NOT NULL DEFAULT 'cloud'`);
+    }
+    if (!cols.some((c) => c.name === 'peer_id')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN peer_id TEXT`);
     }
     if (!cols.some((c) => c.name === 'retry_count')) {
       this.db.exec(`ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
@@ -742,6 +800,7 @@ export class DaemonDatabase {
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)`);
     this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_req ON tasks(client_request_id) WHERE client_request_id IS NOT NULL`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_retry_due ON tasks(status, next_retry_at)`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_execution_target ON tasks(execution_target, status)`);
 
     const steerCols = this.db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>;
     if (!steerCols.some((c) => c.name === 'client_request_id')) {
@@ -872,7 +931,14 @@ export class DaemonDatabase {
 
   # ---- Sessions ----
 
-  createSession(input: { projectId?: string | null; title?: string }): SessionRecord {
+  createSession(input: {
+    projectId?: string | null;
+    title?: string;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
+  }): SessionRecord {
     const rawProjectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
     let resolvedProjectId: string | null = null;
     if (rawProjectId) {
@@ -885,9 +951,18 @@ export class DaemonDatabase {
     const id = `ses_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const title = (input.title ?? '').trim() || 'New session';
+    const host = normalizeExecutionHost({
+      executionTarget: input.executionTarget,
+      hostName: input.hostName,
+      hostOs: input.hostOs,
+      peerId: input.peerId
+    });
     this.db
-      .prepare(`INSERT INTO sessions (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(id, resolvedProjectId, title, now, now);
+      .prepare(`
+        INSERT INTO sessions (id, project_id, title, execution_target, host_name, host_os, peer_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(id, resolvedProjectId, title, host.executionTarget, host.hostName, host.hostOs, host.peerId, now, now);
     return this.getSession(id)!;
   }
 
@@ -897,7 +972,12 @@ export class DaemonDatabase {
         SELECT s.*, COALESCE(p.name, 'General') AS project_name, COALESCE(p.directory, '') AS project_directory,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'running') AS running_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count
+          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count,
+          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status IN ('running', 'queued') AND t.execution_target = 'federated') AS federated_active_count,
+          (SELECT t.execution_target FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_execution_target,
+          (SELECT t.host_name FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_name,
+          (SELECT t.host_os FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_os,
+          (SELECT t.peer_id FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_peer_id
         FROM sessions s
         LEFT JOIN projects p ON p.id = s.project_id
         WHERE s.id = ?
@@ -912,7 +992,12 @@ export class DaemonDatabase {
         SELECT s.*, COALESCE(p.name, 'General') AS project_name, COALESCE(p.directory, '') AS project_directory,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'running') AS running_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count
+          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count,
+          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status IN ('running', 'queued') AND t.execution_target = 'federated') AS federated_active_count,
+          (SELECT t.execution_target FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_execution_target,
+          (SELECT t.host_name FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_name,
+          (SELECT t.host_os FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_os,
+          (SELECT t.peer_id FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_peer_id
         FROM sessions s
         LEFT JOIN projects p ON p.id = s.project_id
         ORDER BY s.updated_at DESC
@@ -1097,6 +1182,10 @@ export class DaemonDatabase {
     sessionId?: string | null;
     clientRequestId?: string | null;
     maxRetries?: number;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
   }): TaskRecord {
     const clientRequestId = input.clientRequestId && input.clientRequestId.trim()
       ? input.clientRequestId.trim().slice(0, 128)
@@ -1115,25 +1204,137 @@ export class DaemonDatabase {
     const maxRetries = typeof input.maxRetries === 'number' && Number.isFinite(input.maxRetries)
       ? Math.max(0.0, Math.min(100.0, Math.trunc(input.maxRetries)))
       : 20.0;
+    const existingSession = sessionId ? this.getSession(sessionId) : null;
+    const hasExplicitHost =
+      input.executionTarget !== undefined ||
+      input.hostName !== undefined ||
+      input.hostOs !== undefined ||
+      input.peerId !== undefined;
+    const host = hasExplicitHost
+      ? normalizeExecutionHost({
+          executionTarget: input.executionTarget,
+          hostName: input.hostName,
+          hostOs: input.hostOs,
+          peerId: input.peerId
+        })
+      : (existingSession && existingSession.executionTarget === 'federated'
+          ? {
+              executionTarget: existingSession.executionTarget,
+              hostName: existingSession.hostName,
+              hostOs: existingSession.hostOs,
+              peerId: existingSession.peerId
+            }
+          : normalizeExecutionHost(undefined));
 
     this.db
       .prepare(`
-        INSERT INTO tasks (id, session_id, prompt, status, position, model, thinking_budget, effort, attachments, client_cn, client_request_id, retry_count, max_retries, next_retry_at, last_error, created_at, notify_fp, live_search)
-        VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?)
+        INSERT INTO tasks (id, session_id, prompt, status, position, model, thinking_budget, effort, attachments, client_cn, client_request_id, execution_target, host_name, host_os, peer_id, retry_count, max_retries, next_retry_at, last_error, created_at, notify_fp, live_search)
+        VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?)
       `)
-      .run(id, sessionId, input.prompt, position, input.model, input.thinkingBudget, input.effort ?? null, input.attachments ? JSON.stringify(input.attachments) : null, input.clientCn, clientRequestId, maxRetries, now, input.notifyFingerprint ?? null, input.liveSearch ? 1 : 0);
+      .run(
+        id,
+        sessionId,
+        input.prompt,
+        position,
+        input.model,
+        input.thinkingBudget,
+        input.effort ?? null,
+        input.attachments ? JSON.stringify(input.attachments) : null,
+        input.clientCn,
+        clientRequestId,
+        host.executionTarget,
+        host.hostName,
+        host.hostOs,
+        host.peerId,
+        maxRetries,
+        now,
+        input.notifyFingerprint ?? null,
+        input.liveSearch ? 1 : 0
+      );
 
     if (sessionId) {
-      const ses = this.getSession(sessionId);
+      this.db
+        .prepare(`UPDATE sessions SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ?, updated_at = ? WHERE id = ?`)
+        .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, now, sessionId);
+      const ses = existingSession ?? this.getSession(sessionId);
       if (ses && ses.title === 'New session') {
         const autoTitle = input.prompt.replace(/\s+/g, ' ').trim().slice(0, 40);
         this.renameSession(sessionId, autoTitle);
-      } else {
-        this.touchSession(sessionId);
       }
     }
 
     return this.getTask(id)!;
+  }
+
+  updateTaskExecutionHost(
+    taskId: string,
+    input: { executionTarget?: ExecutionTarget; hostName?: string; hostOs?: HostOs; peerId?: string | null }
+  ): TaskRecord | null {
+    const existing = this.getTask(taskId);
+    if (!existing) return null;
+    const host = normalizeExecutionHost(input);
+    this.db
+      .prepare(`UPDATE tasks SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ? WHERE id = ?`)
+      .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, taskId);
+    if (existing.sessionId) {
+      this.db
+        .prepare(`UPDATE sessions SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ?, updated_at = ? WHERE id = ?`)
+        .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, new Date().toISOString(), existing.sessionId);
+    }
+    return this.getTask(taskId);
+  }
+
+  # ---- Federation Peers ----
+
+  upsertFederationPeer(input: {
+    peerId: string;
+    hostName?: string;
+    hostOs?: string;
+    status?: FederationPeerStatus;
+    arch?: string | null;
+    agents?: string[];
+    lastSeenAt?: string;
+  }): FederationPeerRecord {
+    const peerId = String(input.peerId ?? '').trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64);
+    if (!peerId) throw new Error('peerId is required');
+    const now = new Date().toISOString();
+    const lastSeenAt = input.lastSeenAt && input.lastSeenAt.trim() ? input.lastSeenAt.trim() : now;
+    const hostName = (input.hostName ?? '').trim().slice(0, 64) || formatPeerDisplayName(peerId);
+    const hostOs = normalizeHostOs(input.hostOs, 'federated', `${hostName} ${peerId}`);
+    const status = normalizePeerStatus(input.status);
+    const arch = typeof input.arch === 'string' && input.arch.trim() ? input.arch.trim().slice(0, 32) : null;
+    const agents = Array.isArray(input.agents)
+      ? input.agents.map((a) => String(a).trim()).filter(Boolean).slice(0, 16)
+      : [];
+
+    this.db
+      .prepare(`
+        INSERT INTO federation_peers (peer_id, host_name, host_os, status, arch, agents_json, last_seen_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(peer_id) DO UPDATE SET
+          host_name = excluded.host_name,
+          host_os = excluded.host_os,
+          status = excluded.status,
+          arch = COALESCE(excluded.arch, federation_peers.arch),
+          agents_json = CASE WHEN excluded.agents_json != '[]' THEN excluded.agents_json ELSE federation_peers.agents_json END,
+          last_seen_at = excluded.last_seen_at
+      `)
+      .run(peerId, hostName, hostOs, status, arch, JSON.stringify(agents), lastSeenAt, now);
+
+    const row = this.db.prepare(`SELECT * FROM federation_peers WHERE peer_id = ?`).get(peerId) as Record<string, unknown>;
+    return this.mapFederationPeer(row);
+  }
+
+  listFederationPeers(): FederationPeerRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM federation_peers ORDER BY last_seen_at DESC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapFederationPeer(r));
+  }
+
+  deleteFederationPeer(peerId: string): boolean {
+    const info = this.db.prepare(`DELETE FROM federation_peers WHERE peer_id = ?`).run(peerId);
+    return Number(info.changes) > 0.0;
   }
 
   getTask(id: string): TaskRecord | null {
@@ -2281,6 +2482,20 @@ export class DaemonDatabase {
   }
 
   private mapSession(r: Record<string, unknown>): SessionRecord {
+    const localDef = resolveDefaultLocalHost();
+    const rawTarget = r.live_execution_target ?? r.execution_target;
+    const rawHostName = r.live_host_name ?? r.host_name;
+    const rawHostOs = r.live_host_os ?? r.host_os;
+    const rawPeerId = r.live_peer_id ?? r.peer_id;
+    const host = normalizeExecutionHost(
+      {
+        executionTarget: rawTarget,
+        hostName: rawHostName,
+        hostOs: rawHostOs,
+        peerId: rawPeerId
+      },
+      localDef
+    );
     return {
       id: String(r.id),
       projectId: r.project_id ? String(r.project_id) : null,
@@ -2291,7 +2506,35 @@ export class DaemonDatabase {
       updatedAt: String(r.updated_at),
       taskCount: Number(r.task_count ?? 0),
       runningCount: Number(r.running_count ?? 0),
-      queuedCount: Number(r.queued_count ?? 0)
+      queuedCount: Number(r.queued_count ?? 0),
+      executionTarget: host.executionTarget,
+      hostName: host.hostName,
+      hostOs: host.hostOs,
+      peerId: host.peerId,
+      federatedActiveCount: Number(r.federated_active_count ?? 0)
+    };
+  }
+
+  private mapFederationPeer(r: Record<string, unknown>): FederationPeerRecord {
+    let agents: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.agents_json ?? '[]'));
+      if (Array.isArray(parsed)) agents = parsed.map(String);
+    } catch {
+      agents = [];
+    }
+    const status = normalizePeerStatus(String(r.status ?? 'online'));
+    const peerId = String(r.peer_id);
+    const hostName = String(r.host_name ?? '') || formatPeerDisplayName(peerId);
+    return {
+      peerId,
+      hostName,
+      hostOs: normalizeHostOs(r.host_os, 'federated', `${hostName} ${peerId}`),
+      status,
+      arch: r.arch ? String(r.arch) : null,
+      agents,
+      lastSeenAt: String(r.last_seen_at),
+      createdAt: String(r.created_at)
     };
   }
 
@@ -2677,6 +2920,16 @@ export class DaemonDatabase {
   }
 
   private mapTask(r: Record<string, unknown>): TaskRecord {
+    const localDef = resolveDefaultLocalHost();
+    const host = normalizeExecutionHost(
+      {
+        executionTarget: r.execution_target,
+        hostName: r.host_name,
+        hostOs: r.host_os,
+        peerId: r.peer_id
+      },
+      localDef
+    );
     return {
       id: String(r.id),
       sessionId: r.session_id ? String(r.session_id) : null,
@@ -2690,6 +2943,10 @@ export class DaemonDatabase {
       effort: r.effort ? String(r.effort) : undefined,
       clientCn: String(r.client_cn),
       clientRequestId: r.client_request_id ? String(r.client_request_id) : null,
+      executionTarget: host.executionTarget,
+      hostName: host.hostName,
+      hostOs: host.hostOs,
+      peerId: host.peerId,
       retryCount: Number(r.retry_count ?? 0),
       maxRetries: Number(r.max_retries ?? 20),
       nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
-import type { TaskRecord } from '../api/client';
+import type { FederationSummary, TaskRecord } from '../api/client';
 import { modelLabel } from '../utils/formatError';
 import { beginSelection, endSelection, pulse } from '../utils/haptics';
+import { ExecutionHostBadge } from './ExecutionHostBadge';
+import { FederationSummaryBar } from './FederationSummaryBar';
 
 interface QueuePanelProps {
   tasks: TaskRecord[];
+  federation?: FederationSummary | null;
   onReorder: (orderedIds: string[]) => Promise<void>;
   onSteer: (taskId: string, message: string) => Promise<void>;
   onDeleteOrCancel: (taskId: string) => Promise<void>;
@@ -112,6 +115,7 @@ func isSameOrder(a: string[], b: string[]): boolean {
 
 export func QueuePanel({
   tasks,
+  federation,
   onReorder,
   onSteer,
   onDeleteOrCancel,
@@ -511,6 +515,8 @@ export func QueuePanel({
         {announcement}
       </div>
 
+      <FederationSummaryBar federation={federation} tasks={tasks} compact />
+
       <div>
         <div className="section-header">
           <h2 className="section-title">Running</h2>
@@ -528,6 +534,16 @@ export func QueuePanel({
                 {running.prompt}
               </button>
               <span className="status-tag running">{modelLabel(running.model)}</span>
+            </div>
+            <div className="queue-item-host-row">
+              <ExecutionHostBadge
+                executionTarget={running.executionTarget}
+                hostName={running.hostName}
+                hostOs={running.hostOs}
+                peerId={running.peerId}
+                emphasis={running.executionTarget === 'federated' ? 'inverted' : 'default'}
+                testId={`queue-host-${running.id}`}
+              />
             </div>
             <div className="queue-actions">
               <button
@@ -679,6 +695,16 @@ export func QueuePanel({
                       {task.prompt}
                     </div>
                   </div>
+                  <div className="queue-item-host-row">
+                    <ExecutionHostBadge
+                      executionTarget={task.executionTarget}
+                      hostName={task.hostName}
+                      hostOs={task.hostOs}
+                      peerId={task.peerId}
+                      testId={`queue-host-${task.id}`}
+                    />
+                    <span className="status-tag">{modelLabel(task.model)}</span>
+                  </div>
                   <div className="queue-actions">
                     <button
                       type="button"
@@ -773,6 +799,16 @@ export func QueuePanel({
                     {task.prompt}
                   </button>
                   <span className={`status-tag ${task.status}`}>{task.status}</span>
+                </div>
+                <div className="queue-item-host-row">
+                  <ExecutionHostBadge
+                    executionTarget={task.executionTarget}
+                    hostName={task.hostName}
+                    hostOs={task.hostOs}
+                    peerId={task.peerId}
+                    compact
+                    testId={`queue-host-${task.id}`}
+                  />
                 </div>
                 <div className="queue-actions">
                   <button

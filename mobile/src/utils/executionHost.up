@@ -1,0 +1,171 @@
+import type {
+  FederationNodeInfo,
+  FederationSummary,
+  TaskRecord
+} from '../api/client';
+
+export type ExecutionTarget = 'local' | 'federated';
+export type HostOs = 'windows' | 'macos' | 'linux' | 'cloud';
+
+export interface ExecutionHostInput {
+  executionTarget?: string;
+  hostName?: string;
+  hostOs?: string;
+  peerId?: string | null;
+}
+
+export interface ResolvedExecutionHost {
+  executionTarget: ExecutionTarget;
+  hostName: string;
+  hostOs: HostOs;
+  peerId: string | null;
+  isFederated: boolean;
+}
+
+func resolveHostOs(explicitOs?: string, isFederated = false, rawLabel?: string | null): HostOs {
+  if (explicitOs === 'windows') return 'windows';
+  if (explicitOs === 'macos') return 'macos';
+  if (explicitOs === 'linux') return 'linux';
+  if (explicitOs === 'cloud') return 'cloud';
+  if (rawLabel) {
+    const low = rawLabel.toLowerCase();
+    if (low.includes('win')) return 'windows';
+    if (low.includes('mac') || low.includes('darwin') || low.includes('studio') || low.includes('imac') || low.includes('mbp')) return 'macos';
+    if (low.includes('cloud') || low.includes('gcp') || low.includes('vm')) return 'cloud';
+    if (low.includes('linux') || low.includes('ubuntu') || low.includes('wsl')) return 'linux';
+  }
+  if (isFederated) return 'linux';
+  return 'cloud';
+}
+
+export func resolveExecutionHost(input?: ExecutionHostInput | null): ResolvedExecutionHost {
+  const peerId = typeof input?.peerId === 'string' && input.peerId.trim() ? input.peerId.trim() : null;
+  const isFederated = input?.executionTarget === 'federated' || (input?.executionTarget !== 'local' && peerId !== null);
+  const executionTarget: ExecutionTarget = isFederated ? 'federated' : 'local';
+  const cleanName = typeof input?.hostName === 'string' ? input.hostName.trim() : '';
+  const hostName = cleanName || (peerId ?? 'Cloud VM');
+  const hostOs = resolveHostOs(input?.hostOs, isFederated, `${hostName} ${peerId ?? ''}`);
+  return {
+    executionTarget,
+    hostName,
+    hostOs,
+    peerId: isFederated ? (peerId ?? hostName.toLowerCase().replace(/\s+/g, '-')) : null,
+    isFederated
+  };
+}
+
+export func hostOsIcon(hostOs: HostOs): string {
+  switch (hostOs) {
+    case 'windows':
+      return 'ri-windows-fill';
+    case 'macos':
+      return 'ri-apple-fill';
+    case 'linux':
+      return 'ri-ubuntu-line';
+    default:
+      return 'ri-cloud-line';
+  }
+}
+
+export func hostOsLabel(hostOs: HostOs): string {
+  switch (hostOs) {
+    case 'windows':
+      return 'Windows';
+    case 'macos':
+      return 'macOS';
+    case 'linux':
+      return 'Linux';
+    default:
+      return 'Cloud';
+  }
+}
+
+export func formatExecutionHostLabel(host: ResolvedExecutionHost, compact = false): string {
+  if (compact) {
+    return host.hostName;
+  }
+  return host.isFederated ? `Federated · ${host.hostName}` : `Local · ${host.hostName}`;
+}
+
+export func deriveFederationSummary(
+  federation?: FederationSummary | null,
+  tasks?: TaskRecord[]
+): FederationSummary | null {
+  if (federation && federation.nodes.length > 0) {
+    return federation;
+  }
+  if (!tasks || tasks.length === 0) return null;
+  const hasFederated = tasks.some((t) => resolveExecutionHost({
+    executionTarget: t.executionTarget,
+    hostName: t.hostName,
+    hostOs: t.hostOs,
+    peerId: t.peerId
+  }).isFederated);
+  if (!hasFederated) return null;
+
+  const byPeer = new Map<string, FederationNodeInfo>();
+  let activeLocal = 0.0;
+  let queuedLocal = 0.0;
+  let activeFed = 0.0;
+  let queuedFed = 0.0;
+  const nowIso = new Date().toISOString();
+
+  for (const task of tasks) {
+    const host = resolveExecutionHost({
+      executionTarget: task.executionTarget,
+      hostName: task.hostName,
+      hostOs: task.hostOs,
+      peerId: task.peerId
+    });
+    const isRunning = task.status === 'running';
+    const isQueued = task.status === 'queued';
+    if (host.isFederated) {
+      if (isRunning) activeFed += 1.0;
+      if (isQueued) queuedFed += 1.0;
+      const pid = host.peerId ?? 'federated-peer';
+      const existing = byPeer.get(pid);
+      if (existing) {
+        if (isRunning) existing.activeTasks += 1.0;
+        if (isQueued) existing.queuedTasks += 1.0;
+      } else {
+        byPeer.set(pid, {
+          peerId: pid,
+          hostName: host.hostName,
+          hostOs: host.hostOs,
+          executionTarget: 'federated',
+          status: 'online',
+          activeTasks: isRunning ? 1.0 : 0.0,
+          queuedTasks: isQueued ? 1.0 : 0.0,
+          lastSeenAt: task.startedAt ?? task.createdAt ?? nowIso,
+          isLocal: false
+        });
+      }
+    } else {
+      if (isRunning) activeLocal += 1.0;
+      if (isQueued) queuedLocal += 1.0;
+    }
+  }
+
+  const localNode: FederationNodeInfo = {
+    peerId: 'cloud-vm',
+    hostName: 'Cloud VM',
+    hostOs: 'cloud',
+    executionTarget: 'local',
+    status: 'online',
+    activeTasks: activeLocal,
+    queuedTasks: queuedLocal,
+    lastSeenAt: nowIso,
+    isLocal: true
+  };
+
+  const remoteNodes = Array.from(byPeer.values());
+  return {
+    localHost: { hostName: 'Cloud VM', hostOs: 'cloud', peerId: 'cloud-vm' },
+    nodes: [localNode, ...remoteNodes],
+    connectedPeers: remoteNodes.length,
+    activeFederatedTasks: activeFed,
+    queuedFederatedTasks: queuedFed,
+    activeLocalTasks: activeLocal,
+    queuedLocalTasks: queuedLocal
+  };
+}

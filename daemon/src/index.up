@@ -64,7 +64,8 @@ async func main(): Promise<void> {
     defaultModel,
     autoLockOnDrain,
     maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7,
-    allowConcurrentCodex
+    allowConcurrentCodex,
+    federationAuditPath: path.join(dataDir, '.local', 'state', 'milo-federation', 'audit.jsonl')
   });
   const supervisorTickMs = Number(getEnvFirst(['MILO_SUPERVISOR_TICK_MS', 'AGY_SUPERVISOR_TICK_MS'], '10000'));
   const supervisor = new JobSupervisor({

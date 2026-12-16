@@ -38,7 +38,11 @@ export const MCP_TOOLS = [
         },
         liveSearch: { type: 'boolean', description: 'Allow live web search for current public information' },
         effort: { type: 'string', description: 'Reasoning level supported by the model, or auto' },
-        thinkingBudget: { type: 'number', description: 'Optional thinking token budget' }
+        thinkingBudget: { type: 'number', description: 'Optional thinking token budget' },
+        executionTarget: { type: 'string', enum: ['local', 'federated'], description: 'Execution host target (local Cloud VM or federated remote node)' },
+        hostName: { type: 'string', description: 'Display name of the execution host (e.g. Mac Studio, Windows PC, Cloud VM)' },
+        hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Operating system of the execution host' },
+        peerId: { type: 'string', description: 'Federated peer identifier when delegated to an external node' }
       },
       required: ['prompt']
     }
@@ -141,10 +145,34 @@ export const MCP_TOOLS = [
   },
   {
     name: 'daemon_status',
-    description: 'Inspect daemon health, vault lock state, configured agent providers, concurrency, queue depth, and active tasks.',
+    description: 'Inspect daemon health, vault lock state, configured agent providers, concurrency, federation nodes, queue depth, and active tasks.',
     inputSchema: {
       type: 'object',
       properties: {}
+    }
+  },
+  {
+    name: 'federation_status',
+    description: 'Inspect connected federation nodes (Cloud VM, macOS, Windows, Linux peers) and active/queued delegated task counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'federation_register_peer',
+    description: 'Register or heartbeat an external federated node (Windows, macOS, or Linux) with its OS and status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peerId: { type: 'string', description: 'Unique federation peer identifier (e.g. mac-studio, win-workstation)' },
+        hostName: { type: 'string', description: 'Human-friendly node name (e.g. Mac Studio, Windows PC)' },
+        hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Peer operating system' },
+        status: { type: 'string', enum: ['online', 'idle', 'offline'], description: 'Node status (default online)' },
+        arch: { type: 'string', description: 'Optional CPU architecture (e.g. arm64, x86_64)' },
+        agents: { type: 'array', items: { type: 'string' }, description: 'Optional list of installed agents on the peer' }
+      },
+      required: ['peerId']
     }
   },
   {
@@ -489,7 +517,11 @@ export class McpHandler {
           model: typeof args.model === 'string' ? args.model : undefined,
           liveSearch: args.liveSearch === true,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
-          thinkingBudget: typeof args.thinkingBudget === 'number' ? args.thinkingBudget : undefined
+          thinkingBudget: typeof args.thinkingBudget === 'number' ? args.thinkingBudget : undefined,
+          executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
+          hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+          hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+          peerId: typeof args.peerId === 'string' ? args.peerId : undefined
         });
       }
       case 'agent_list_queue': {
@@ -533,10 +565,30 @@ export class McpHandler {
             providerKeyNames: vaultStatus.providerKeyNames
           }),
           concurrency: this.queue.getConcurrencyConfig(),
+          federation: this.queue.getFederationSummary(),
           activeTaskId: this.queue.getActiveTaskId(),
           activeTaskIds: this.queue.getActiveTaskIds(),
           queueCount: this.queue.listTasks(200).filter((t) => t.status === 'queued' || t.status === 'running').length
         };
+      }
+      case 'federation_status': {
+        return { federation: this.queue.getFederationSummary() };
+      }
+      case 'federation_register_peer': {
+        if (!this.db) throw new Error('Federation database is unavailable');
+        const peer = this.db.upsertFederationPeer({
+          peerId: String(args.peerId ?? ''),
+          hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+          hostOs: typeof args.hostOs === 'string' ? args.hostOs : undefined,
+          status:
+            args.status === 'idle' || args.status === 'offline' || args.status === 'online'
+              ? args.status
+              : 'online',
+          arch: typeof args.arch === 'string' ? args.arch : null,
+          agents: Array.isArray(args.agents) ? args.agents.map(String) : undefined
+        });
+        this.queue.notifyFederationChanged();
+        return { peer, federation: this.queue.getFederationSummary() };
       }
       case 'agent_list_providers': {
         const vaultStatus = this.vault.getStatus();
@@ -695,7 +747,11 @@ export class McpHandler {
         }
         const session = this.db.createSession({
           projectId,
-          title: typeof args.title === 'string' ? args.title : undefined
+          title: typeof args.title === 'string' ? args.title : undefined,
+          executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
+          hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+          hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+          peerId: typeof args.peerId === 'string' ? args.peerId : undefined
         });
         this.queue.notifySessionsChanged();
         return { session };

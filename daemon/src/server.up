@@ -1112,6 +1112,7 @@ export class DaemonServer {
           }),
           twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken),
           concurrency: this.opts.queue.getConcurrencyConfig(),
+          federation: this.opts.queue.getFederationSummary(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
           pendingHostActions: this.opts.db.countPendingHostActions(),
@@ -1578,6 +1579,7 @@ export class DaemonServer {
           jobWatches: this.opts.queue.listJobWatchSnapshots({ status: 'all', limit: 100 }),
           vault: this.opts.vault.getStatus(),
           concurrency: this.opts.queue.getConcurrencyConfig(),
+          federation: this.opts.queue.getFederationSummary(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds()
         };
@@ -1684,7 +1686,11 @@ export class DaemonServer {
         const rawProjectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
         const session = this.opts.db.createSession({
           projectId: rawProjectId || null,
-          title: typeof body.title === 'string' ? body.title : undefined
+          title: typeof body.title === 'string' ? body.title : undefined,
+          executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
+          hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+          hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+          peerId: typeof body.peerId === 'string' ? body.peerId : undefined
         });
         this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'session_create', `${session.id}:${rawProjectId || 'general'}`);
         this.opts.queue.notifySessionsChanged();
@@ -1718,6 +1724,55 @@ export class DaemonServer {
         }
       }
 
+      # Federation Nodes API
+      if (pathname === '/api/federation' && method === 'GET') {
+        sendJson(res, 200, {
+          federation: this.opts.queue.getFederationSummary()
+        });
+        return;
+      }
+
+      if (pathname === '/api/federation/peers/heartbeat' && method === 'POST') {
+        if (!this.requireScope(auth, 'queue:manage', res)) return;
+        const body = await readJsonBody(req);
+        const peer = this.opts.db.upsertFederationPeer({
+          peerId: String(body.peerId ?? ''),
+          hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+          hostOs: typeof body.hostOs === 'string' ? body.hostOs : undefined,
+          status:
+            body.status === 'idle' || body.status === 'offline' || body.status === 'online'
+              ? body.status
+              : 'online',
+          arch: typeof body.arch === 'string' ? body.arch : null,
+          agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined
+        });
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'federation_peer_heartbeat', `${peer.peerId}:${peer.hostOs}:${peer.status}`);
+        this.opts.queue.notifyFederationChanged();
+        sendJson(res, 200, {
+          peer,
+          federation: this.opts.queue.getFederationSummary()
+        });
+        return;
+      }
+
+      const fedPeerMatch = /^\/api\/federation\/peers\/([^/]+)$/.exec(pathname);
+      if (fedPeerMatch && method === 'DELETE') {
+        if (!this.requireScope(auth, 'queue:manage', res)) return;
+        const peerId = decodeURIComponent(fedPeerMatch[1]);
+        const deleted = this.opts.db.deleteFederationPeer(peerId);
+        if (!deleted) {
+          sendJson(res, 404, { error: 'Federation peer not found' });
+          return;
+        }
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'federation_peer_delete', peerId);
+        this.opts.queue.notifyFederationChanged();
+        sendJson(res, 200, {
+          deleted: peerId,
+          federation: this.opts.queue.getFederationSummary()
+        });
+        return;
+      }
+
       # Queue API
       if (pathname === '/api/queue' && method === 'GET') {
         const limit = Number(url.searchParams.get('limit') ?? '100');
@@ -1730,6 +1785,7 @@ export class DaemonServer {
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
           concurrency: this.opts.queue.getConcurrencyConfig(),
+          federation: this.opts.queue.getFederationSummary(),
           vault: this.opts.vault.getStatus()
         });
         return;
@@ -1788,7 +1844,11 @@ export class DaemonServer {
             model: typeof body.model === 'string' ? body.model : undefined,
             effort: typeof body.effort === 'string' ? body.effort : undefined,
             thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined,
-            clientRequestId
+            clientRequestId,
+            executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
+            hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+            hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+            peerId: typeof body.peerId === 'string' ? body.peerId : undefined
           });
         } catch (error) {
           if (locked) this.opts.vault.lock();
@@ -1837,6 +1897,22 @@ export class DaemonServer {
           sendJson(res, 200, result);
           return;
         }
+      }
+
+      const taskHostMatch = /^\/api\/queue\/([^/]+)\/host$/.exec(pathname);
+      if (taskHostMatch && method === 'PATCH') {
+        if (!this.requireScope(auth, 'queue:manage', res)) return;
+        const taskId = decodeURIComponent(taskHostMatch[1]);
+        const body = await readJsonBody(req);
+        const task = this.opts.queue.setTaskExecutionHost(taskId, {
+          executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
+          hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+          hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+          peerId: typeof body.peerId === 'string' ? body.peerId : null
+        });
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_host_update', `${task.id}:${task.executionTarget}:${task.hostName}`);
+        sendJson(res, 200, { task, federation: this.opts.queue.getFederationSummary() });
+        return;
       }
 
       const steerMatch = /^\/api\/queue\/([^/]+)\/steer$/.exec(pathname);

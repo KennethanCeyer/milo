@@ -2,6 +2,12 @@ import { isCodex } from '../agent/models.js';
 import { detectModelProvider, validateModelId } from '../agent/providers.js';
 import { EventEmitter } from 'node:events';
 import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
+import {
+  buildFederationSummary,
+  type ExecutionTarget,
+  type FederationSummary,
+  type HostOs
+} from '../federation.js';
 import { buildTaskNotificationPreview, enrichTasksWithNotificationPreviews } from '../notificationSummary.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import { formatReadableError, isTransientProviderError, type AgentRunner } from '../agent/runner.js';
@@ -46,6 +52,8 @@ export interface QueueManagerOptions {
   workspaceDir?: string;
   /** Allow different sessions to run Codex concurrently (default true). Turn off to serialize Codex OAuth refresh rotation. */
   allowConcurrentCodex?: boolean;
+  /** Optional path to passive federation audit.jsonl log for automatic peer discovery. */
+  federationAuditPath?: string | null;
 }
 
 interface ActiveWorker {
@@ -80,6 +88,7 @@ export class QueueManager extends EventEmitter {
   private retryMaxDelayMs: number;
   private defaultMaxTaskRetries: number;
   private allowConcurrentCodex: boolean;
+  private federationAuditPath: string | null;
 
   private activeWorkers = new Map<string, ActiveWorker>();
   private retryTimer: NodeJS.Timeout | null = null;
@@ -114,6 +123,7 @@ export class QueueManager extends EventEmitter {
     this.retryBaseDelayMs = Math.max(25.0, opts.retryBaseDelayMs ?? 5_000.0);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000.0);
     this.defaultMaxTaskRetries = Math.max(0.0, Math.min(100.0, opts.defaultMaxTaskRetries ?? 20.0));
+    this.federationAuditPath = opts.federationAuditPath ?? null;
     this.db.recoverInterruptedTasks();
     this.scheduleRetryWakeup();
   }
@@ -164,6 +174,10 @@ export class QueueManager extends EventEmitter {
     attachments?: TaskRecord['attachments'];
     clientRequestId?: string;
     maxRetries?: number;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
   }): TaskRecord {
     const prompt = input.prompt.trim();
     if (!prompt) {
@@ -197,12 +211,43 @@ export class QueueManager extends EventEmitter {
       thinkingBudget: input.thinkingBudget ?? this.defaultThinkingBudget,
       clientCn: input.clientCn,
       clientRequestId: cleanReqId,
-      maxRetries: input.maxRetries ?? this.defaultMaxTaskRetries
+      maxRetries: input.maxRetries ?? this.defaultMaxTaskRetries,
+      executionTarget: input.executionTarget,
+      hostName: input.hostName,
+      hostOs: input.hostOs,
+      peerId: input.peerId
     });
     this.broadcast('queue_updated', { tasks: this.db.listTasks() });
     this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
+    this.notifyFederationChanged();
     this.triggerWorker();
     return task;
+  }
+
+  getFederationSummary(): FederationSummary {
+    return buildFederationSummary({
+      peers: this.db.listFederationPeers(),
+      tasks: this.db.listTasks(200),
+      auditFilePath: this.federationAuditPath
+    });
+  }
+
+  notifyFederationChanged(): void {
+    this.broadcast('federation_updated', { federation: this.getFederationSummary() });
+  }
+
+  setTaskExecutionHost(
+    taskId: string,
+    host: { executionTarget?: ExecutionTarget; hostName?: string; hostOs?: HostOs; peerId?: string | null }
+  ): TaskRecord {
+    const updated = this.db.updateTaskExecutionHost(taskId, host);
+    if (!updated) {
+      throw new Error('Task not found');
+    }
+    this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+    this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
+    this.notifyFederationChanged();
+    return updated;
   }
 
   listTasks(limit = 100, sessionId?: string, includeRecentCompleted = 0): TaskRecord[] {
@@ -327,11 +372,13 @@ export class QueueManager extends EventEmitter {
       const ev = this.db.appendEvent(taskId, 'status', { status: 'cancelled' });
       this.broadcast('task_event', { taskId, event: ev });
       this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+      this.notifyFederationChanged();
       return { action: 'cancelled', taskId };
     }
     this.db.deleteTaskCheckpoint(taskId);
     this.db.deleteTask(taskId);
     this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+    this.notifyFederationChanged();
     return { action: 'deleted', taskId };
   }
 
@@ -437,6 +484,7 @@ export class QueueManager extends EventEmitter {
       this.activeWorkers.delete(task.id);
       this.broadcast('queue_updated', { tasks: this.listTasks(100, undefined, 20) });
       this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
+      this.notifyFederationChanged();
 
       if (!this.draining && this.vault.isUnlocked()) {
         this.triggerWorker();

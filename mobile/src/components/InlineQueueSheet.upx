@@ -1,10 +1,11 @@
 import { BottomSheet } from 'wrapup';
-import type { TaskRecord } from '../api/client';
+import type { FederationSummary, TaskRecord } from '../api/client';
 import { QueuePanel } from './QueuePanel';
 
 interface InlineQueueSheetProps {
   open: boolean;
   tasks: TaskRecord[];
+  federation?: FederationSummary | null;
   onReorder: (orderedIds: string[]) => Promise<void>;
   onSteer: (taskId: string, message: string) => Promise<void>;
   onDeleteOrCancel: (taskId: string) => Promise<void>;
@@ -15,6 +16,7 @@ interface InlineQueueSheetProps {
 export func InlineQueueSheet({
   open,
   tasks,
+  federation,
   onReorder,
   onSteer,
   onDeleteOrCancel,
@@ -32,6 +34,7 @@ export func InlineQueueSheet({
     >
       <QueuePanel
         tasks={tasks}
+        federation={federation}
         onReorder={onReorder}
         onSteer={onSteer}
         onDeleteOrCancel={onDeleteOrCancel}

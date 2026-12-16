@@ -166,6 +166,7 @@ MILO_FALLBACK_DIR="$FALLBACK_DIR" \
 MILO_RELOAD_CMD="$RELOAD_TRACK" \
 MILO_DB_PATH="$TEST_DB" \
 MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_GRACEFUL_CHECKPOINT_SWAP=0 \
 MILO_IDLE_SETTLE_SEC=0 \
 MILO_SKIP_CHOWN=1 \
   bash "${SCRIPT_DIR}/deploy-release.sh" "$V3_TAR" "${V3_TAR}.sha256" "v3busy"
@@ -185,10 +186,14 @@ echo "  PASS blue-green-reload busy guard"
 
 # Timer promoter must remain a no-op while tasks are running
 MILO_OPT_DIR="$OPT_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
 MILO_STAGED_DIR="$STAGED_DIR" \
 MILO_DEPLOY_CMD="${SCRIPT_DIR}/deploy-release.sh" \
 MILO_DB_PATH="$TEST_DB" \
+MILO_GRACEFUL_CHECKPOINT_SWAP=0 \
 MILO_IDLE_SETTLE_SEC=0 \
+MILO_SKIP_CHOWN=1 \
   bash "${SCRIPT_DIR}/promote-staged-release.sh"
 test ! -f "$RELOAD_CALLED"
 assert_contains "${OPT_DIR}/daemon/dist/index.js" "v1.0.0"

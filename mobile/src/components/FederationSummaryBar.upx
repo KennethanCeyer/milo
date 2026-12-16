@@ -1,0 +1,89 @@
+import { useMemo } from 'react';
+import type { FederationSummary, TaskRecord } from '../api/client';
+import { deriveFederationSummary, hostOsIcon, hostOsLabel } from '../utils/executionHost';
+
+interface FederationSummaryBarProps {
+  federation?: FederationSummary | null;
+  tasks?: TaskRecord[];
+  compact?: boolean;
+}
+
+export func FederationSummaryBar({
+  federation,
+  tasks,
+  compact = false
+}: FederationSummaryBarProps) {
+  const summary = useMemo(
+    () => deriveFederationSummary(federation, tasks),
+    [federation, tasks]
+  );
+
+  if (!summary || summary.nodes.length === 0) {
+    return null;
+  }
+
+  const remoteNodes = summary.nodes.filter((n) => !n.isLocal && n.executionTarget === 'federated');
+  const onlineCount = summary.nodes.filter((n) => n.status === 'online').length;
+  const delegatedTotal = summary.activeFederatedTasks + summary.queuedFederatedTasks;
+
+  return (
+    <section
+      className={`federation-summary-bar${compact ? ' is-compact' : ''}`}
+      data-testid="federation-summary-bar"
+      aria-label="Federation execution nodes"
+    >
+      <div className="federation-summary-head">
+        <div className="federation-summary-title">
+          <i className="ri-node-tree" aria-hidden="true" />
+          <span>{remoteNodes.length > 0 ? 'Federation' : 'Execution Host'}</span>
+        </div>
+        <div className="federation-summary-metrics">
+          <span className="federation-metric-chip mono" data-testid="federation-online-count">
+            {onlineCount}/{summary.nodes.length} online
+          </span>
+          {delegatedTotal > 0 && (
+            <span className="federation-metric-chip is-delegated mono" data-testid="federation-delegated-count">
+              <i className="ri-share-forward-line" aria-hidden="true" />
+              {summary.activeFederatedTasks > 0
+                ? `${summary.activeFederatedTasks} active`
+                : `${summary.queuedFederatedTasks} queued`}
+              {summary.activeFederatedTasks > 0 && summary.queuedFederatedTasks > 0
+                ? ` · ${summary.queuedFederatedTasks} queued`
+                : ''}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="federation-node-rail" data-testid="federation-node-rail">
+        {summary.nodes.map((node) => {
+          const isFed = !node.isLocal && node.executionTarget === 'federated';
+          const loadLabel =
+            node.activeTasks > 0
+              ? `${node.activeTasks} active`
+              : node.queuedTasks > 0
+                ? `${node.queuedTasks} queued`
+                : isFed
+                  ? node.status
+                  : 'Local';
+          return (
+            <span
+              key={node.peerId}
+              className={`federation-node-pill${isFed ? ' is-federated' : ' is-local'}${node.status === 'offline' ? ' is-offline' : ''}${node.activeTasks > 0 ? ' is-busy' : ''}`}
+              data-testid={`federation-node-${node.peerId}`}
+              data-host-os={node.hostOs}
+              data-execution-target={node.executionTarget}
+              data-node-status={node.status}
+              title={`${node.hostName} (${hostOsLabel(node.hostOs)}) · ${node.status}`}
+            >
+              <span className={`federation-node-dot is-${node.status}`} aria-hidden="true" />
+              <i className={hostOsIcon(node.hostOs)} aria-hidden="true" />
+              <span className="federation-node-name">{node.hostName}</span>
+              <span className="federation-node-meta mono">{loadLabel}</span>
+            </span>
+          );
+        })}
+      </div>
+    </section>
+  );
+}

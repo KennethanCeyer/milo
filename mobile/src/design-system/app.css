@@ -396,6 +396,8 @@ button {
   flex-shrink: 0;
   background: var(--bg-subtle);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-tag.running {
@@ -869,6 +871,8 @@ button {
 }
 
 .queue-banner-text {
+  flex: 1;
+  min-width: 0;
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
@@ -886,6 +890,8 @@ button {
 .queue-banner .stop-task, .queue-banner .composer-mode-btn {
   min-height: 40px;
   font-size: var(--text-sm);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Clean Full-Width Error Card */
@@ -3849,6 +3855,7 @@ button {
 
 /* Global single-line badge/pill/chip layout guards (prevent 2-line wrapping on narrow viewports) */
 .wu-status-tag,
+.wu-status-badge,
 .status-tag,
 .action-pill,
 .effort-trigger-pill,
@@ -3861,6 +3868,9 @@ button {
 .host-action-tag,
 .host-action-id,
 .queue-index,
+.file-link-chip,
+.provider-pill,
+.concurrency-preset-btn,
 .queue-banner .stop-task,
 .queue-banner .composer-mode-btn {
   white-space: nowrap;
@@ -3881,3 +3891,277 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Execution Host & OS Badge (Local Cloud VM vs Federated Peer) */
+.exec-host-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  max-width: 100%;
+}
+
+.exec-host-badge.is-compact {
+  height: 20px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 10.5px;
+}
+
+.exec-host-badge.is-federated {
+  color: var(--text-primary);
+  border-color: var(--border-focus);
+  background: var(--bg-elevated);
+}
+
+.exec-host-badge.is-federated.is-inverted {
+  background: var(--text-primary);
+  color: var(--bg-canvas);
+  border-color: var(--text-primary);
+}
+
+.exec-host-os-icon {
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.exec-host-relay-icon {
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.exec-host-prefix {
+  white-space: nowrap;
+  flex-shrink: 0;
+  opacity: 0.78;
+  font-weight: 500;
+}
+
+.exec-host-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 132px;
+}
+
+.exec-host-badge.is-compact .exec-host-name {
+  max-width: 104px;
+}
+
+/* Session Top Header Host Indicator */
+.top-session-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.top-session-meta .top-session-sub {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Session Row Meta & Non-Wrapping Badges */
+.session-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.session-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.session-row-meta .session-row-sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+/* Queue Card Host Metadata Row */
+.queue-item-host-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.queue-item-host-row::-webkit-scrollbar {
+  display: none;
+}
+
+/* Federation Summary Bar (Home & Queue Panel) */
+.federation-summary-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.federation-summary-bar.is-compact {
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.federation-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.federation-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.federation-summary-title > i {
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
+.federation-summary-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.federation-summary-metrics::-webkit-scrollbar {
+  display: none;
+}
+
+.federation-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-feature-settings: 'tnum';
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.federation-metric-chip.is-delegated {
+  background: var(--text-primary);
+  color: var(--bg-canvas);
+  border-color: var(--text-primary);
+}
+
+.federation-node-rail {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 1px;
+}
+
+.federation-node-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.federation-node-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.federation-node-pill.is-federated {
+  border-color: var(--border-focus);
+}
+
+.federation-node-pill.is-busy {
+  background: var(--text-primary);
+  color: var(--bg-canvas);
+  border-color: var(--text-primary);
+}
+
+.federation-node-pill.is-offline {
+  opacity: 0.55;
+}
+
+.federation-node-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-primary);
+}
+
+.federation-node-pill.is-busy .federation-node-dot {
+  background: var(--bg-canvas);
+}
+
+.federation-node-dot.is-idle {
+  background: transparent;
+  border: 1.5px solid var(--text-secondary);
+}
+
+.federation-node-dot.is-offline {
+  background: var(--text-tertiary);
+  opacity: 0.6;
+}
+
+.federation-node-name {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.federation-node-meta {
+  font-size: 10px;
+  font-feature-settings: 'tnum';
+  opacity: 0.72;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+

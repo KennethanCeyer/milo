@@ -1,0 +1,465 @@
+import fs from 'node:fs';
+import { getEnvFirst } from './agent/providers.js';
+
+export type ExecutionTarget = 'local' | 'federated';
+export type HostOs = 'windows' | 'macos' | 'linux' | 'cloud';
+export type FederationPeerStatus = 'online' | 'idle' | 'offline';
+
+export interface ExecutionHostMeta {
+  executionTarget: ExecutionTarget;
+  hostName: string;
+  hostOs: HostOs;
+  peerId: string | null;
+}
+
+export interface FederationPeerRecord {
+  peerId: string;
+  hostName: string;
+  hostOs: HostOs;
+  status: FederationPeerStatus;
+  arch: string | null;
+  agents: string[];
+  lastSeenAt: string;
+  createdAt: string;
+}
+
+export interface FederationNodeInfo {
+  peerId: string;
+  hostName: string;
+  hostOs: HostOs;
+  executionTarget: ExecutionTarget;
+  status: FederationPeerStatus;
+  activeTasks: number;
+  queuedTasks: number;
+  arch: string | null;
+  agents: string[];
+  lastSeenAt: string;
+  isLocal: boolean;
+}
+
+export interface FederationSummary {
+  localHost: {
+    hostName: string;
+    hostOs: HostOs;
+    peerId: string;
+  };
+  nodes: FederationNodeInfo[];
+  connectedPeers: number;
+  activeFederatedTasks: number;
+  queuedFederatedTasks: number;
+  activeLocalTasks: number;
+  queuedLocalTasks: number;
+}
+
+const ONLINE_WINDOW_MS = 10.0 * 60.0 * 1000.0;
+const IDLE_WINDOW_MS = 60.0 * 60.0 * 1000.0;
+
+func sanitizeHostText(raw: unknown, maxLen: int): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+func sanitizePeerId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '-').replace(/-+/g, '-').slice(0, 64);
+  return cleaned || null;
+}
+
+export func normalizePeerStatus(raw?: unknown): FederationPeerStatus {
+  if (raw === 'idle') return 'idle';
+  if (raw === 'offline') return 'offline';
+  return 'online';
+}
+
+export func inferHostOsFromName(name?: string | null): HostOs | null {
+  if (!name) return null;
+  const low = name.toLowerCase();
+  if (
+    low.includes('win') ||
+    low.includes('mingw') ||
+    low.includes('msys') ||
+    low.includes('powershell')
+  ) {
+    return 'windows';
+  }
+  if (
+    low.includes('mac') ||
+    low.includes('darwin') ||
+    low.includes('osx') ||
+    low.includes('imac') ||
+    low.includes('mbp') ||
+    low.includes('studio')
+  ) {
+    return 'macos';
+  }
+  if (
+    low.includes('cloud') ||
+    low.includes('gcp') ||
+    low.includes('aws') ||
+    low.includes('azure') ||
+    low.includes('vm')
+  ) {
+    return 'cloud';
+  }
+  if (
+    low.includes('linux') ||
+    low.includes('ubuntu') ||
+    low.includes('debian') ||
+    low.includes('wsl') ||
+    low.includes('fedora') ||
+    low.includes('arch')
+  ) {
+    return 'linux';
+  }
+  return null;
+}
+
+export func normalizeHostOs(raw?: unknown, target: ExecutionTarget = 'local', fallbackName?: string | null): HostOs {
+  if (typeof raw === 'string' && raw.trim()) {
+    const low = raw.trim().toLowerCase();
+    if (low === 'windows' || low === 'win32' || low === 'win' || low === 'windows_nt' || low.startsWith('win')) {
+      return 'windows';
+    }
+    if (low === 'macos' || low === 'darwin' || low === 'mac' || low === 'osx' || low === 'mac_os') {
+      return 'macos';
+    }
+    if (low === 'cloud' || low === 'cloud-vm' || low === 'cloud_vm' || low === 'gcp' || low === 'vm') {
+      return 'cloud';
+    }
+    if (low === 'linux' || low === 'ubuntu' || low === 'debian' || low === 'wsl' || low === 'wsl2' || low === 'unix') {
+      return 'linux';
+    }
+  }
+  const inferred = inferHostOsFromName(fallbackName);
+  if (inferred !== null) return inferred!;
+  if (target === 'local') return 'cloud';
+  return 'linux';
+}
+
+export func formatPeerDisplayName(peerId: string): string {
+  const parts = peerId
+    .split(/[-_.]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return 'Remote Node';
+  return parts
+    .map((seg) => {
+      const low = seg.toLowerCase();
+      if (low === 'pc') return 'PC';
+      if (low === 'vm') return 'VM';
+      if (low === 'wsl' || low === 'wsl2') return seg.toUpperCase();
+      if (low === 'gpu' || low === 'cpu') return seg.toUpperCase();
+      if (low === 'mac' || low === 'macos') return 'Mac';
+      if (low === 'win') return 'Windows';
+      return seg.charAt(0).toUpperCase() + seg.slice(1);
+    })
+    .join(' ');
+}
+
+export func resolveDefaultLocalHost(): { hostName: string; hostOs: HostOs; peerId: string } {
+  const rawName = sanitizeHostText(getEnvFirst(['MILO_HOST_NAME', 'AGY_HOST_NAME']), 48);
+  const rawOs = getEnvFirst(['MILO_HOST_OS', 'AGY_HOST_OS']);
+  const rawPeer = sanitizePeerId(getEnvFirst(['MILO_PEER_ID', 'AGY_PEER_ID']));
+  const hostOs = rawOs ? normalizeHostOs(rawOs, 'local', rawName || 'Cloud VM') : 'cloud';
+  const hostName = rawName || (hostOs === 'linux' ? 'Linux Host' : 'Cloud VM');
+  const peerId = rawPeer ?? 'cloud-vm';
+  return { hostName, hostOs, peerId };
+}
+
+export func normalizeExecutionHost(
+  input?: {
+    executionTarget?: unknown;
+    hostName?: unknown;
+    hostOs?: unknown;
+    peerId?: unknown;
+  },
+  defaults?: { hostName: string; hostOs: HostOs }
+): ExecutionHostMeta {
+  const localDef = defaults ?? resolveDefaultLocalHost();
+  const peerId = sanitizePeerId(input?.peerId);
+  const rawTarget = typeof input?.executionTarget === 'string' ? input.executionTarget.trim().toLowerCase() : '';
+  const executionTarget: ExecutionTarget =
+    rawTarget === 'federated' || (rawTarget !== 'local' && peerId !== null)
+      ? 'federated'
+      : 'local';
+
+  const cleanHostName = sanitizeHostText(input?.hostName, 64);
+  if (executionTarget === 'federated') {
+    const resolvedPeerId = peerId ?? sanitizePeerId(cleanHostName.toLowerCase()) ?? 'federated-peer';
+    const hostName = cleanHostName || formatPeerDisplayName(resolvedPeerId);
+    const hostOs = normalizeHostOs(input?.hostOs, 'federated', `${hostName} ${resolvedPeerId}`);
+    return {
+      executionTarget: 'federated',
+      hostName,
+      hostOs,
+      peerId: resolvedPeerId
+    };
+  }
+
+  const hostName = cleanHostName || localDef.hostName;
+  const hostOs = input?.hostOs !== undefined && input?.hostOs !== null && String(input.hostOs).trim() !== ''
+    ? normalizeHostOs(input.hostOs, 'local', hostName)
+    : localDef.hostOs;
+  return {
+    executionTarget: 'local',
+    hostName,
+    hostOs,
+    peerId: null
+  };
+}
+
+export func parseFederationAuditPeers(auditFilePath: string): Array<{
+  peerId: string;
+  hostName: string;
+  hostOs: HostOs;
+  arch: string | null;
+  agents: string[];
+  lastSeenAt: string;
+}> {
+  if (!auditFilePath || !fs.existsSync(auditFilePath)) return [];
+  let text = '';
+  try {
+    const st = fs.statSync(auditFilePath);
+    const readSize = Math.min(st.size, 65_536.0);
+    const fd = fs.openSync(auditFilePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(readSize);
+      const bytesRead = fs.readSync(fd, buf, 0.0, readSize, Math.max(0.0, st.size - readSize));
+      text = buf.subarray(0.0, bytesRead).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+
+  const byPeer = new Map<string, {
+    peerId: string;
+    hostName: string;
+    hostOs: HostOs;
+    arch: string | null;
+    agents: string[];
+    lastSeenAt: string;
+  }>();
+
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let parsed: { ts?: string; peer?: string; event?: string; detail?: string };
+    try {
+      parsed = JSON.parse(trimmed) as { ts?: string; peer?: string; event?: string; detail?: string };
+    } catch {
+      continue;
+    }
+    const peerId = sanitizePeerId(parsed.peer);
+    if (!peerId) continue;
+    const pid = peerId!;
+    const detail = typeof parsed.detail === 'string' ? parsed.detail : '';
+    const osMatch = /\bos=([A-Za-z0-9._-]+)/.exec(detail);
+    const archMatch = /\barch=([A-Za-z0-9._-]+)/.exec(detail);
+    const agentsMatch = /\bagents=(\[[^\]]*\])/.exec(detail);
+    let agents: string[] = [];
+    if (agentsMatch) {
+      try {
+        const arr = JSON.parse(agentsMatch[1]);
+        if (Array.isArray(arr)) agents = arr.map((x) => String(x)).filter(Boolean);
+      } catch {
+        agents = [];
+      }
+    }
+    const prev = byPeer.get(pid);
+    const hostOs = osMatch
+      ? normalizeHostOs(osMatch[1], 'federated', pid)
+      : (prev?.hostOs ?? normalizeHostOs(undefined, 'federated', pid));
+    const ts = typeof parsed.ts === 'string' && parsed.ts ? parsed.ts : new Date().toISOString();
+    byPeer.set(pid, {
+      peerId: pid,
+      hostName: prev?.hostName ?? formatPeerDisplayName(pid),
+      hostOs,
+      arch: archMatch ? archMatch[1] : (prev?.arch ?? null),
+      agents: agents.length > 0 ? agents : (prev?.agents ?? []),
+      lastSeenAt: !prev || ts >= prev.lastSeenAt ? ts : prev.lastSeenAt
+    });
+  }
+
+  return Array.from(byPeer.values());
+}
+
+func resolveNodeStatus(
+  explicitStatus: FederationPeerStatus | null,
+  lastSeenAt: string,
+  activeTasks: number,
+  queuedTasks: number,
+  nowMs: number
+): FederationPeerStatus {
+  if (activeTasks > 0.0 || queuedTasks > 0.0) return 'online';
+  if (explicitStatus === 'offline') return 'offline';
+  const seenMs = Date.parse(lastSeenAt);
+  if (Number.isFinite(seenMs)) {
+    const age = Math.max(0.0, nowMs - seenMs);
+    if (age <= ONLINE_WINDOW_MS) {
+      if (explicitStatus !== null) return explicitStatus!;
+      return 'online';
+    }
+    if (age <= IDLE_WINDOW_MS) return 'idle';
+    return 'offline';
+  }
+  if (explicitStatus !== null) return explicitStatus!;
+  return 'idle';
+}
+
+export func buildFederationSummary(opts: {
+  peers: FederationPeerRecord[];
+  tasks: Array<{
+    status: string;
+    executionTarget: ExecutionTarget;
+    hostName: string;
+    hostOs: HostOs;
+    peerId: string | null;
+    createdAt?: string;
+    startedAt?: string | null;
+  }>;
+  auditFilePath?: string | null;
+  nowMs?: number;
+}): FederationSummary {
+  const nowMs = opts.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const localHost = resolveDefaultLocalHost();
+
+  let activeLocalTasks = 0.0;
+  let queuedLocalTasks = 0.0;
+  let activeFederatedTasks = 0.0;
+  let queuedFederatedTasks = 0.0;
+
+  const taskCountsByPeer = new Map<string, {
+    active: number;
+    queued: number;
+    hostName: string;
+    hostOs: HostOs;
+    lastSeenAt: string;
+  }>();
+
+  for (const task of opts.tasks) {
+    const isRunning = task.status === 'running';
+    const isQueued = task.status === 'queued';
+    if (task.executionTarget === 'federated') {
+      if (isRunning) activeFederatedTasks += 1.0;
+      if (isQueued) queuedFederatedTasks += 1.0;
+      const pid = sanitizePeerId(task.peerId) ?? sanitizePeerId(task.hostName.toLowerCase()) ?? 'federated-peer';
+      const cur = taskCountsByPeer.get(pid) ?? {
+        active: 0.0,
+        queued: 0.0,
+        hostName: task.hostName || formatPeerDisplayName(pid),
+        hostOs: task.hostOs,
+        lastSeenAt: task.startedAt ?? task.createdAt ?? nowIso
+      };
+      if (isRunning) cur.active += 1.0;
+      if (isQueued) cur.queued += 1.0;
+      const taskTs = task.startedAt ?? task.createdAt ?? nowIso;
+      if (taskTs > cur.lastSeenAt) cur.lastSeenAt = taskTs;
+      taskCountsByPeer.set(pid, cur);
+    } else {
+      if (isRunning) activeLocalTasks += 1.0;
+      if (isQueued) queuedLocalTasks += 1.0;
+    }
+  }
+
+  const peerMap = new Map<string, FederationNodeInfo>();
+
+  # 1) Seed passive discoveries from federation audit log if present
+  if (opts.auditFilePath) {
+    for (const discovered of parseFederationAuditPeers(opts.auditFilePath)) {
+      if (discovered.peerId === localHost.peerId) continue;
+      const counts = taskCountsByPeer.get(discovered.peerId);
+      const activeTasks = counts?.active ?? 0.0;
+      const queuedTasks = counts?.queued ?? 0.0;
+      peerMap.set(discovered.peerId, {
+        peerId: discovered.peerId,
+        hostName: discovered.hostName,
+        hostOs: discovered.hostOs,
+        executionTarget: 'federated',
+        status: resolveNodeStatus(null, discovered.lastSeenAt, activeTasks, queuedTasks, nowMs),
+        activeTasks,
+        queuedTasks,
+        arch: discovered.arch,
+        agents: discovered.agents,
+        lastSeenAt: discovered.lastSeenAt,
+        isLocal: false
+      });
+    }
+  }
+
+  # 2) Overlay explicitly registered SQLite federation peers (authoritative)
+  for (const peer of opts.peers) {
+    if (peer.peerId === localHost.peerId) continue;
+    const counts = taskCountsByPeer.get(peer.peerId);
+    const activeTasks = counts?.active ?? 0.0;
+    const queuedTasks = counts?.queued ?? 0.0;
+    peerMap.set(peer.peerId, {
+      peerId: peer.peerId,
+      hostName: peer.hostName,
+      hostOs: peer.hostOs,
+      executionTarget: 'federated',
+      status: resolveNodeStatus(peer.status, peer.lastSeenAt, activeTasks, queuedTasks, nowMs),
+      activeTasks,
+      queuedTasks,
+      arch: peer.arch,
+      agents: peer.agents,
+      lastSeenAt: peer.lastSeenAt,
+      isLocal: false
+    });
+  }
+
+  # 3) Ensure any peer referenced by queued/running/recent federated tasks appears in summary
+  for (const [pid, counts] of taskCountsByPeer.entries()) {
+    if (peerMap.has(pid) || pid === localHost.peerId) continue;
+    peerMap.set(pid, {
+      peerId: pid,
+      hostName: counts.hostName,
+      hostOs: counts.hostOs,
+      executionTarget: 'federated',
+      status: resolveNodeStatus(null, counts.lastSeenAt, counts.active, counts.queued, nowMs),
+      activeTasks: counts.active,
+      queuedTasks: counts.queued,
+      arch: null,
+      agents: [],
+      lastSeenAt: counts.lastSeenAt,
+      isLocal: false
+    });
+  }
+
+  const remoteNodes = Array.from(peerMap.values()).sort((a, b) => {
+    const activeDiff = (b.activeTasks + b.queuedTasks) - (a.activeTasks + a.queuedTasks);
+    if (activeDiff !== 0.0) return activeDiff;
+    const rank = (s: FederationPeerStatus) => (s === 'online' ? 0.0 : s === 'idle' ? 1.0 : 2.0);
+    const rankDiff = rank(a.status) - rank(b.status);
+    if (rankDiff !== 0.0) return rankDiff;
+    return a.hostName.localeCompare(b.hostName);
+  });
+
+  const localNode: FederationNodeInfo = {
+    peerId: localHost.peerId,
+    hostName: localHost.hostName,
+    hostOs: localHost.hostOs,
+    executionTarget: 'local',
+    status: 'online',
+    activeTasks: activeLocalTasks,
+    queuedTasks: queuedLocalTasks,
+    arch: process.arch,
+    agents: [],
+    lastSeenAt: nowIso,
+    isLocal: true
+  };
+
+  const connectedPeers = remoteNodes.filter((n) => n.status === 'online').length;
+
+  return {
+    localHost,
+    nodes: [localNode, ...remoteNodes],
+    connectedPeers,
+    activeFederatedTasks,
+    queuedFederatedTasks,
+    activeLocalTasks,
+    queuedLocalTasks
+  };
+}
