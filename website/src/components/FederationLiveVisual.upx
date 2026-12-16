@@ -1,0 +1,339 @@
+import { useEffect, useState } from 'react'
+
+const PHASES = [
+    { id: 0, code: "01", label: "Prompt", hubSub: "INGEST" },
+    { id: 1, code: "02", label: "Parallel Run", hubSub: "FAN OUT x3" },
+    { id: 2, code: "03", label: "Sync Artifacts", hubSub: "MERGE" },
+    { id: 3, code: "04", label: "Push Deliver", hubSub: "DELIVER" }
+]
+
+const CYCLE_MS = 8800
+const PHASE_MS = 2200
+
+func quadPt(p0x, p0y, cpx, cpy, p2x, p2y, t) {
+    const mt = 1 - t
+    return {
+        x: mt * mt * p0x + 2 * mt * t * cpx + t * t * p2x,
+        y: mt * mt * p0y + 2 * mt * t * cpy + t * t * p2y
+    }
+}
+
+func easeInOut(t) {
+    if t < 0 { return 0 }
+    if t > 1 { return 1 }
+    if t < 0.5 { return 2 * t * t }
+    return 1 - Math.pow(-2 * t + 2, 2) / 2
+}
+
+export func FederationLiveVisual({ theme }) {
+    const [elapsed, setElapsed] = useState(0)
+    const [paused, setPaused] = useState(false)
+
+    useEffect(() => {
+        if typeof window === "undefined" || paused { return }
+        let rafId = 0
+        let last = performance.now()
+        const tick = (now) => {
+            const dt = now - last
+            last = now
+            setElapsed((prev) => (prev + dt) % CYCLE_MS)
+            rafId = window.requestAnimationFrame(tick)
+        }
+        rafId = window.requestAnimationFrame(tick)
+        return () => window.cancelAnimationFrame(rafId)
+    }, [paused])
+
+    const phase = Math.floor(elapsed / PHASE_MS) % 4
+    const localT = (elapsed % PHASE_MS) / PHASE_MS
+    const travelT = easeInOut(Math.min(1, localT * 1.25))
+    const barPct = phase === 1 ? Math.round(Math.min(100, localT * 115)) : (phase >= 2 ? 100 : 0)
+    const ringScale = 1 + 0.22 * ((elapsed % 1600) / 1600)
+    const ringOpacity = 0.38 * (1 - (elapsed % 1600) / 1600)
+
+    const isDark = theme === "dark"
+    const bg = isDark ? "#000000" : "#FFFFFF"
+    const cardBg = isDark ? "#0A0A0B" : "#FAFAFA"
+    const cardActiveBg = isDark ? "#121215" : "#F4F4F5"
+    const fg = isDark ? "#FFFFFF" : "#101216"
+    const fgInv = isDark ? "#000000" : "#FFFFFF"
+    const muted = isDark ? "#A1A1AA" : "#52525B"
+    const dim = isDark ? "#52525B" : "#A1A1AA"
+    const border = isDark ? "#242428" : "#E4E4E7"
+    const borderActive = fg
+    const trackBg = isDark ? "#1C1C20" : "#E4E4E7"
+
+    // Link states
+    const iosToHub = phase === 0
+    const hubToIos = phase === 3
+    const hubOut = phase === 1
+    const peersIn = phase === 2
+
+    const iosActive = phase === 0 || phase === 3
+    const workerActive = phase === 1 || phase === 2
+
+    // Animated packet positions
+    const pktIosOut = quadPt(272, 118, 372, 118, 424, 178, travelT)
+    const pktIosIn = quadPt(424, 178, 372, 118, 272, 118, travelT)
+
+    const pktMacOut = quadPt(536, 178, 588, 118, 688, 118, travelT)
+    const pktMacIn = quadPt(688, 118, 588, 118, 536, 178, travelT)
+
+    const pktWinOut = quadPt(424, 242, 372, 302, 272, 302, travelT)
+    const pktWinIn = quadPt(272, 302, 372, 302, 424, 242, travelT)
+
+    const pktLinOut = quadPt(536, 242, 588, 302, 688, 302, travelT)
+    const pktLinIn = quadPt(688, 302, 588, 302, 536, 242, travelT)
+
+    const jumpPhase = (idx) => {
+        setElapsed(idx * PHASE_MS + 350)
+    }
+
+    const iosBadge = phase === 0 ? "PROMPTING" : (phase === 3 ? "NOTIFIED" : "LISTENING")
+    const macBadge = phase === 1 ? "BUILDING" : (phase === 2 ? "SYNCING" : (phase === 3 ? "SIGNED" : "READY"))
+    const winBadge = phase === 1 ? "TESTING" : (phase === 2 ? "SYNCING" : (phase === 3 ? "VERIFIED" : "READY"))
+    const linBadge = phase === 1 ? "RUNNING" : (phase === 2 ? "SYNCING" : (phase === 3 ? "PASSED" : "READY"))
+
+    return <div className="fed-live-wrap">
+        <div className="fed-live-bar">
+            <span className="fed-live-tag">LIVE 4 OS FEDERATION</span>
+            <div className="fed-live-controls">
+                <span className="fed-live-proto">mTLS / E2EE / SSE</span>
+                <button
+                    type="button"
+                    className="fed-play-btn"
+                    onClick={() => setPaused((p) => !p)}
+                    aria-label={paused ? "Resume federation animation" : "Pause federation animation"}
+                >
+                    <i className={paused ? "ri-play-fill" : "ri-pause-fill"} aria-hidden="true" />
+                    <span>{paused ? "Play" : "Live"}</span>
+                </button>
+            </div>
+        </div>
+
+        <svg
+            viewBox="0 0 960 410"
+            className="fed-svg"
+            role="img"
+            aria-label="Animated 4 OS federation showing iOS, macOS, Windows, and Linux collaborating through the Milo relay hub"
+        >
+            <rect x="0" y="0" width="960" height="410" fill={bg} />
+
+            {/* Connection curves */}
+            <path
+                d="M 272 118 Q 372 118 424 178"
+                fill="none"
+                stroke={iosToHub || hubToIos ? fg : border}
+                strokeWidth={iosToHub || hubToIos ? 2.4 : 1.3}
+                strokeDasharray={iosToHub || hubToIos ? undefined : "5 5"}
+            />
+            <path
+                d="M 688 118 Q 588 118 536 178"
+                fill="none"
+                stroke={hubOut || peersIn ? fg : border}
+                strokeWidth={hubOut || peersIn ? 2.4 : 1.3}
+                strokeDasharray={hubOut || peersIn ? undefined : "5 5"}
+            />
+            <path
+                d="M 272 302 Q 372 302 424 242"
+                fill="none"
+                stroke={hubOut || peersIn ? fg : border}
+                strokeWidth={hubOut || peersIn ? 2.4 : 1.3}
+                strokeDasharray={hubOut || peersIn ? undefined : "5 5"}
+            />
+            <path
+                d="M 688 302 Q 588 302 536 242"
+                fill="none"
+                stroke={hubOut || peersIn ? fg : border}
+                strokeWidth={hubOut || peersIn ? 2.4 : 1.3}
+                strokeDasharray={hubOut || peersIn ? undefined : "5 5"}
+            />
+
+            {/* iOS Node (Top-Left) */}
+            <g>
+                <rect
+                    x="32" y="42" width="240" height="148" rx="14"
+                    fill={iosActive ? cardActiveBg : cardBg}
+                    stroke={iosActive ? borderActive : border}
+                    strokeWidth={iosActive ? 1.8 : 1.2}
+                />
+                <g transform="translate(50, 62)" fill="none" stroke={fg} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="4" y="1" width="14" height="22" rx="3" />
+                    <line x1="9" y1="4.5" x2="13" y2="4.5" />
+                    <line x1="9.5" y1="19.5" x2="12.5" y2="19.5" />
+                </g>
+                <text x="82" y="75" className="fed-sans" fontSize="16" fontWeight="700" fill={fg}>iOS</text>
+                <text x="82" y="92" className="fed-mono" fontSize="10.5" fill={muted}>Controller & Push</text>
+                <rect x="182" y="61" width="74" height="20" rx="10" fill={iosActive ? fg : trackBg} />
+                <text x="219" y="74.5" textAnchor="middle" className="fed-mono" fontSize="9.5" fontWeight="600" fill={iosActive ? fgInv : muted}>{iosBadge}</text>
+
+                {phase === 3 ? <g>
+                    <rect x="48" y="108" width="208" height="66" rx="10" fill={fg} />
+                    <text x="60" y="127" className="fed-mono" fontSize="10.5" fontWeight="700" fill={fgInv}>Build green (3 peers)</text>
+                    <rect x="60" y="138" width="68" height="7" rx="3.5" fill={fgInv} opacity="0.95" />
+                    <rect x="60" y="150" width="96" height="7" rx="3.5" fill={fgInv} opacity="0.6" />
+                    <rect x="60" y="162" width="122" height="6" rx="3" fill={fgInv} opacity="0.35" />
+                    <text x="244" y="164" textAnchor="end" className="fed-mono" fontSize="9.5" fill={fgInv} opacity="0.8">IMG</text>
+                </g> : <g>
+                    <rect x="48" y="112" width="208" height="58" rx="10" fill={bg} stroke={border} strokeWidth="1" />
+                    <text x="60" y="133" className="fed-mono" fontSize="10.5" fill={fg}>
+                        {phase === 0 ? "> Fix macOS + Win build" : "> Waiting on 3 OS peers"}
+                    </text>
+                    <text x="60" y="154" className="fed-mono" fontSize="10" fill={muted}>
+                        {phase === 0 ? "mTLS -> Relay Hub" : "Live SSE stream active"}
+                    </text>
+                </g>}
+            </g>
+
+            {/* macOS Node (Top-Right) */}
+            <g>
+                <rect
+                    x="688" y="42" width="240" height="148" rx="14"
+                    fill={workerActive ? cardActiveBg : cardBg}
+                    stroke={workerActive ? borderActive : border}
+                    strokeWidth={workerActive ? 1.8 : 1.2}
+                />
+                <g transform="translate(706, 62)" fill="none" stroke={fg} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="2" y="3" width="20" height="14" rx="2" />
+                    <line x1="0" y1="20" x2="24" y2="20" />
+                </g>
+                <text x="742" y="75" className="fed-sans" fontSize="16" fontWeight="700" fill={fg}>macOS</text>
+                <text x="742" y="92" className="fed-mono" fontSize="10.5" fill={muted}>Xcode & USB Patch</text>
+                <rect x="844" y="61" width="68" height="20" rx="10" fill={workerActive ? fg : trackBg} />
+                <text x="878" y="74.5" textAnchor="middle" className="fed-mono" fontSize="9.5" fontWeight="600" fill={workerActive ? fgInv : muted}>{macBadge}</text>
+
+                <rect x="704" y="112" width="208" height="58" rx="10" fill={bg} stroke={border} strokeWidth="1" />
+                <text x="716" y="132" className="fed-mono" fontSize="10.5" fill={fg}>
+                    {phase === 0 ? "$ idle (arm64 runner)" : (phase === 1 ? "$ xcodebuild release" : "OK  IPA signed  188 ms")}
+                </text>
+                <rect x="716" y="146" width="184" height="8" rx="4" fill={trackBg} />
+                <rect x="716" y="146" width={Math.round(1.84 * barPct)} height="8" rx="4" fill={fg} />
+            </g>
+
+            {/* Windows Node (Bottom-Left) */}
+            <g>
+                <rect
+                    x="32" y="228" width="240" height="148" rx="14"
+                    fill={workerActive ? cardActiveBg : cardBg}
+                    stroke={workerActive ? borderActive : border}
+                    strokeWidth={workerActive ? 1.8 : 1.2}
+                />
+                <g transform="translate(50, 248)" fill="none" stroke={fg} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="2" y="2" width="8.5" height="8.5" rx="1" />
+                    <rect x="13.5" y="2" width="8.5" height="8.5" rx="1" />
+                    <rect x="2" y="13.5" width="8.5" height="8.5" rx="1" />
+                    <rect x="13.5" y="13.5" width="8.5" height="8.5" rx="1" />
+                </g>
+                <text x="84" y="261" className="fed-sans" fontSize="16" fontWeight="700" fill={fg}>Windows</text>
+                <text x="84" y="278" className="fed-mono" fontSize="10.5" fill={muted}>WSL2 & Playwright</text>
+                <rect x="188" y="247" width="68" height="20" rx="10" fill={workerActive ? fg : trackBg} />
+                <text x="222" y="260.5" textAnchor="middle" className="fed-mono" fontSize="9.5" fontWeight="600" fill={workerActive ? fgInv : muted}>{winBadge}</text>
+
+                <rect x="48" y="298" width="208" height="58" rx="10" fill={bg} stroke={border} strokeWidth="1" />
+                <text x="60" y="318" className="fed-mono" fontSize="10.5" fill={fg}>
+                    {phase === 0 ? "$ idle (win64 runner)" : (phase === 1 ? "$ playwright test" : "OK  E2E green  234 ms")}
+                </text>
+                <rect x="60" y="332" width="184" height="8" rx="4" fill={trackBg} />
+                <rect x="60" y="332" width={Math.round(1.84 * barPct)} height="8" rx="4" fill={fg} />
+            </g>
+
+            {/* Linux Node (Bottom-Right) */}
+            <g>
+                <rect
+                    x="688" y="228" width="240" height="148" rx="14"
+                    fill={workerActive ? cardActiveBg : cardBg}
+                    stroke={workerActive ? borderActive : border}
+                    strokeWidth={workerActive ? 1.8 : 1.2}
+                />
+                <g transform="translate(706, 248)" fill="none" stroke={fg} strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="2" y="3" width="20" height="7" rx="1.5" />
+                    <rect x="2" y="13" width="20" height="7" rx="1.5" />
+                    <circle cx="6" cy="6.5" r="0.8" fill={fg} />
+                    <circle cx="6" cy="16.5" r="0.8" fill={fg} />
+                    <line x1="11" y1="6.5" x2="18" y2="6.5" />
+                    <line x1="11" y1="16.5" x2="18" y2="16.5" />
+                </g>
+                <text x="742" y="261" className="fed-sans" fontSize="16" fontWeight="700" fill={fg}>Linux</text>
+                <text x="742" y="278" className="fed-mono" fontSize="10.5" fill={muted}>Daemon & CI</text>
+                <rect x="844" y="247" width="68" height="20" rx="10" fill={workerActive ? fg : trackBg} />
+                <text x="878" y="260.5" textAnchor="middle" className="fed-mono" fontSize="9.5" fontWeight="600" fill={workerActive ? fgInv : muted}>{linBadge}</text>
+
+                <rect x="704" y="298" width="208" height="58" rx="10" fill={bg} stroke={border} strokeWidth="1" />
+                <text x="716" y="318" className="fed-mono" fontSize="10.5" fill={fg}>
+                    {phase === 0 ? "$ idle (ubuntu CI)" : (phase === 1 ? "$ up test --all" : "OK  42 passed  142 ms")}
+                </text>
+                <rect x="716" y="332" width="184" height="8" rx="4" fill={trackBg} />
+                <rect x="716" y="332" width={Math.round(1.84 * barPct)} height="8" rx="4" fill={fg} />
+            </g>
+
+            {/* Central MILO HUB */}
+            <g>
+                <circle
+                    cx="480" cy="210"
+                    r={62 * ringScale}
+                    fill="none"
+                    stroke={fg}
+                    strokeWidth="1.5"
+                    opacity={ringOpacity}
+                />
+                <circle cx="480" cy="210" r="62" fill={fg} />
+                <text x="480" y="206" textAnchor="middle" className="fed-sans" fontSize="18" fontWeight="800" letterSpacing="1.2" fill={fgInv}>MILO</text>
+                <text x="480" y="224" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="600" fill={fgInv} opacity="0.78">{PHASES[phase].hubSub}</text>
+            </g>
+
+            {/* Traveling labeled packets */}
+            {iosToHub ? <g transform={"translate(" + pktIosOut.x + "," + pktIosOut.y + ")"}>
+                <rect x="-34" y="-12" width="68" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>PROMPT</text>
+            </g> : null}
+
+            {hubOut ? <g>
+                <g transform={"translate(" + pktMacOut.x + "," + pktMacOut.y + ")"}>
+                    <rect x="-30" y="-12" width="60" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                    <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>XCODE</text>
+                </g>
+                <g transform={"translate(" + pktWinOut.x + "," + pktWinOut.y + ")"}>
+                    <rect x="-26" y="-12" width="52" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                    <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>E2E</text>
+                </g>
+                <g transform={"translate(" + pktLinOut.x + "," + pktLinOut.y + ")"}>
+                    <rect x="-34" y="-12" width="68" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                    <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>UP TEST</text>
+                </g>
+            </g> : null}
+
+            {peersIn ? <g>
+                <g transform={"translate(" + pktMacIn.x + "," + pktMacIn.y + ")"}>
+                    <rect x="-24" y="-12" width="48" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                    <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>IPA</text>
+                </g>
+                <g transform={"translate(" + pktWinIn.x + "," + pktWinIn.y + ")"}>
+                    <rect x="-30" y="-12" width="60" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                    <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>TRACE</text>
+                </g>
+                <g transform={"translate(" + pktLinIn.x + "," + pktLinIn.y + ")"}>
+                    <rect x="-28" y="-12" width="56" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                    <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>DIFF</text>
+                </g>
+            </g> : null}
+
+            {hubToIos ? <g transform={"translate(" + pktIosIn.x + "," + pktIosIn.y + ")"}>
+                <rect x="-42" y="-12" width="84" height="24" rx="12" fill={fg} stroke={bg} strokeWidth="2" />
+                <text x="0" y="4" textAnchor="middle" className="fed-mono" fontSize="10" fontWeight="700" fill={fgInv}>PUSH + IMG</text>
+            </g> : null}
+        </svg>
+
+        <div className="fed-phase-strip" role="tablist" aria-label="Federation phases">
+            {PHASES.map((p) => <button
+                key={p.id}
+                type="button"
+                role="tab"
+                aria-selected={phase === p.id}
+                className={"fed-phase-btn" + (phase === p.id ? " is-active" : "")}
+                onClick={() => jumpPhase(p.id)}
+            >
+                <span className="fed-phase-code">{p.code}</span>
+                <span>{p.label}</span>
+            </button>)}
+        </div>
+    </div>
+}

@@ -1,127 +1,59 @@
 import { useState } from 'react'
 import { AsciiHeroCanvas } from '../components/AsciiHeroCanvas.upx'
-import { CodeBlock } from '../components/CodeBlock.upx'
-
-const HERO_SNIPPET = `POST /mcp HTTP/1.1
-Host: <server-ip>:8443
-X-Client-Cert-Verify: SUCCESS
-X-Client-Unlock-Key: <device-bound-unlock-key>
-
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "agent_enqueue_task",
-    "arguments": {
-      "prompt": "Run cross-OS federation tests and summarize latency",
-      "model": "codex:gpt-6.3-astra",
-      "effort": "high"
-    }
-  }
-}`
+import { FederationLiveVisual } from '../components/FederationLiveVisual.upx'
 
 const IPHONE_SCREENS = [
     {
         id: "demo",
-        label: "Live Walkthrough",
-        caption: "Sessions, SSE trace, editor, and Light mode",
+        label: "Live",
+        title: "Live Walkthrough",
         src: "/assets/milo_iphone_demo.webp",
-        alt: "Milo iPhone app live animated walkthrough"
+        alt: "Milo iPhone live walkthrough"
     },
     {
         id: "sessions",
-        label: "Project Sessions",
-        caption: "Grouped by workspace with live turn counts",
+        label: "Sessions",
+        title: "Project Sessions",
         src: "/assets/milo_iphone_sessions.webp",
-        alt: "Milo iPhone project-grouped sessions screen"
+        alt: "Milo iPhone project sessions"
     },
     {
         id: "editor",
-        label: "Mobile Editor",
-        caption: "CodeMirror 6 with syntax highlighting and symbol bar",
+        label: "Editor",
+        title: "CodeMirror 6",
         src: "/assets/milo_iphone_editor.webp",
-        alt: "Milo iPhone CodeMirror 6 workspace editor screen"
+        alt: "Milo iPhone mobile code editor"
     },
     {
         id: "light",
-        label: "Light Mode",
-        caption: "Adaptive theme with inline charts and file links",
+        label: "Light",
+        title: "Light Mode",
         src: "/assets/milo_iphone_light.webp",
-        alt: "Milo iPhone light mode conversation with latency chart"
+        alt: "Milo iPhone light mode chat"
     }
 ]
 
 const FEDERATION_SPEC = [
-    {
-        key: "Nodes and Roles",
-        val: "iOS controller and alerts, Linux relay hub and CI, macOS Xcode and USB patching, Windows WSL2 and E2E."
-    },
-    {
-        key: "Transport",
-        val: "Outbound TLS 1.3 mTLS and SSE / WebSocket tunnels through Uplift edge (:8443) or Cloudflare Tunnel."
-    },
-    {
-        key: "Auth and Vault",
-        val: "Offline Root CA, SHA-256 cert pinning, AES-256-GCM RAM vault, optional TOTP 2FA, and Passkey device tokens."
-    },
-    {
-        key: "Task Routing",
-        val: "SQLite WAL queue running parallel sessions across projects (sequential within each session) with live steering."
-    },
-    {
-        key: "Media and Push",
-        val: "HTTP 206 streaming, KTEX texture decoding, and final-response push alerts with image, audio, or video."
-    },
-    {
-        key: "Pairing and Failover",
-        val: "One-time QR pairing from any desktop node (npm run pair:iphone) and Blue-Green reload slots (9001 / 9002)."
-    }
+    { key: "Transport", val: "Outbound TLS 1.3 mTLS & SSE / WebSocket (:8443)." },
+    { key: "Auth & Vault", val: "Offline Root CA, AES-256-GCM RAM vault, Passkey & 2FA." },
+    { key: "Queue", val: "SQLite WAL, 1 to 16 parallel sessions, ordered per thread." },
+    { key: "Pairing", val: "QR pairing from any desktop peer; Blue-Green reloads." }
 ]
 
 const ARCH_LAYERS = [
-    {
-        icon: "ri-server-line",
-        path: "server/",
-        title: "Uplift Edge Server",
-        text: "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT workers). Constant-time mTLS proxy auth, OpenAPI 3.1.0, rate limiting, sendfile(2) SPA delivery, and SSE/MCP forwarding."
-    },
-    {
-        icon: "ri-database-2-line",
-        path: "daemon/",
-        title: "Multi-Agent SQLite Daemon",
-        text: "Written in .up and emitted via uptrans, backed by SQLite WAL. Runs parallel project sessions (sequential per session) after clients disconnect and streams live traces over SSE."
-    },
-    {
-        icon: "ri-shield-keyhole-line",
-        path: "daemon/src/crypto/",
-        title: "Certificate-Bound Vault & 2FA",
-        text: "Encrypts credentials with AES-256-GCM and HKDF-SHA256 DEKs bound to cert fingerprints, zeroizes RAM on drain, and supports optional RFC 6238 TOTP 2FA."
-    },
-    {
-        icon: "ri-folder-shield-2-line",
-        path: "daemon/src/files/",
-        title: "Workspace and Media",
-        text: "Sandboxed directory browser with HTTP 206 Partial Content streaming, on-the-fly Klei .tex (KTEX) to PNG decoding, and mobile CodeMirror 6 editing."
-    },
-    {
-        icon: "ri-smartphone-line",
-        path: "mobile/",
-        title: "Monochrome iOS Client",
-        text: "Adaptive Light and OLED Dark Capacitor app with Swift core, General Chat, project sessions, usage pie chart, collapsible Think trace, and rich final-response alerts."
-    },
-    {
-        icon: "ri-terminal-box-line",
-        path: "mcp-bridge/",
-        title: "Local Stdio MCP Bridge",
-        text: "Forwards desktop JSON-RPC 2.0 stdin/stdout calls over TLS 1.3 mTLS to POST /mcp (protocol 2025-03-26) exposing all 15 queue, project, and workspace tools."
-    }
+    { icon: "ri-server-line", path: "server/", title: "Uplift Edge", text: "Native LLVM 18 mTLS edge server, OpenAPI 3.1, sendfile SPA, and SSE/MCP proxy." },
+    { icon: "ri-database-2-line", path: "daemon/", title: "Multi-Agent Daemon", text: "Runs Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider in SQLite WAL." },
+    { icon: "ri-shield-keyhole-line", path: "crypto/", title: "RAM-Only Vault", text: "HKDF-SHA256 cert-bound keys, Buffer.fill(0) zeroization, and optional TOTP 2FA." },
+    { icon: "ri-folder-shield-2-line", path: "files/", title: "Workspace & Media", text: "Sandboxed explorer, HTTP 206 streaming, KTEX decoding, and mobile CodeMirror 6." },
+    { icon: "ri-smartphone-line", path: "mobile/", title: "iOS Client", text: "Flat monochrome Capacitor app with Swift core, usage charts, and rich media push." },
+    { icon: "ri-terminal-box-line", path: "mcp-bridge/", title: "15 MCP Tools", text: "Local stdio JSON-RPC 2.0 bridge over TLS 1.3 mTLS for desktop AI clients." }
 ]
 
 const LOCAL_CMD = "git clone https://github.com/KennethanCeyer/milo.git"
 
 export func HomePage({ navigate, theme }) {
     const [copiedCmd, setCopiedCmd] = useState(false)
+    const [activeScreen, setActiveScreen] = useState(0)
 
     const copyCmd = () => {
         if typeof navigator !== "undefined" && navigator.clipboard {
@@ -136,88 +68,70 @@ export func HomePage({ navigate, theme }) {
         navigate(path)
     }
 
+    const currentScreen = IPHONE_SCREENS[activeScreen]
+
     return <div>
-        <section className="hero-wrap">
+        <section className="hero-wrap hero-visual-wrap">
             <AsciiHeroCanvas theme={theme} />
             <div className="container">
-                <div className="hero-grid">
-                    <div>
-                        <p className="section-eyebrow">Cross-OS Federation | Multi-Agent Daemon</p>
-                        <h1 className="hero-title">Always-on personal<br />agent daemon.</h1>
+                <div className="hero-visual-grid">
+                    <div className="hero-copy-col">
+                        <p className="section-eyebrow">iOS / macOS / Windows / Linux</p>
+                        <h1 className="hero-title">Code from your phone.<br />Run on every machine.</h1>
                         <p className="hero-desc">
-                            Run Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider across iOS, macOS, Windows, and Linux behind mTLS and an encrypted RAM vault, with rich final-response alerts and media previews.
+                            Dispatch multi-agent coding runs from iPhone, execute across federated workstations behind mTLS and a RAM-only vault, and receive final-response alerts with diffs and media.
                         </p>
                         <div className="btn-row">
-                            <a href="/playground" className="btn-primary" onClick={(e) => go(e, "/playground")}>
+                            <a href="/install" className="btn-primary" onClick={(e) => go(e, "/install")}>
+                                <i className="ri-terminal-line" aria-hidden="true" />
+                                <span>Get Started</span>
+                            </a>
+                            <a href="/playground" className="btn-secondary" onClick={(e) => go(e, "/playground")}>
                                 <i className="ri-shield-check-line" aria-hidden="true" />
                                 <span>Security & MCP Inspector</span>
                             </a>
-                            <a href="/install" className="btn-secondary" onClick={(e) => go(e, "/install")}>
-                                <i className="ri-terminal-line" aria-hidden="true" />
-                                <span>Operations Guide</span>
-                            </a>
                             <a href="/docs" className="btn-secondary" onClick={(e) => go(e, "/docs")}>
                                 <i className="ri-book-open-line" aria-hidden="true" />
-                                <span>Reference Docs</span>
+                                <span>Docs</span>
                             </a>
                         </div>
                         <div className="install-bar">
                             <code className="install-cmd">{LOCAL_CMD}</code>
-                            <button type="button" className="code-action-btn" onClick={copyCmd} aria-label="Copy local build command">
+                            <button type="button" className="code-action-btn" onClick={copyCmd} aria-label="Copy clone command">
                                 <i className={copiedCmd ? "ri-check-line" : "ri-file-copy-line"} aria-hidden="true" />
                             </button>
                         </div>
-                    </div>
 
-                    <div>
-                        <CodeBlock
-                            title="POST /mcp | mTLS + certificate-bound unlock"
-                            lang="http"
-                            code={HERO_SNIPPET}
-                        />
-                    </div>
-                </div>
-            </div>
-        </section>
-
-        <section className="container">
-            <div className="metric-strip">
-                <div className="metric-item">
-                    <span className="metric-value tnum">4 OS Peers</span>
-                    <span className="metric-label">iOS, macOS, Windows, and Linux</span>
-                </div>
-                <div className="metric-item">
-                    <span className="metric-value tnum">TLS 1.3 mTLS</span>
-                    <span className="metric-label">Offline Root CA verified on :8443</span>
-                </div>
-                <div className="metric-item">
-                    <span className="metric-value tnum">AES-256-GCM</span>
-                    <span className="metric-label">HKDF-SHA256 DEK wrap, RAM-only</span>
-                </div>
-                <div className="metric-item">
-                    <span className="metric-value tnum">15 MCP Tools</span>
-                    <span className="metric-label">Streamable HTTP (2025-03-26) + stdio</span>
-                </div>
-            </div>
-        </section>
-
-        <section className="section">
-            <div className="container">
-                <p className="section-eyebrow">iPhone Client</p>
-                <h2 className="section-title">Dispatch runs, read traces, and edit code from your phone</h2>
-                <p className="section-lead">
-                    Adaptive monochrome UI in Light and OLED Dark with live SSE traces, inline media charts, and a CodeMirror 6 workspace editor.
-                </p>
-                <div className="phone-gallery-grid">
-                    {IPHONE_SCREENS.map((screen) => <figure key={screen.id} className="phone-card">
-                        <div className="phone-frame">
-                            <img src={screen.src} alt={screen.alt} className="phone-img" loading="lazy" />
+                        <div className="hero-mini-metrics">
+                            <div><strong className="tnum">4 OS Peers</strong><span>iOS, macOS, Win, Linux</span></div>
+                            <div><strong className="tnum">TLS 1.3 mTLS</strong><span>Offline Root CA</span></div>
+                            <div><strong className="tnum">RAM Vault</strong><span>AES-256-GCM</span></div>
+                            <div><strong className="tnum">15 MCP Tools</strong><span>HTTP + stdio</span></div>
                         </div>
-                        <figcaption className="phone-caption">
-                            <span className="phone-label">{screen.label}</span>
-                            <span className="phone-sub">{screen.caption}</span>
-                        </figcaption>
-                    </figure>)}
+                    </div>
+
+                    <div className="hero-phone-col">
+                        <div className="hero-phone-device">
+                            <div className="hero-phone-notch" aria-hidden="true" />
+                            <img
+                                src={currentScreen.src}
+                                alt={currentScreen.alt}
+                                className="hero-phone-screen"
+                            />
+                        </div>
+                        <div className="hero-phone-tabs" role="tablist" aria-label="iPhone screen preview">
+                            {IPHONE_SCREENS.map((s, idx) => <button
+                                key={s.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={activeScreen === idx}
+                                className={"hero-phone-tab" + (activeScreen === idx ? " is-active" : "")}
+                                onClick={() => setActiveScreen(idx)}
+                            >
+                                {s.label}
+                            </button>)}
+                        </div>
+                    </div>
                 </div>
             </div>
         </section>
@@ -225,26 +139,11 @@ export func HomePage({ navigate, theme }) {
         <section className="section section-muted">
             <div className="container">
                 <p className="section-eyebrow">Cross-OS Federation</p>
-                <h2 className="section-title">iOS, macOS, Windows, and Linux collaborating in real time</h2>
-                <p className="section-lead">
-                    Every OS peer connects outbound to one encrypted relay hub so prompts, builds, Xcode patches, E2E checks, and final media alerts sync without opening home firewall ports.
-                </p>
+                <h2 className="section-title">Four operating systems solving tasks together in real time</h2>
+                <FederationLiveVisual theme={theme} />
 
-                <div className="visual-stage">
-                    <img
-                        src="/assets/federation_live_dark.svg"
-                        alt="Animated 4 OS federation diagram across iOS, macOS, Windows, and Linux"
-                        className="visual-img theme-img-dark"
-                    />
-                    <img
-                        src="/assets/federation_live_light.svg"
-                        alt="Animated 4 OS federation diagram across iOS, macOS, Windows, and Linux"
-                        className="visual-img theme-img-light"
-                    />
-                </div>
-
-                <div className="fed-spec-grid">
-                    {FEDERATION_SPEC.map((item) => <div key={item.key} className="fed-spec-item">
+                <div className="fed-spec-strip">
+                    {FEDERATION_SPEC.map((item) => <div key={item.key} className="fed-spec-cell">
                         <span className="kv-key">{item.key}</span>
                         <span className="kv-val">{item.val}</span>
                     </div>)}
@@ -254,11 +153,25 @@ export func HomePage({ navigate, theme }) {
 
         <section className="section">
             <div className="container">
-                <p className="section-eyebrow">Six-Layer Architecture</p>
-                <h2 className="section-title">Isolated workspaces from mTLS edge to iOS</h2>
-                <p className="section-lead">
-                    Each layer owns one strict boundary so edge authentication, persistent SQLite queue execution, vault cryptography, and mobile ergonomics stay simple to audit.
-                </p>
+                <p className="section-eyebrow">iPhone Client</p>
+                <h2 className="section-title">Real mobile screens in OLED Dark and Light</h2>
+                <div className="phone-gallery-grid">
+                    {IPHONE_SCREENS.map((screen) => <figure key={screen.id} className="phone-card">
+                        <div className="phone-frame">
+                            <img src={screen.src} alt={screen.alt} className="phone-img" loading="lazy" />
+                        </div>
+                        <figcaption className="phone-caption">
+                            <span className="phone-label">{screen.title}</span>
+                        </figcaption>
+                    </figure>)}
+                </div>
+            </div>
+        </section>
+
+        <section className="section section-muted">
+            <div className="container">
+                <p className="section-eyebrow">Architecture</p>
+                <h2 className="section-title">Six focused boundaries</h2>
                 <div className="feature-grid">
                     {ARCH_LAYERS.map((layer) => <div key={layer.path} className="feature-item">
                         <div className="feature-head">
@@ -268,85 +181,6 @@ export func HomePage({ navigate, theme }) {
                         <h3 className="feature-title">{layer.title}</h3>
                         <p className="feature-text">{layer.text}</p>
                     </div>)}
-                </div>
-            </div>
-        </section>
-
-        <section className="section section-muted">
-            <div className="container">
-                <p className="section-eyebrow">Multi-Agent Runtime & Security Posture</p>
-                <h2 className="section-title">Multi-agent routing with fail-closed cryptography</h2>
-                <p className="section-lead">
-                    Switch between Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider mid-session while keeping shared project context, per-model effort memory, and zero plaintext credentials on disk.
-                </p>
-                <div className="split-grid">
-                    <div className="surface-block-bordered">
-                        <h3 className="feature-title">Multi-Agent Model Routing</h3>
-                        <div className="kv-list">
-                            <div className="kv-row">
-                                <span className="kv-key">Model Discovery (GET /api/models & /api/providers)</span>
-                                <span className="kv-val">Discovers available models and CLI readiness across Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider.</span>
-                            </div>
-                            <div className="kv-row">
-                                <span className="kv-key">Effort Persistence & Live Web Search</span>
-                                <span className="kv-val">Remembers the last effort per model on each device. Optional live web search routes to Codex search or Gemini Google Search with logged activity events.</span>
-                            </div>
-                            <div className="kv-row">
-                                <span className="kv-key">Shared Session Context & Attachments</span>
-                                <span className="kv-val">Shares the active project directory and 8 prior completed turns across providers. Accepts up to 6 nonempty attachments (10 MiB total) under milo-uploads.</span>
-                            </div>
-                            <div className="kv-row">
-                                <span className="kv-key">Final-Response Rich Push Alerts</span>
-                                <span className="kv-val">Fires only when a queued task finishes or fails, with a concise title, summary answer, and optional image, video, or audio preview attachments.</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div className="surface-block-bordered">
-                        <h3 className="feature-title">Zero-Plaintext Security Posture</h3>
-                        <div className="kv-list">
-                            <div className="kv-row">
-                                <span className="kv-key">Offline Private Root CA</span>
-                                <span className="kv-val">ca.key never leaves the local workstation. The server stores only ca.crt, TLS server cert/key, and mode 0600 vault.json.</span>
-                            </div>
-                            <div className="kv-row">
-                                <span className="kv-key">Certificate Fingerprint Binding</span>
-                                <span className="kv-val">Every wrapped DEK is encrypted under a KEK derived from the device unlock key salted with the certificate SHA-256 fingerprint (HKDF-SHA256).</span>
-                            </div>
-                            <div className="kv-row">
-                                <span className="kv-key">Linux tmpfs Guard (0x01021994)</span>
-                                <span className="kv-val">Dedicated Codex server login sessions decrypt only into verified Linux tmpfs directories and atomically re-encrypt rotated tokens back into vault.json.</span>
-                            </div>
-                            <div className="kv-row">
-                                <span className="kv-key">Deterministic Buffer.fill(0) Zeroization</span>
-                                <span className="kv-val">Temporary key buffers zero inside finally blocks and RuntimeKeyVault.lock() zeroes activeKeyBuf, codexBuf, and sessionKeyBuf as soon as the queue drains.</span>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </section>
-
-        <section className="section">
-            <div className="container">
-                <p className="section-eyebrow">Quick Navigation</p>
-                <h2 className="section-title">Inspect cryptographic flows, MCP tools, and runbooks</h2>
-                <div className="feature-grid">
-                    <a href="/playground" className="feature-item" onClick={(e) => go(e, "/playground")}>
-                        <i className="ri-lock-password-line feature-icon" aria-hidden="true" />
-                        <h3 className="feature-title">Vault & MCP Inspector</h3>
-                        <p className="feature-text">Step through the 5 stage mTLS vault lifecycle across 3 scenarios and generate copyable JSON-RPC 2.0 payloads for MCP tools.</p>
-                    </a>
-                    <a href="/install" className="feature-item" onClick={(e) => go(e, "/install")}>
-                        <i className="ri-rocket-line feature-icon" aria-hidden="true" />
-                        <h3 className="feature-title">Setup & Operations</h3>
-                        <p className="feature-text">Provision offline PKI, pair iPhone from any federated node, run Blue-Green GCP e2-micro reloads, and configure mcp-bridge.</p>
-                    </a>
-                    <a href="/docs/architecture" className="feature-item" onClick={(e) => go(e, "/docs/architecture")}>
-                        <i className="ri-file-list-3-line feature-icon" aria-hidden="true" />
-                        <h3 className="feature-title">Architecture Reference</h3>
-                        <p className="feature-text">Deep dives into Uplift controllers, SQLite WAL streaming, KTEX decoding, Capacitor haptics, Web Push VAPID, and MCP protocol details.</p>
-                    </a>
                 </div>
             </div>
         </section>
