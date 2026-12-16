@@ -84,29 +84,7 @@ func buildUpstreamWireRequest(c: Context) -> str {
     return sb.str()
 }
 
-## Pumps raw upstream HTTP/SSE bytes from `ufd` directly to detached `cfd` on a background `up` task so long-lived SSE streams never block the `UpliftApp` event-loop worker.
-## @param cfd Detached client socket descriptor (closed on exit).
-## @param ufd Connected upstream daemon socket descriptor (closed on exit).
-func pumpUpstreamProxyFd(cfd: int, ufd: int) -> int {
-    totalSent = 0
-    while true {
-        chunk = net.readFd(ufd, 65536)
-        rc = net.lastStatus()
-        if rc <= 0 { break }
-        if net.writeAllFd(cfd, chunk) < 0 { break }
-        totalSent += rc
-    }
-    if totalSent == 0 {
-        body = "{\"error\":\"Empty upstream response\"}"
-        hdr = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n"
-        net.writeAllFd(cfd, hdr + body)
-    }
-    net.closeFd(ufd)
-    net.closeFd(cfd)
-    return totalSent
-}
-
-## Forwards an authenticated HTTP/SSE/MCP request to Milo's backend daemon and writes or streams the response through `c`.
+## Forwards an authenticated HTTP/SSE/MCP request to Milo's backend daemon and streams the response non-blockingly through `c`.
 ## Supports `mock` stubbing via `"milo.upstream"` returning `"<status>|<body>"` or `"SSE|<frames>"`.
 ## @param c Active uplift request `Context`.
 func forwardToMiloDaemon(c: Context) -> nil {
@@ -154,9 +132,7 @@ func forwardToMiloDaemon(c: Context) -> nil {
     }
 
     if c.clientFd >= 0 {
-        cfd = c.detach()
-        pumpFlow = up pumpUpstreamProxyFd(cfd, ufd)
-        pumpFlow.detach()
+        c.pipeUpstream(ufd)
         return
     }
 
