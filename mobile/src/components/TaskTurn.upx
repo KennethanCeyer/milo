@@ -1,5 +1,5 @@
 import { WorkspaceImage } from './Attachments';
-import { memo, useMemo } from 'react';
+import { memo, useMemo, useState } from 'react';
 import type { TaskRecord, TaskEventRecord } from '../api/client';
 import { effortLabel, isCodex, modelLabel } from '../utils/formatError';
 import { formatDuration } from '../utils/fileLinks';
@@ -18,14 +18,53 @@ interface TurnProps {
   sending: boolean;
 }
 
+interface ParsedCheckIn {
+  reason: string;
+  label: string;
+  checkMeta: string;
+  detail: string;
+}
+
 const empty: TaskEventRecord[] = [];
+
+func parseAutonomousCheckIn(prompt: string): ParsedCheckIn | null {
+  const header = /^\[Autonomous Long-Running Job Check-In:\s*([a-z_]+)\]/m.exec(prompt);
+  if (!header) return null;
+  const reason = header[1];
+  const label = /^Label:\s*(.+)$/m.exec(prompt)?.[1]?.trim() ?? 'Background job';
+  const checkMeta = /^(Check #\d+[^\n]*)$/m.exec(prompt)?.[1]?.trim() ?? '';
+  const detail = /^Wake reason:\s*(.+)$/m.exec(prompt)?.[1]?.trim() ?? '';
+  return { reason, label, checkMeta, detail };
+}
+
+func checkInReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'scheduled': return 'Scheduled check-in';
+    case 'process_exited': return 'Job finished';
+    case 'process_failed': return 'Job failed';
+    case 'process_stopped': return 'Job stopped';
+    case 'error_pattern': return 'Error detected';
+    case 'stalled': return 'Output stalled';
+    case 'job_missing': return 'Job missing';
+    case 'manual': return 'Manual check-in';
+    default: return reason;
+  }
+}
 
 export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReuse, onRetry, onToast, sending }: TurnProps) {
   const { content, steps, sources } = useMemo(() => summarizeEvents(events ?? empty), [events]);
+  const checkIn = useMemo(() => parseAutonomousCheckIn(task.prompt), [task.prompt]);
+  const [checkInExpanded, setCheckInExpanded] = useState(false);
   const running = task.status === 'running';
   const finished = !running && task.status !== 'queued';
   const codex = isCodex(task.model);
   const emptyCompleted = task.status === 'completed' && !content.trim() && events !== undefined;
+  const isAlertCheckIn = checkIn !== null && (
+    checkIn.reason === 'process_failed' ||
+    checkIn.reason === 'error_pattern' ||
+    checkIn.reason === 'stalled' ||
+    checkIn.reason === 'job_missing'
+  );
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(content);
@@ -35,16 +74,39 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
 
   return (
     <article className="task-turn" data-testid={`task-turn-${task.id}`}>
-      <div className="prompt-row">
-        <div className="prompt-bubble">
-          {task.attachments?.map(file => file.mime.startsWith('image/')
-            ? <WorkspaceImage key={file.path} path={file.path} label={file.name} open={onOpenFile} />
-            : <button className="file-link-chip" type="button" key={file.path} onClick={() => onOpenFile(file.path)}>
-                <i className="ri-attachment-line" />{file.name}
-              </button>)}
-          {task.prompt}
+      {checkIn ? (
+        <div className="checkin-banner-wrap" data-testid={`checkin-banner-${task.id}`}>
+          <button
+            type="button"
+            className={`checkin-banner${isAlertCheckIn ? ' is-alert' : ''}`}
+            aria-expanded={checkInExpanded}
+            onClick={() => setCheckInExpanded((v) => !v)}
+          >
+            <i className={isAlertCheckIn ? 'ri-error-warning-line' : 'ri-pulse-line'} aria-hidden="true" />
+            <span className="checkin-banner-main">
+              <strong>{checkInReasonLabel(checkIn.reason)}</strong>
+              <span className="checkin-banner-sub">
+                {checkIn.label}{checkIn.checkMeta ? ` · ${checkIn.checkMeta}` : ''}
+              </span>
+            </span>
+            <i className={checkInExpanded ? 'ri-arrow-up-s-line' : 'ri-arrow-down-s-line'} aria-hidden="true" />
+          </button>
+          {checkInExpanded && (
+            <pre className="checkin-banner-raw mono">{task.prompt}</pre>
+          )}
         </div>
-      </div>
+      ) : (
+        <div className="prompt-row">
+          <div className="prompt-bubble">
+            {task.attachments?.map(file => file.mime.startsWith('image/')
+              ? <WorkspaceImage key={file.path} path={file.path} label={file.name} open={onOpenFile} />
+              : <button className="file-link-chip" type="button" key={file.path} onClick={() => onOpenFile(file.path)}>
+                  <i className="ri-attachment-line" />{file.name}
+                </button>)}
+            {task.prompt}
+          </div>
+        </div>
+      )}
       <div className="response-meta">
         <i className={codex ? 'ri-openai-fill' : 'ri-gemini-fill'} aria-hidden="true" />
         <strong>{codex ? 'Codex' : 'Antigravity'}</strong>
@@ -94,10 +156,12 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
               Retry now
             </button>
           )}
-          <button type="button" onClick={() => onReuse(task)} disabled={sending}>
-            <i className="ri-edit-line" aria-hidden="true" />
-            {task.status === 'completed' ? 'Reuse prompt' : 'Edit & retry'}
-          </button>
+          {!checkIn && (
+            <button type="button" onClick={() => onReuse(task)} disabled={sending}>
+              <i className="ri-edit-line" aria-hidden="true" />
+              {task.status === 'completed' ? 'Reuse prompt' : 'Edit & retry'}
+            </button>
+          )}
         </div>
       )}
     </article>

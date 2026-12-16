@@ -977,7 +977,8 @@ export async func executeWorkspaceTool(
           errorPatterns: Array.isArray(args.errorPatterns) ? args.errorPatterns.map((p) => String(p)) : undefined,
           status: typeof args.status === 'string' ? args.status : undefined,
           incrementRestart: args.incrementRestart === true,
-          lastLogBytes: nextJobLogBytes
+          lastLogBytes: nextJobLogBytes,
+          lastWakeReason: replacementJobId ? null : undefined
         });
         if (!updated) return { ok: false, error: `Job watch not found: ${watchId}` };
         ctx.onJobWatchesChanged?.();

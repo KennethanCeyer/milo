@@ -261,11 +261,21 @@ export class JobSupervisor {
     delta: BackgroundJobLogDelta | null,
     nowMs: number
   ): { reason: WakeReason; detail: string } | null {
+    const nextMs = Date.parse(watch.nextCheckAt);
+    const dueScheduled = !Number.isFinite(nextMs) || nowMs >= nextMs;
+    const terminalWakeAlreadySent =
+      watch.lastWakeReason === 'job_missing' ||
+      watch.lastWakeReason === 'process_stopped' ||
+      watch.lastWakeReason === 'process_failed' ||
+      watch.lastWakeReason === 'process_exited';
+
     if (!job) {
+      if (terminalWakeAlreadySent && !dueScheduled) return null;
       return { reason: 'job_missing', detail: `Background job ${watch.jobId} was not found on disk.` };
     }
 
     if (!job.alive || job.status !== 'running') {
+      if (terminalWakeAlreadySent && !dueScheduled) return null;
       if (job.status === 'stopped') {
         return { reason: 'process_stopped', detail: 'Background job was stopped.' };
       }
@@ -290,9 +300,6 @@ export class JobSupervisor {
         };
       }
     }
-
-    const nextMs = Date.parse(watch.nextCheckAt);
-    const dueScheduled = !Number.isFinite(nextMs) || nowMs >= nextMs;
 
     if (watch.stallThresholdSec > 0.0 && job.silentSec >= watch.stallThresholdSec) {
       const alreadyWokeForSameStall =

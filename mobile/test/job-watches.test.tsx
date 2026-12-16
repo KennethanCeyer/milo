@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DaemonApiClient, type JobWatchSnapshot } from '../src/api/client';
+import { DaemonApiClient, type JobWatchSnapshot, type TaskRecord } from '../src/api/client';
 import { JobWatchesSheet } from '../src/components/JobWatchesSheet';
+import { TaskTurn } from '../src/components/TaskTurn';
 
 afterEach(() => {
   cleanup();
@@ -218,5 +219,59 @@ describe('JobWatchesSheet and DaemonApiClient job watches', () => {
     } as MessageEvent);
     expect(onJobWatchesUpdated).toHaveBeenCalledWith({ watches: SAMPLE_WATCHES, activeCount: 1 });
     unsub();
+  });
+
+  it('renders autonomous job check-in prompts as a compact collapsible banner in TaskTurn', () => {
+    const checkInTask: TaskRecord = {
+      id: 'tsk_checkin_1',
+      prompt: [
+        '[Autonomous Long-Running Job Check-In: error_pattern]',
+        'Wake reason: Matched error pattern "CUDA out of memory" in new job output.',
+        'Watch ID: wat_aaa111',
+        'Job ID: job_1234567890',
+        'Label: 7-day LLM pretraining',
+        'Goal: Train checkpoint for 7 days',
+        'Check #6 | Restarts used: 1/3',
+        '',
+        'Supervisor instructions: diagnose and restart.'
+      ].join('\n'),
+      model: 'gemini-4-neon',
+      thinkingBudget: 4096,
+      status: 'completed',
+      sessionId: 'ses_train1',
+      position: 1,
+      clientCn: 'supervisor',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      startedAt: '2026-12-16T00:00:01.000Z',
+      completedAt: '2026-12-16T00:00:10.000Z'
+    };
+
+    render(
+      <TaskTurn
+        task={checkInTask}
+        events={[
+          {
+            id: 1,
+            taskId: 'tsk_checkin_1',
+            type: 'content',
+            payload: { text: 'Detected OOM, lowered batch size, and restarted training.' },
+            createdAt: '2026-12-16T00:00:08.000Z'
+          }
+        ]}
+        onOpenFile={vi.fn()}
+        onReuse={vi.fn()}
+        onToast={vi.fn()}
+        sending={false}
+      />
+    );
+
+    expect(screen.getByTestId('checkin-banner-tsk_checkin_1')).toBeTruthy();
+    expect(screen.getByText('Error detected')).toBeTruthy();
+    expect(screen.getByText(/7-day LLM pretraining · Check #6/)).toBeTruthy();
+    expect(screen.queryByText(/Supervisor instructions: diagnose and restart/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Reuse prompt/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /Error detected/i }));
+    expect(screen.getByText(/Supervisor instructions: diagnose and restart/)).toBeTruthy();
   });
 });

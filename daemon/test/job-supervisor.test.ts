@@ -483,4 +483,80 @@ describe('Long-running background jobs & autonomous JobSupervisor', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('prevents tight spin-loop re-wakes on exited jobs until nextCheckAt and resets wake reason on job replacement', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-job-backoff-'));
+    const ws = new WorkspaceManager(path.join(tmp, 'ws'));
+    const jobs = new BackgroundJobManager(path.join(tmp, 'ws'), path.join(tmp, 'jobs'));
+    const db = new DaemonDatabase(path.join(tmp, 'daemon.sqlite'));
+    const fp = 'bb'.repeat(32);
+    const { vault: vaultFile, clientUnlockKeys } = createEncryptedVault('gemini-test-key', [
+      { label: 'dev', fingerprint: fp }
+    ]);
+    const vault = new RuntimeKeyVault(vaultFile);
+    vault.unlock(fp, clientUnlockKeys.dev);
+
+    const wokePrompts: string[] = [];
+    const provider: ModelProvider = {
+      async *streamTurn(params): AsyncIterable<StreamChunk> {
+        wokePrompts.push(JSON.stringify(params.contents));
+        // Deliberately forget to call complete_job_watch to simulate an interrupted/incomplete turn
+        yield { kind: 'text', text: 'Noted.' };
+      }
+    };
+    const runner = new AgentRunner({ workspace: ws, provider, jobs });
+    const queue = new QueueManager({ db, vault, runner, jobs, autoLockOnDrain: false });
+    const supervisor = new JobSupervisor({ db, jobs, queue, vault, tickMs: 500 });
+
+    let replacementJobId = '';
+    try {
+      const finished = jobs.startJob({ command: 'echo quick && exit 0', label: 'quick-exit' });
+      for (let i = 0; i < 40; i++) {
+        if (!jobs.inspectJob(finished.id)?.alive) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const watch = db.createJobWatch({
+        jobId: finished.id,
+        model: 'gemini-4-neon',
+        label: 'quick-exit',
+        goal: 'Finish quickly',
+        checkIntervalSec: 600
+      });
+
+      // First tick wakes immediately for process_exited
+      const firstWake = await supervisor.tick(Date.now());
+      expect(firstWake).toBe(1);
+      await queue.waitForIdle();
+
+      // Immediate second tick must NOT spin-loop even though job is still dead and watch wasn't completed
+      const secondWake = await supervisor.tick(Date.now() + 5_000);
+      expect(secondWake).toBe(0);
+      expect(wokePrompts.length).toBe(1);
+
+      // Replacing jobId via update_job_watch resets lastWakeReason so a new job failing wakes immediately
+      const secondJob = jobs.startJob({ command: 'echo boom && exit 1', label: 'retry-job' });
+      replacementJobId = secondJob.id;
+      for (let i = 0; i < 40; i++) {
+        if (!jobs.inspectJob(secondJob.id)?.alive) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const updRes = await executeWorkspaceTool(
+        ws,
+        'update_job_watch',
+        { watchId: watch.id, jobId: secondJob.id, incrementRestart: true, nextCheckSeconds: 600 },
+        undefined,
+        { db, jobs }
+      ) as { ok: boolean };
+      expect(updRes.ok).toBe(true);
+      expect(db.getJobWatch(watch.id)?.lastWakeReason).toBeNull();
+      const thirdWake = await supervisor.tick(Date.now() + 10_000);
+      expect(thirdWake).toBe(1);
+      await queue.waitForIdle();
+    } finally {
+      supervisor.stop();
+      if (replacementJobId) await jobs.stopJob(replacementJobId);
+      db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
