@@ -121,14 +121,128 @@ export interface TaskDetail extends TaskRecord {
   steerings: SteeringRecord[];
 }
 
+export type AuthPrincipalType = 'mtls' | 'passkey' | 'device_token';
+
+export type AuthScope =
+  | 'ui:full'
+  | 'mcp:read'
+  | 'mcp:write'
+  | 'queue:manage'
+  | 'host_actions:write'
+  | 'vault:unlock'
+  | 'admin:devices';
+
+export interface AuthSessionResponse {
+  authenticated: boolean;
+  authModes: {
+    mtls: boolean;
+    passkey: boolean;
+    deviceToken: boolean;
+    tunnel: boolean;
+  };
+  webAuthn: {
+    rpId: string;
+    prfSalt: string;
+    passkeyCount: number;
+  };
+  client: {
+    principalId: string;
+    principalType: AuthPrincipalType;
+    cn: string;
+    fingerprint: string;
+    scopes: AuthScope[];
+  } | null;
+  vault: {
+    version?: number;
+    unlocked: boolean;
+    hasPassphrase: boolean;
+  };
+}
+
+export interface EnrolledPasskeyItem {
+  id: string;
+  label: string;
+  algorithm: number;
+  signCount: number;
+  transports: string[];
+  prfSupported: boolean;
+  vaultBound: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface ActiveAuthSessionItem {
+  id: string;
+  idHash: string;
+  principalId: string;
+  principalLabel: string;
+  scopes: AuthScope[];
+  current: boolean;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+}
+
+export interface DeviceTokenItem {
+  id: string;
+  label: string;
+  scopes: AuthScope[];
+  vaultBound: boolean;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+}
+
+export interface AuthInviteItem {
+  id: string;
+  label: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface LegacyMtlsClientItem {
+  label: string;
+  fingerprint: string;
+  revoked: boolean;
+  createdAt: string;
+}
+
+export interface AuthDevicesResponse {
+  passkeys: EnrolledPasskeyItem[];
+  sessions: ActiveAuthSessionItem[];
+  deviceTokens: DeviceTokenItem[];
+  invites: AuthInviteItem[];
+  mtlsClients: LegacyMtlsClientItem[];
+  vault: VaultStatus;
+  availableScopes: AuthScope[];
+}
+
+export interface CreateDeviceTokenResponse {
+  token: string;
+  unlockKey: string | null;
+  deviceToken: DeviceTokenItem;
+}
+
+export interface CreateAuthInviteResponse {
+  code: string;
+  enrollUrl: string;
+  invite: AuthInviteItem;
+}
+
 export interface VaultStatus {
+  version?: number;
   codexConfigured?: boolean;
   providerKeysConfigured?: boolean;
   providerKeyNames?: string[];
   unlocked: boolean;
   unlockedBy: string | null;
+  unlockedByPrincipalId?: string | null;
   unlockedAt: string | null;
   authorizedClients: number;
+  v2Principals?: number;
+  hasPassphrase?: boolean;
 }
 
 export interface ConcurrencySettings {
@@ -142,7 +256,13 @@ export interface ConcurrencySettings {
 export interface DaemonStatusResponse {
   status: string;
   startedAt: string;
-  client: { cn: string; fingerprint: string };
+  client: {
+    cn: string;
+    fingerprint: string;
+    principalId?: string;
+    principalType?: AuthPrincipalType;
+    scopes?: AuthScope[];
+  };
   vault: VaultStatus;
   providers?: import('../utils/formatError').AgentProviderInfo[];
   twoFactor?: TwoFactorStatus;
@@ -526,8 +646,97 @@ export class DaemonApiClient {
     return this.request('/api/status');
   }
 
-  unlockVault(): Promise<{ vault: VaultStatus }> {
-    return this.request('/api/vault/unlock', { method: 'POST' });
+  getAuthSession(): Promise<AuthSessionResponse> {
+    return this.request('/api/auth/session');
+  }
+
+  beginPasskeyLogin(): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.request('/api/auth/passkey/login/options', { method: 'POST', body: '{}' });
+  }
+
+  verifyPasskeyLogin(payload: {
+    challengeId: string;
+    credentialId: string;
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+    prfKey?: string;
+  }): Promise<{ authenticated: boolean; vaultUnlocked: boolean; vault: VaultStatus }> {
+    return this.request('/api/auth/passkey/login/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  beginPasskeyRegister(input?: { label?: string; inviteCode?: string }): Promise<{ challengeId: string; options: Record<string, unknown> }> {
+    return this.request('/api/auth/passkey/register/options', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {})
+    });
+  }
+
+  verifyPasskeyRegister(payload: {
+    challengeId: string;
+    label?: string;
+    clientDataJSON: string;
+    attestationObject: string;
+    transports?: string[];
+    prfKey?: string;
+    prfSupported?: boolean;
+  }): Promise<{ credential: { id: string; label: string; vaultBound: boolean }; vault: VaultStatus }> {
+    return this.request('/api/auth/passkey/register/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  recoveryUnlock(passphrase: string, totpCode?: string): Promise<{ authenticated: boolean; vault: VaultStatus }> {
+    return this.request('/api/auth/recovery/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase, totpCode })
+    });
+  }
+
+  logout(): Promise<{ loggedOut: boolean }> {
+    return this.request('/api/auth/logout', { method: 'POST', body: '{}' });
+  }
+
+  listAuthDevices(): Promise<AuthDevicesResponse> {
+    return this.request('/api/auth/devices');
+  }
+
+  createDeviceToken(input: { label: string; scopes: AuthScope[]; ttlDays?: number | null }): Promise<CreateDeviceTokenResponse> {
+    return this.request('/api/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+  }
+
+  createAuthInvite(label: string, ttlSeconds = 600): Promise<CreateAuthInviteResponse> {
+    return this.request('/api/auth/invites', {
+      method: 'POST',
+      body: JSON.stringify({ label, ttlSeconds })
+    });
+  }
+
+  revokeAuthDevice(kind: 'passkey' | 'token' | 'session' | 'invite' | 'mtls', id: string): Promise<{ revoked: boolean; vault: VaultStatus }> {
+    return this.request(`/api/auth/devices/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    });
+  }
+
+  setVaultPassphrase(passphrase: string): Promise<{ vault: VaultStatus }> {
+    return this.request('/api/vault/passphrase', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase })
+    });
+  }
+
+  unlockVault(opts?: { passphrase?: string; prfKey?: string; unlockKey?: string }): Promise<{ vault: VaultStatus }> {
+    return this.request('/api/vault/unlock', {
+      method: 'POST',
+      ...(opts ? { body: JSON.stringify(opts) } : {})
+    });
   }
 
   lockVault(): Promise<{ vault: VaultStatus }> {

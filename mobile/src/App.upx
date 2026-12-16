@@ -6,6 +6,7 @@ import {
   bootstrapPairFromHash,
   DaemonApiClient,
   isRetryableClientError,
+  type AuthSessionResponse,
   type DaemonStatusResponse,
   type HostActionRecord,
   type JobWatchSnapshot,
@@ -28,6 +29,9 @@ import { NewSessionSheet } from './components/NewSessionSheet';
 import { SessionsHomeView } from './components/SessionsHomeView';
 import { SettingsSheet, type ThemePreference } from './components/SettingsSheet';
 import { TwoFactorGate } from './components/TwoFactorGate';
+import { PasskeyAuthGate } from './components/PasskeyAuthGate';
+import { VaultUnlockModal } from './components/VaultUnlockModal';
+import { extractEnrollInviteCodeFromHash } from './utils/webauthn';
 import { UsageSheet } from './components/UsageSheet';
 import { detectProvider, effortLabel, isCodex, modelLabel, formatErrorMessage } from './utils/formatError';
 import { nativeNotifyCompletion, nativeSetTheme, nativeSyncTasks } from './utils/nativeBridge';
@@ -110,6 +114,10 @@ export func App({ apiClient }: AppProps) {
   const selection = useModels(api);
   const { model, models, current, effort, efforts, changeEffort, reuse } = selection;
   const [status, setStatus] = useState<DaemonStatusResponse | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null);
+  const [initialInviteCode, setInitialInviteCode] = useState<string | null>(() => extractEnrollInviteCodeFromHash());
+  const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
@@ -256,6 +264,7 @@ export func App({ apiClient }: AppProps) {
     const revision = queueRevision.current;
     try {
       const st = await api.getStatus();
+      setAuthRequired(false);
       setStatus(st);
       if (st.twoFactor?.enabled && !st.twoFactor.verified) {
         return;
@@ -272,7 +281,22 @@ export func App({ apiClient }: AppProps) {
       if (jw) setJobWatches(jw.watches);
       if (queueRevision.current === revision) setTasks(q.tasks);
       reconcile();
-    } catch {
+    } catch (err) {
+      const e = err as { statusCode?: number; status?: number; twoFactorRequired?: boolean };
+      const code = e?.statusCode ?? e?.status;
+      if (code === 401 && !e?.twoFactorRequired) {
+        try {
+          const sess = await api.getAuthSession();
+          setAuthSession(sess);
+          if (!sess.authenticated) {
+            setAuthRequired(true);
+            return;
+          }
+        } catch {
+          setAuthRequired(true);
+          return;
+        }
+      }
       # Transient connectivity error handled on next poll/visibility change
     }
   };
@@ -710,6 +734,28 @@ export func App({ apiClient }: AppProps) {
     setComposerText(task.prompt);
     inputRef.current?.focus();
   }, [activeSessionId, composerText, showToast, reuse]);
+
+  if (authRequired || (initialInviteCode && !status)) {
+    return (
+      <div className="app-shell">
+        <PasskeyAuthGate
+          api={api}
+          authSession={authSession}
+          initialInviteCode={initialInviteCode}
+          onAuthenticated={({ vaultUnlocked }) => {
+            setAuthRequired(false);
+            setInitialInviteCode(null);
+            if (!vaultUnlocked) {
+              setVaultModalOpen(true);
+            }
+            void refreshAll();
+            showToast('Signed in with Passkey');
+          }}
+        />
+        <Toast message={toast ?? undefined} visible={Boolean(toast)} testId="toast" />
+      </div>
+    );
+  }
 
   if (twoFactorBlocked && status?.twoFactor) {
     return (
@@ -1208,6 +1254,18 @@ export func App({ apiClient }: AppProps) {
         onClose={() => setQueueSheetOpen(false)}
       />
 
+      <VaultUnlockModal
+        open={vaultModalOpen}
+        onClose={() => setVaultModalOpen(false)}
+        api={api}
+        hasPassphrase={Boolean(status?.vault.hasPassphrase ?? authSession?.vault.hasPassphrase)}
+        onUnlocked={(nextVault) => {
+          setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev));
+          void selection.refresh(true);
+          showToast('RAM Vault unlocked');
+        }}
+      />
+
       <SettingsSheet
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -1241,6 +1299,15 @@ export func App({ apiClient }: AppProps) {
           } catch (err) {
             showToast(err instanceof Error ? err.message : 'Lock failed');
           }
+        }}
+        onVaultChange={(nextVault) => {
+          setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev));
+        }}
+        onSignedOut={() => {
+          setSettingsOpen(false);
+          setStatus(null);
+          setAuthRequired(true);
+          showToast('Signed out');
         }}
         onChangeModel={changeModel}
         onChangeTheme={changeTheme}

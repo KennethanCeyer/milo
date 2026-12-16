@@ -1,0 +1,77 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import QRCode from 'qrcode';
+import { DaemonDatabase } from '../db/database.js';
+import { mintOpaqueSecret } from '../crypto/webauthn.js';
+
+export func parseTtlSeconds(raw: string | undefined, fallback = 600.0): number {
+  if (!raw) return fallback;
+  const trimmed = raw.trim().toLowerCase();
+  const match = /^(\d+)(s|m|h)?$/.exec(trimmed);
+  if (!match) return fallback;
+  const val = Number(match[1]);
+  const unit = match[2] ?? 's';
+  if (unit === 'h') return Math.min(86400.0, Math.max(60.0, val * 3600.0));
+  if (unit === 'm') return Math.min(86400.0, Math.max(60.0, val * 60.0));
+  return Math.min(86400.0, Math.max(60.0, val));
+}
+
+export func runCreateAuthInvite(args: string[]): {
+  ok: boolean;
+  inviteId: string;
+  label: string;
+  code: string;
+  expiresAt: string;
+  enrollUrl: string;
+} {
+  const getArg = (flag: string): string | undefined => {
+    const eq = args.find((a) => a.startsWith(`${flag}=`));
+    if (eq) return eq.slice(flag.length + 1);
+    const idx = args.indexOf(flag);
+    return idx >= 0 && args[idx + 1] ? args[idx + 1] : undefined;
+  };
+
+  const dataDir = process.env.MILO_DATA_DIR || process.env.AGY_DATA_DIR || '/var/lib/agy-daemon';
+  const dbPath = getArg('--db') || path.join(dataDir, 'daemon.sqlite');
+  const label = getArg('--label') || 'New Device';
+  const ttlSec = parseTtlSeconds(getArg('--ttl'), 600);
+  const baseUrl = (getArg('--url') || process.env.MILO_PUBLIC_URL || 'https://next.milo.example.com').replace(/\/+$/, '');
+
+  const db = new DaemonDatabase(dbPath);
+  try {
+    const { raw, hash } = mintOpaqueSecret(32);
+    const invite = db.createAuthInvite({
+      label,
+      codeHash: hash,
+      createdBy: 'cli:auth-invite',
+      ttlSeconds: ttlSec
+    });
+    db.logAudit('local-operator', 'auth-invite-cli', 'auth_invite_create', `${invite.id}:${invite.label}`);
+    const enrollUrl = `${baseUrl}/enroll#code=${encodeURIComponent(raw)}`;
+    return {
+      ok: true,
+      inviteId: invite.id,
+      label: invite.label,
+      code: raw,
+      expiresAt: invite.expiresAt,
+      enrollUrl
+    };
+  } finally {
+    db.close();
+  }
+}
+
+const isMain = process.argv[1] && path.basename(process.argv[1]).startsWith('auth-invite');
+if (isMain) {
+  const res = runCreateAuthInvite(process.argv.slice(2));
+  console.log(`Passkey Enrollment Invite Created (${res.inviteId})`);
+  console.log(`Label:      ${res.label}`);
+  console.log(`Expires At: ${res.expiresAt}`);
+  console.log(`Invite Code: ${res.code}`);
+  console.log(`Enroll URL:  ${res.enrollUrl}`);
+  QRCode.toString(res.enrollUrl, { type: 'terminal', small: true })
+    .then((qr) => {
+      console.log('\n' + qr);
+    })
+    .catch(() => { /* ignore QR render failure */ });
+}

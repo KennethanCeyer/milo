@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { MtlsMcpBridge } from './bridge.js';
 
 func requireEnv(primary: string, legacy: string): string {
@@ -9,14 +12,33 @@ func requireEnv(primary: string, legacy: string): string {
   return value;
 }
 
+func optionalEnv(primary: string, legacy?: string): string | undefined {
+  const value = process.env[primary] ?? (legacy ? process.env[legacy] : undefined);
+  return value && value.trim() ? value.trim() : undefined;
+}
+
+const serverUrl = requireEnv('MILO_REMOTE_URL', 'AGY_REMOTE_URL');
+const deviceToken = optionalEnv('MILO_DEVICE_TOKEN');
+const explicitTokenFile = optionalEnv('MILO_TOKEN_FILE');
+const defaultTokenFile = path.join(os.homedir(), '.milo', 'token');
+const caCertPath = optionalEnv('MILO_CA_CERT', 'AGY_CA_CERT');
+const clientCertPath = optionalEnv('MILO_CLIENT_CERT', 'AGY_CLIENT_CERT');
+const clientKeyPath = optionalEnv('MILO_CLIENT_KEY', 'AGY_CLIENT_KEY');
+const unlockKeyPath = optionalEnv('MILO_UNLOCK_KEY_FILE', 'AGY_UNLOCK_KEY_FILE');
+
+const tokenFilePath = explicitTokenFile
+  ?? (!deviceToken && !clientCertPath && fs.existsSync(defaultTokenFile) ? defaultTokenFile : undefined);
+
 const bridge = new MtlsMcpBridge({
-  serverUrl: requireEnv('MILO_REMOTE_URL', 'AGY_REMOTE_URL'),
-  caCertPath: requireEnv('MILO_CA_CERT', 'AGY_CA_CERT'),
-  clientCertPath: requireEnv('MILO_CLIENT_CERT', 'AGY_CLIENT_CERT'),
-  clientKeyPath: requireEnv('MILO_CLIENT_KEY', 'AGY_CLIENT_KEY'),
-  unlockKeyPath: requireEnv('MILO_UNLOCK_KEY_FILE', 'AGY_UNLOCK_KEY_FILE'),
-  twoFactorToken: process.env.MILO_2FA_TOKEN ?? process.env.AGY_2FA_TOKEN,
-  twoFactorCode: process.env.MILO_2FA_CODE ?? process.env.AGY_2FA_CODE
+  serverUrl,
+  deviceToken,
+  tokenFilePath,
+  caCertPath,
+  clientCertPath,
+  clientKeyPath,
+  unlockKeyPath,
+  twoFactorToken: optionalEnv('MILO_2FA_TOKEN', 'AGY_2FA_TOKEN'),
+  twoFactorCode: optionalEnv('MILO_2FA_CODE', 'AGY_2FA_CODE')
 });
 
 bridge.attachStdio();

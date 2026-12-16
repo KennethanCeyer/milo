@@ -89,6 +89,12 @@ async func main(): Promise<void> {
 
   const resolvedStaticDir = fs.existsSync(staticDir) ? staticDir : undefined;
   const resolvedFallbackDir = fs.existsSync(fallbackStaticDir) ? fallbackStaticDir : undefined;
+  const webAuthnRpId = getEnvFirst(['MILO_WEBAUTHN_RP_ID']);
+  const webAuthnAllowedOriginsRaw = getEnvFirst(['MILO_WEBAUTHN_ALLOWED_ORIGINS']);
+  const webAuthnAllowedOrigins = webAuthnAllowedOriginsRaw
+    ? webAuthnAllowedOriginsRaw.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined;
+  const passkeyEnabled = getEnvFirst(['MILO_AUTH_PASSKEY_ENABLED'], '1') !== '0';
 
   const server = new DaemonServer({
     push,
@@ -102,7 +108,10 @@ async func main(): Promise<void> {
     tls,
     trustedProxySecret,
     staticDir: resolvedStaticDir,
-    fallbackStaticDir: resolvedFallbackDir
+    fallbackStaticDir: resolvedFallbackDir,
+    webAuthnRpId,
+    webAuthnAllowedOrigins,
+    passkeyEnabled
   });
 
   const upliftDisabled = getEnvFirst(['MILO_UPLIFT_DISABLED', 'AGY_UPLIFT_DISABLED']) === 'true';

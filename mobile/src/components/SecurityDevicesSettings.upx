@@ -1,0 +1,539 @@
+import { useEffect, useState } from 'react';
+import { StatusBadge } from 'wrapup';
+import type {
+  AuthDevicesResponse,
+  AuthScope,
+  CreateAuthInviteResponse,
+  CreateDeviceTokenResponse,
+  DaemonApiClient,
+  VaultStatus
+} from '../api/client';
+import { isWebAuthnSupported, runPasskeyRegistration } from '../utils/webauthn';
+
+const SCOPE_LABELS: Array<{ scope: AuthScope; label: string }> = [
+  { scope: 'ui:full', label: 'UI Full' },
+  { scope: 'mcp:read', label: 'MCP Read' },
+  { scope: 'mcp:write', label: 'MCP Write' },
+  { scope: 'queue:manage', label: 'Queue' },
+  { scope: 'host_actions:write', label: 'Host Actions' },
+  { scope: 'vault:unlock', label: 'Vault Unlock' },
+  { scope: 'admin:devices', label: 'Admin Devices' }
+];
+
+interface SecurityDevicesSettingsProps {
+  api: DaemonApiClient;
+  principalType?: string;
+  vaultUnlocked: boolean;
+  onVaultChange?: (vault: VaultStatus) => void;
+  onSignedOut?: () => void;
+  onToast?: (msg: string) => void;
+}
+
+export func SecurityDevicesSettings({
+  api,
+  principalType,
+  vaultUnlocked,
+  onVaultChange,
+  onSignedOut,
+  onToast
+}: SecurityDevicesSettingsProps) {
+  const [devices, setDevices] = useState<AuthDevicesResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [passkeyLabel, setPasskeyLabel] = useState('');
+  const [busyPasskey, setBusyPasskey] = useState(false);
+
+  const [inviteLabel, setInviteLabel] = useState('');
+  const [createdInvite, setCreatedInvite] = useState<CreateAuthInviteResponse | null>(null);
+
+  const [tokenLabel, setTokenLabel] = useState('');
+  const [tokenTtlDays, setTokenTtlDays] = useState('90');
+  const [tokenScopes, setTokenScopes] = useState<AuthScope[]>(['mcp:read', 'mcp:write', 'queue:manage']);
+  const [createdToken, setCreatedToken] = useState<CreateDeviceTokenResponse | null>(null);
+  const [busyToken, setBusyToken] = useState(false);
+
+  const [newPassphrase, setNewPassphrase] = useState('');
+  const [busyPassphrase, setBusyPassphrase] = useState(false);
+
+  const loadDevices = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await api.listAuthDevices();
+      setDevices(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load devices');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadDevices();
+  }, []);
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onToast?.(`Copied ${label}`);
+    } catch {
+      onToast?.(`Copy failed — select ${label} manually`);
+    }
+  };
+
+  const handleEnrollPasskey = async () => {
+    setBusyPasskey(true);
+    setError(null);
+    try {
+      const label = passkeyLabel.trim() || 'This Device';
+      const { challengeId, options } = await api.beginPasskeyRegister({ label });
+      const attestation = await runPasskeyRegistration(options);
+      const res = await api.verifyPasskeyRegister({
+        challengeId,
+        label,
+        clientDataJSON: attestation.clientDataJSON,
+        attestationObject: attestation.attestationObject,
+        transports: attestation.transports,
+        prfKey: attestation.prfKey,
+        prfSupported: attestation.prfSupported
+      });
+      setPasskeyLabel('');
+      onVaultChange?.(res.vault);
+      onToast?.(`Passkey "${res.credential.label}" enrolled`);
+      await loadDevices();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey enrollment failed');
+    } finally {
+      setBusyPasskey(false);
+    }
+  };
+
+  const handleCreateInvite = async () => {
+    setError(null);
+    try {
+      const res = await api.createAuthInvite(inviteLabel.trim() || 'New Device', 600);
+      setCreatedInvite(res);
+      setInviteLabel('');
+      onToast?.('Single-use enrollment invite created');
+      await loadDevices();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create invite');
+    }
+  };
+
+  const toggleScope = (scope: AuthScope) => {
+    setTokenScopes((prev) =>
+      prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]
+    );
+  };
+
+  const handleCreateToken = async () => {
+    const label = tokenLabel.trim();
+    if (!label) {
+      setError('Enter a label for the Scoped Device Token (e.g. pc-mcp).');
+      return;
+    }
+    if (tokenScopes.length === 0) {
+      setError('Select at least one scope.');
+      return;
+    }
+    setBusyToken(true);
+    setError(null);
+    try {
+      const ttl = tokenTtlDays === 'never' ? null : Number(tokenTtlDays);
+      const res = await api.createDeviceToken({
+        label,
+        scopes: tokenScopes,
+        ttlDays: ttl
+      });
+      setCreatedToken(res);
+      setTokenLabel('');
+      onToast?.(`Device token "${label}" created (shown once)`);
+      await loadDevices();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create device token');
+    } finally {
+      setBusyToken(false);
+    }
+  };
+
+  const handleRevoke = async (kind: 'passkey' | 'token' | 'session' | 'invite' | 'mtls', id: string) => {
+    setError(null);
+    try {
+      const res = await api.revokeAuthDevice(kind, id);
+      onVaultChange?.(res.vault);
+      onToast?.(`Revoked ${kind}`);
+      await loadDevices();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Revoke failed');
+    }
+  };
+
+  const handleSavePassphrase = async () => {
+    if (newPassphrase.length < 12) {
+      setError('Vault passphrase must be at least 12 characters.');
+      return;
+    }
+    setBusyPassphrase(true);
+    setError(null);
+    try {
+      const res = await api.setVaultPassphrase(newPassphrase);
+      setNewPassphrase('');
+      onVaultChange?.(res.vault);
+      onToast?.('Vault recovery passphrase saved');
+      await loadDevices();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to set passphrase');
+    } finally {
+      setBusyPassphrase(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await api.logout();
+      onSignedOut?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sign out failed');
+    }
+  };
+
+  return (
+    <div className="field-group" data-testid="security-devices-settings">
+      <div className="model-settings-head">
+        <span className="field-label">Security & Devices</span>
+        <button type="button" onClick={() => void loadDevices()} disabled={loading} aria-label="Refresh devices">
+          <i className={'ri-refresh-line' + (loading ? ' spin' : '')} aria-hidden="true" />
+          <span>{loading ? 'Loading...' : 'Refresh'}</span>
+        </button>
+      </div>
+
+      {error && (
+        <p className="twofa-error" role="alert" data-testid="security-devices-error">
+          {error}
+        </p>
+      )}
+
+      {/* Passkey Enrollment */}
+      <div className="security-card">
+        <div className="security-card-head">
+          <span className="security-card-title">
+            <i className="ri-fingerprint-line" aria-hidden="true" /> Passkeys
+          </span>
+          <StatusBadge
+            tone={(devices?.passkeys.length ?? 0) > 0 ? 'completed' : 'neutral'}
+            label={`${devices?.passkeys.length ?? 0} enrolled`}
+          />
+        </div>
+        <div className="security-inline-row">
+          <input
+            type="text"
+            className="field-input"
+            data-testid="new-passkey-label-input"
+            value={passkeyLabel}
+            onChange={(e) => setPasskeyLabel(e.target.value)}
+            placeholder="Label (e.g. iPhone, MacBook)"
+          />
+          <button
+            type="button"
+            className="secondary-btn"
+            data-testid="enroll-passkey-btn"
+            disabled={busyPasskey || !isWebAuthnSupported()}
+            onClick={() => void handleEnrollPasskey()}
+          >
+            <i className="ri-add-line" aria-hidden="true" />
+            <span>{busyPasskey ? 'Enrolling...' : 'Add Passkey'}</span>
+          </button>
+        </div>
+
+        <div className="security-inline-row">
+          <input
+            type="text"
+            className="field-input"
+            data-testid="new-invite-label-input"
+            value={inviteLabel}
+            onChange={(e) => setInviteLabel(e.target.value)}
+            placeholder="Invite label for another device"
+          />
+          <button
+            type="button"
+            className="secondary-btn"
+            data-testid="create-invite-btn"
+            onClick={() => void handleCreateInvite()}
+          >
+            <i className="ri-qr-code-line" aria-hidden="true" />
+            <span>Create Invite</span>
+          </button>
+        </div>
+
+        {createdInvite && (
+          <div className="security-secret-once" data-testid="created-invite-box">
+            <span className="agent-note">Single-use invite (expires in 10 min):</span>
+            <code className="mono security-secret-code">{createdInvite.code}</code>
+            <div className="security-inline-row">
+              <button type="button" className="secondary-btn" onClick={() => void copyText(createdInvite.code, 'invite code')}>
+                <i className="ri-file-copy-line" aria-hidden="true" />
+                <span>Copy Code</span>
+              </button>
+              <button type="button" className="secondary-btn" onClick={() => void copyText(createdInvite.enrollUrl, 'enroll URL')}>
+                <i className="ri-links-line" aria-hidden="true" />
+                <span>Copy URL</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {devices && devices.passkeys.length > 0 && (
+          <div className="security-list">
+            {devices.passkeys.map((pk) => (
+              <div key={pk.id} className="security-list-row" data-testid={`passkey-row-${pk.id}`}>
+                <div className="security-list-meta">
+                  <span className="security-list-title">{pk.label}</span>
+                  <span className="mono security-list-sub">
+                    {pk.vaultBound ? 'PRF Vault Bound' : 'Session Only'} · uses: {pk.signCount}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-btn security-revoke-btn"
+                  data-testid={`revoke-passkey-${pk.id}`}
+                  onClick={() => void handleRevoke('passkey', pk.id)}
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Scoped Device Tokens */}
+      <div className="security-card">
+        <div className="security-card-head">
+          <span className="security-card-title">
+            <i className="ri-key-2-line" aria-hidden="true" /> Scoped Device Tokens
+          </span>
+          <StatusBadge
+            tone={(devices?.deviceTokens.length ?? 0) > 0 ? 'completed' : 'neutral'}
+            label={`${devices?.deviceTokens.length ?? 0} active`}
+          />
+        </div>
+        <div className="security-inline-row">
+          <input
+            type="text"
+            className="field-input"
+            data-testid="new-token-label-input"
+            value={tokenLabel}
+            onChange={(e) => setTokenLabel(e.target.value)}
+            placeholder="Token label (e.g. pc-mcp, mac-mcp)"
+          />
+          <select
+            className="field-input security-ttl-select"
+            aria-label="Token expiry"
+            value={tokenTtlDays}
+            onChange={(e) => setTokenTtlDays(e.target.value)}
+          >
+            <option value="30">30 days</option>
+            <option value="90">90 days</option>
+            <option value="365">365 days</option>
+            <option value="never">No expiry</option>
+          </select>
+        </div>
+
+        <div className="security-scopes-grid" role="group" aria-label="Device token scopes">
+          {SCOPE_LABELS.map((item) => (
+            <label key={item.scope} className="security-scope-chip">
+              <input
+                type="checkbox"
+                data-testid={`token-scope-${item.scope}`}
+                checked={tokenScopes.includes(item.scope)}
+                onChange={() => toggleScope(item.scope)}
+              />
+              <span className="mono">{item.label}</span>
+            </label>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className="primary-btn"
+          data-testid="create-device-token-btn"
+          disabled={busyToken}
+          onClick={() => void handleCreateToken()}
+        >
+          <i className="ri-add-circle-line" aria-hidden="true" />
+          <span>{busyToken ? 'Creating...' : 'Create Scoped Device Token'}</span>
+        </button>
+
+        {createdToken && (
+          <div className="security-secret-once" data-testid="created-token-box">
+            <span className="agent-note">Copy now — plaintext token is shown once and never stored:</span>
+            <code className="mono security-secret-code" data-testid="created-token-value">{createdToken.token}</code>
+            <button
+              type="button"
+              className="secondary-btn"
+              data-testid="copy-created-token-btn"
+              onClick={() => void copyText(createdToken.token, 'device token')}
+            >
+              <i className="ri-file-copy-line" aria-hidden="true" />
+              <span>Copy Token</span>
+            </button>
+            {createdToken.unlockKey && (
+              <>
+                <span className="agent-note">Paired Vault Unlock Key (save to ~/.milo/unlock.key chmod 0600):</span>
+                <code className="mono security-secret-code" data-testid="created-token-unlock-key">
+                  {createdToken.unlockKey}
+                </code>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() => void copyText(createdToken.unlockKey ?? '', 'unlock key')}
+                >
+                  <i className="ri-file-copy-line" aria-hidden="true" />
+                  <span>Copy Unlock Key</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {devices && devices.deviceTokens.length > 0 && (
+          <div className="security-list">
+            {devices.deviceTokens.map((tok) => (
+              <div key={tok.id} className="security-list-row" data-testid={`token-row-${tok.id}`}>
+                <div className="security-list-meta">
+                  <span className="security-list-title">{tok.label}</span>
+                  <span className="mono security-list-sub">{tok.scopes.join(', ')}</span>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-btn security-revoke-btn"
+                  data-testid={`revoke-token-${tok.id}`}
+                  onClick={() => void handleRevoke('token', tok.id)}
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Vault Recovery Passphrase */}
+      <div className="security-card">
+        <div className="security-card-head">
+          <span className="security-card-title">
+            <i className="ri-shield-keyhole-line" aria-hidden="true" /> Vault Passphrase
+          </span>
+          <StatusBadge
+            tone={devices?.vault.hasPassphrase ? 'completed' : 'neutral'}
+            label={devices?.vault.hasPassphrase ? 'Configured' : 'Not set'}
+          />
+        </div>
+        <div className="security-inline-row">
+          <input
+            type="password"
+            className="field-input"
+            data-testid="vault-passphrase-set-input"
+            value={newPassphrase}
+            onChange={(e) => setNewPassphrase(e.target.value)}
+            placeholder="New passphrase (min 12 chars)"
+            disabled={!vaultUnlocked}
+          />
+          <button
+            type="button"
+            className="secondary-btn"
+            data-testid="vault-passphrase-save-btn"
+            disabled={busyPassphrase || !vaultUnlocked}
+            onClick={() => void handleSavePassphrase()}
+          >
+            <span>{busyPassphrase ? 'Saving...' : 'Save'}</span>
+          </button>
+        </div>
+        {!vaultUnlocked && (
+          <span className="agent-note">Unlock the RAM Vault first to set or rotate the recovery passphrase.</span>
+        )}
+      </div>
+
+      {/* Active Sessions */}
+      {devices && devices.sessions.length > 0 && (
+        <div className="security-card">
+          <div className="security-card-head">
+            <span className="security-card-title">
+              <i className="ri-window-line" aria-hidden="true" /> Active Sessions
+            </span>
+            <StatusBadge tone="neutral" label={String(devices.sessions.length)} />
+          </div>
+          <div className="security-list">
+            {devices.sessions.map((s) => (
+              <div key={s.idHash} className="security-list-row" data-testid={`session-row-${s.id}`}>
+                <div className="security-list-meta">
+                  <span className="security-list-title">
+                    {s.principalLabel} {s.current ? '(Current)' : ''}
+                  </span>
+                  <span className="mono security-list-sub">
+                    Last active: {new Date(s.lastSeenAt).toLocaleString()}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-btn security-revoke-btn"
+                  data-testid={`revoke-session-${s.id}`}
+                  onClick={() => void handleRevoke('session', s.idHash)}
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Legacy mTLS Certificates */}
+      {devices && devices.mtlsClients.length > 0 && (
+        <div className="security-card">
+          <div className="security-card-head">
+            <span className="security-card-title">
+              <i className="ri-award-line" aria-hidden="true" /> Legacy mTLS Clients
+            </span>
+            <StatusBadge tone="neutral" label={`${devices.mtlsClients.filter((c) => !c.revoked).length} active`} />
+          </div>
+          <div className="security-list">
+            {devices.mtlsClients.map((c) => (
+              <div key={c.fingerprint} className="security-list-row" data-testid={`mtls-row-${c.fingerprint.slice(0, 8)}`}>
+                <div className="security-list-meta">
+                  <span className="security-list-title">{c.label}</span>
+                  <span className="mono security-list-sub">
+                    {c.fingerprint.slice(0, 20)}... {c.revoked ? '· Revoked' : ''}
+                  </span>
+                </div>
+                {!c.revoked && (
+                  <button
+                    type="button"
+                    className="secondary-btn security-revoke-btn"
+                    onClick={() => void handleRevoke('mtls', c.fingerprint)}
+                  >
+                    Revoke
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {principalType === 'passkey' && (
+        <button
+          type="button"
+          className="secondary-btn"
+          data-testid="auth-signout-btn"
+          onClick={() => void handleSignOut()}
+        >
+          <i className="ri-logout-box-r-line" aria-hidden="true" />
+          <span>Sign Out</span>
+        </button>
+      )}
+    </div>
+  );
+}

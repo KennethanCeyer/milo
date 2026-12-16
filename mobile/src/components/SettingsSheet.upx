@@ -4,7 +4,8 @@ import { hapticSupport, pulse, setHaptics, setSwitch, useHaptics } from '../util
 import { isMiloNative, nativeOpenProfileImporter } from '../utils/nativeBridge';
 import { PushSettings } from './PushSettings';
 import { TwoFactorSettings } from './TwoFactorSettings';
-import type { ConcurrencySettings, DaemonApiClient, DaemonStatusResponse, TwoFactorStatus } from '../api/client';
+import { SecurityDevicesSettings } from './SecurityDevicesSettings';
+import type { ConcurrencySettings, DaemonApiClient, DaemonStatusResponse, TwoFactorStatus, VaultStatus } from '../api/client';
 import type { useModels } from '../useModels';
 import { providerLabel } from '../utils/formatError';
 import { AgentPicker } from './AgentPicker';
@@ -30,6 +31,8 @@ interface SettingsSheetProps {
   onChangeTheme: (pref: ThemePreference) => void;
   onTwoFactorChange?: (next: TwoFactorStatus) => void;
   onConcurrencyChange?: (next: ConcurrencySettings) => void;
+  onVaultChange?: (next: VaultStatus) => void;
+  onSignedOut?: () => void;
   onOpenUsage?: () => void;
   onToast?: (msg: string) => void;
 }
@@ -50,6 +53,8 @@ export func SettingsSheet({
   onChangeTheme,
   onTwoFactorChange,
   onConcurrencyChange,
+  onVaultChange,
+  onSignedOut,
   onOpenUsage,
   onToast
 }: SettingsSheetProps) {
@@ -244,6 +249,14 @@ export func SettingsSheet({
         api={api}
         twoFactor={status?.twoFactor}
         onStatusChange={(next) => onTwoFactorChange?.(next)}
+        onToast={onToast}
+      />
+      <SecurityDevicesSettings
+        api={api}
+        principalType={status?.client.principalType}
+        vaultUnlocked={Boolean(status?.vault.unlocked)}
+        onVaultChange={onVaultChange}
+        onSignedOut={onSignedOut}
         onToast={onToast}
       />
       <div className="field-group">

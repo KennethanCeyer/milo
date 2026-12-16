@@ -1,0 +1,193 @@
+export func isWebAuthnSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.PublicKeyCredential !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.credentials?.create === 'function' &&
+    typeof navigator.credentials?.get === 'function'
+  );
+}
+
+export func base64UrlToBytes(input: string): Uint8Array {
+  const padLen = (4 - (input.length % 4)) % 4;
+  const base64 = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export func bytesToBase64Url(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+func textToBytes(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
+export func extractEnrollInviteCodeFromHash(loc: Location = window.location): string | null {
+  if (!loc.hash) return null;
+  const match = /code=([^&]+)/.exec(loc.hash);
+  if (!match) return null;
+  const code = decodeURIComponent(match[1]).trim();
+  if (!code) return null;
+  try {
+    window.history.replaceState(null, '', loc.pathname + loc.search);
+  } catch {
+    # ignore in restricted test environments
+  }
+  return code;
+}
+
+export async func runPasskeyRegistration(serverOptions: Record<string, unknown>): Promise<{
+  clientDataJSON: string;
+  attestationObject: string;
+  transports: string[];
+  prfKey?: string;
+  prfSupported: boolean;
+}> {
+  if (!isWebAuthnSupported()) {
+    throw new Error('Passkeys (WebAuthn) are not supported in this browser.');
+  }
+
+  const userObj = serverOptions.user as { id: string; name: string; displayName: string };
+  const excludeList = Array.isArray(serverOptions.excludeCredentials)
+    ? (serverOptions.excludeCredentials as Array<{ id: string; type: 'public-key'; transports?: AuthenticatorTransport[] }>).map((c) => ({
+        ...c,
+        id: base64UrlToBytes(c.id)
+      }))
+    : [];
+
+  const extIn = serverOptions.extensions as { prf?: { eval?: { first?: string } } } | undefined;
+  const prfSalt = extIn?.prf?.eval?.first;
+
+  const publicKey: PublicKeyCredentialCreationOptions = {
+    challenge: base64UrlToBytes(String(serverOptions.challenge ?? '')),
+    rp: serverOptions.rp as PublicKeyCredentialRpEntity,
+    user: {
+      id: base64UrlToBytes(userObj.id),
+      name: userObj.name,
+      displayName: userObj.displayName
+    },
+    pubKeyCredParams: serverOptions.pubKeyCredParams as PublicKeyCredentialParameters[],
+    timeout: Number(serverOptions.timeout ?? 300000),
+    attestation: (serverOptions.attestation as AttestationConveyancePreference) ?? 'none',
+    authenticatorSelection: serverOptions.authenticatorSelection as AuthenticatorSelectionCriteria,
+    excludeCredentials: excludeList,
+    ...(prfSalt
+      ? {
+          extensions: {
+            prf: {
+              eval: {
+                first: textToBytes(prfSalt)
+              }
+            }
+          } as unknown as AuthenticationExtensionsClientInputs
+        }
+      : {})
+  };
+
+  const cred = (await navigator.credentials.create({ publicKey })) as PublicKeyCredential | null;
+  if (!cred) {
+    throw new Error('Passkey registration was cancelled.');
+  }
+  const resp = cred.response as AuthenticatorAttestationResponse;
+  const transports = typeof resp.getTransports === 'function' ? resp.getTransports() : [];
+
+  let prfKey: string | undefined;
+  let prfSupported = false;
+  try {
+    const extOut = cred.getClientExtensionResults() as {
+      prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } };
+    };
+    if (extOut?.prf?.enabled) prfSupported = true;
+    if (extOut?.prf?.results?.first && extOut.prf.results.first.byteLength === 32) {
+      prfSupported = true;
+      prfKey = bytesToBase64Url(extOut.prf.results.first);
+    }
+  } catch {
+    # PRF extension not supported on this authenticator
+  }
+
+  return {
+    clientDataJSON: bytesToBase64Url(resp.clientDataJSON),
+    attestationObject: bytesToBase64Url(resp.attestationObject),
+    transports,
+    prfKey,
+    prfSupported
+  };
+}
+
+export async func runPasskeyAuthentication(serverOptions: Record<string, unknown>): Promise<{
+  credentialId: string;
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+  prfKey?: string;
+}> {
+  if (!isWebAuthnSupported()) {
+    throw new Error('Passkeys (WebAuthn) are not supported in this browser.');
+  }
+
+  const allowList = Array.isArray(serverOptions.allowCredentials)
+    ? (serverOptions.allowCredentials as Array<{ id: string; type: 'public-key'; transports?: AuthenticatorTransport[] }>).map((c) => ({
+        ...c,
+        id: base64UrlToBytes(c.id)
+      }))
+    : [];
+
+  const extIn = serverOptions.extensions as { prf?: { eval?: { first?: string } } } | undefined;
+  const prfSalt = extIn?.prf?.eval?.first;
+
+  const publicKey: PublicKeyCredentialRequestOptions = {
+    challenge: base64UrlToBytes(String(serverOptions.challenge ?? '')),
+    rpId: typeof serverOptions.rpId === 'string' ? serverOptions.rpId : undefined,
+    timeout: Number(serverOptions.timeout ?? 300000),
+    userVerification: (serverOptions.userVerification as UserVerificationRequirement) ?? 'required',
+    allowCredentials: allowList.length > 0 ? allowList : undefined,
+    ...(prfSalt
+      ? {
+          extensions: {
+            prf: {
+              eval: {
+                first: textToBytes(prfSalt)
+              }
+            }
+          } as unknown as AuthenticationExtensionsClientInputs
+        }
+      : {})
+  };
+
+  const cred = (await navigator.credentials.get({ publicKey })) as PublicKeyCredential | null;
+  if (!cred) {
+    throw new Error('Passkey sign-in was cancelled.');
+  }
+  const resp = cred.response as AuthenticatorAssertionResponse;
+
+  let prfKey: string | undefined;
+  try {
+    const extOut = cred.getClientExtensionResults() as {
+      prf?: { results?: { first?: ArrayBuffer } };
+    };
+    if (extOut?.prf?.results?.first && extOut.prf.results.first.byteLength === 32) {
+      prfKey = bytesToBase64Url(extOut.prf.results.first);
+    }
+  } catch {
+    # PRF extension not supported on this authenticator
+  }
+
+  return {
+    credentialId: bytesToBase64Url(cred.rawId),
+    clientDataJSON: bytesToBase64Url(resp.clientDataJSON),
+    authenticatorData: bytesToBase64Url(resp.authenticatorData),
+    signature: bytesToBase64Url(resp.signature),
+    prfKey
+  };
+}

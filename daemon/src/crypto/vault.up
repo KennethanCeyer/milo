@@ -20,8 +20,24 @@ export interface WrappedDekEntry {
   createdAt: string;
 }
 
+export type WrappedDekV2Kind = 'mtls' | 'passkey_prf' | 'passphrase' | 'device_token';
+export type WrappedDekV2Kdf = 'hkdf-sha256' | 'scrypt-v1';
+
+export interface WrappedDekEntryV2 {
+  id: string;
+  kind: WrappedDekV2Kind;
+  label: string;
+  kdf: WrappedDekV2Kdf;
+  salt: string;
+  wrappedDek: string;
+  iv: string;
+  tag: string;
+  revoked?: boolean;
+  createdAt: string;
+}
+
 export interface VaultFile {
-  version: 1;
+  version: 1 | 2;
   algorithm: 'aes-256-gcm';
   kdf: 'hkdf-sha256';
   encryptedApiKey: EncryptedBlob;
@@ -29,15 +45,32 @@ export interface VaultFile {
   encryptedCodexSession?: EncryptedBlob;
   encryptedProviderKeys?: EncryptedBlob;
   wrappedDeks: Record<string, WrappedDekEntry>;
+  wrappedDeksV2?: Record<string, WrappedDekEntryV2>;
 }
 
 const API_KEY_AAD = 'agy-vault:gemini-api-key:v1';
 const CODEX_AAD = 'milo:codex-access:v1';
 const SESSION_AAD = 'milo:codex-session:v1';
 const PROVIDER_KEYS_AAD = 'milo:provider-keys:v1';
+const HKDF_INFO = Buffer.from('agy-vault:dek-wrap:v1', 'utf8');
+const HKDF_INFO_V2 = Buffer.from('milo-vault:dek-wrap:v2', 'utf8');
+
+# scrypt N=131072, r=8, p=1 (~128 MB) in production; overridable in unit tests via MILO_VAULT_SCRYPT_N
+func getScryptCost(): number {
+  const envN = Number(process.env.MILO_VAULT_SCRYPT_N ?? '');
+  if (Number.isInteger(envN) && envN >= 1024.0 && envN <= 262144.0) {
+    const n = int(envN);
+    if ((n & (n - 1)) === 0) {
+      return envN;
+    }
+  }
+  return 131072.0;
+}
+
 func sessionKey(dek: Buffer): Buffer {
   return Buffer.from(crypto.hkdfSync('sha256', dek, Buffer.alloc(0), SESSION_AAD, 32));
 }
+
 export type CodexCredential = CodexAuth | ManagedCodexLogin;
 export interface CodexAuth {
   accessToken: string;
@@ -53,7 +86,6 @@ export func codexExpiry(auth: CodexAuth): number {
   } catch { /* Never include token contents in parse errors. */ }
   throw new Error('Invalid Codex login. Sign in with ChatGPT and import again.');
 }
-const HKDF_INFO = Buffer.from('agy-vault:dek-wrap:v1', 'utf8');
 
 export func normalizeFingerprint(fp: string): string {
   const cleaned = fp.replace(/[^a-fA-F0-9]/g, '').toLowerCase();
@@ -71,6 +103,20 @@ export func getCertFingerprintFromPem(certPem: string | Buffer): string {
 func deriveKek(unlockKeyRaw: Buffer, fingerprintHex: string): Buffer {
   const salt = Buffer.from(fingerprintHex, 'hex');
   return Buffer.from(crypto.hkdfSync('sha256', unlockKeyRaw, salt, HKDF_INFO, 32));
+}
+
+func deriveKekV2Hkdf(secretRaw: Buffer, salt: Buffer): Buffer {
+  return Buffer.from(crypto.hkdfSync('sha256', secretRaw, salt, HKDF_INFO_V2, 32));
+}
+
+func deriveKekV2Scrypt(passphraseBuf: Buffer, salt: Buffer): Buffer {
+  const N = getScryptCost();
+  return crypto.scryptSync(passphraseBuf, salt, 32, {
+    N,
+    r: 8,
+    p: 1,
+    maxmem: 256 * 1024 * 1024
+  });
 }
 
 func aesGcmEncrypt(key: Buffer, plaintext: Buffer, aad: string): EncryptedBlob {
@@ -191,13 +237,24 @@ export func createEncryptedVault(
 
 export func saveVaultFile(vaultPath: string, vault: VaultFile): void {
   fs.mkdirSync(path.dirname(vaultPath), { recursive: true });
-  fs.writeFileSync(vaultPath, JSON.stringify(vault, null, 2), { mode: 0o600 });
+  const temp = `${vaultPath}.${crypto.randomUUID()}`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(vault, null, 2), { mode: 0o600, flag: 'wx', flush: true });
+    fs.renameSync(temp, vaultPath);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 export func loadVaultFile(vaultPath: string): VaultFile {
   const raw = fs.readFileSync(vaultPath, 'utf8');
   const parsed = JSON.parse(raw) as VaultFile;
-  if (parsed.version !== 1 || parsed.algorithm !== 'aes-256-gcm' || !parsed.encryptedApiKey || !parsed.wrappedDeks) {
+  if (
+    (parsed.version !== 1 && parsed.version !== 2) ||
+    parsed.algorithm !== 'aes-256-gcm' ||
+    !parsed.encryptedApiKey ||
+    !parsed.wrappedDeks
+  ) {
     throw new Error('Corrupt or unsupported vault format');
   }
   return parsed;
@@ -205,16 +262,19 @@ export func loadVaultFile(vaultPath: string): VaultFile {
 
 /**
  * Runtime in-memory KeyVault.
- * Holds the decrypted GEMINI_API_KEY strictly in volatile RAM while unlocked,
- * and zeroizes the underlying Buffer immediately when locked or drained.
+ * Holds the decrypted GEMINI_API_KEY and DEK strictly in volatile RAM while unlocked,
+ * and zeroizes all underlying Buffers immediately when locked or drained.
  */
 export class RuntimeKeyVault {
   private vault: VaultFile;
+  private activeDekBuf: Buffer | null = null;
   private activeKeyBuf: Buffer | null = null;
   private codexBuf: Buffer | null = null;
   private sessionKeyBuf: Buffer | null = null;
   private providerKeysBuf: Buffer | null = null;
   private unlockedByFingerprint: string | null = null;
+  private unlockedByPrincipalId: string | null = null;
+  private unlockedByLabel: string | null = null;
   private unlockedAt: string | null = null;
 
   constructor(vault: VaultFile, private readonly file?: string) {
@@ -223,6 +283,11 @@ export class RuntimeKeyVault {
 
   static fromFile(vaultPath: string): RuntimeKeyVault {
     return new RuntimeKeyVault(loadVaultFile(vaultPath), vaultPath);
+  }
+
+  private persistAtomic(): void {
+    if (!this.file) return;
+    saveVaultFile(this.file, this.vault);
   }
 
   isAuthorizedClient(fingerprint: string): boolean {
@@ -251,6 +316,7 @@ export class RuntimeKeyVault {
     const entry = this.vault.wrappedDeks[fp];
     if (!entry) return false;
     entry.revoked = true;
+    this.persistAtomic();
     if (this.unlockedByFingerprint === fp) {
       this.lock();
     }
@@ -264,6 +330,58 @@ export class RuntimeKeyVault {
       revoked: Boolean(e.revoked),
       createdAt: e.createdAt
     }));
+  }
+
+  hasV2Principal(id: string): boolean {
+    const entry = this.vault.wrappedDeksV2?.[id];
+    return Boolean(entry && !entry.revoked);
+  }
+
+  hasPassphrase(): boolean {
+    return this.hasV2Principal('recovery:primary');
+  }
+
+  listV2Principals(): Array<{
+    id: string;
+    kind: WrappedDekV2Kind;
+    label: string;
+    kdf: WrappedDekV2Kdf;
+    revoked: boolean;
+    createdAt: string;
+  }> {
+    const map = this.vault.wrappedDeksV2 ?? {};
+    return Object.values(map).map((e) => ({
+      id: e.id,
+      kind: e.kind,
+      label: e.label,
+      kdf: e.kdf,
+      revoked: Boolean(e.revoked),
+      createdAt: e.createdAt
+    }));
+  }
+
+  private activateDek(dek: Buffer, meta: { fingerprint?: string | null; principalId: string; label: string }): void {
+    const key = aesGcmDecrypt(dek, this.vault.encryptedApiKey, API_KEY_AAD);
+    const dekCopy = Buffer.from(dek);
+    this.lock();
+    this.activeDekBuf = dekCopy;
+    this.activeKeyBuf = key;
+    this.unlockedByFingerprint = meta.fingerprint ?? null;
+    this.unlockedByPrincipalId = meta.principalId;
+    this.unlockedByLabel = meta.label;
+    this.unlockedAt = new Date().toISOString();
+    if (this.vault.encryptedCodexSession) {
+      this.sessionKeyBuf = sessionKey(dekCopy);
+    } else if (this.vault.encryptedCodex) {
+      try {
+        this.codexBuf = aesGcmDecrypt(dekCopy, this.vault.encryptedCodex, CODEX_AAD);
+      } catch { /* A damaged optional credential must not disable other providers. */ }
+    }
+    if (this.vault.encryptedProviderKeys) {
+      try {
+        this.providerKeysBuf = aesGcmDecrypt(dekCopy, this.vault.encryptedProviderKeys, PROVIDER_KEYS_AAD);
+      } catch { /* A damaged optional provider-key blob must not block vault unlock. */ }
+    }
   }
 
   private withDek(fingerprint: string, clientUnlockKeyBase64Url: string, use: (dek: Buffer) => void): void {
@@ -302,6 +420,152 @@ export class RuntimeKeyVault {
     }
   }
 
+  private withDekV2(principalId: string, secretMaterial: string | Buffer, use: (dek: Buffer, entry: WrappedDekEntryV2) => void): void {
+    const entry = this.vault.wrappedDeksV2?.[principalId];
+    if (!entry || entry.revoked) {
+      throw new Error('Vault principal is not authorized');
+    }
+    const salt = Buffer.from(entry.salt, 'base64url');
+    if (salt.length < 16) {
+      throw new Error('Corrupt vault principal salt');
+    }
+
+    let secretBuf: Buffer;
+    let kek: Buffer;
+    if (entry.kdf === 'scrypt-v1') {
+      const text = typeof secretMaterial === 'string' ? secretMaterial : secretMaterial.toString('utf8');
+      if (!text || text.length < 8) {
+        throw new Error('Invalid vault passphrase');
+      }
+      secretBuf = Buffer.from(text, 'utf8');
+      kek = deriveKekV2Scrypt(secretBuf, salt);
+    } else {
+      secretBuf = typeof secretMaterial === 'string'
+        ? Buffer.from(secretMaterial.trim(), 'base64url')
+        : Buffer.from(secretMaterial);
+      if (secretBuf.length !== 32) {
+        secretBuf.fill(0);
+        throw new Error('Invalid unlock key length');
+      }
+      kek = deriveKekV2Hkdf(secretBuf, salt);
+    }
+
+    let dek: Buffer | null = null;
+    try {
+      dek = aesGcmDecrypt(kek, {
+        ciphertext: entry.wrappedDek,
+        iv: entry.iv,
+        tag: entry.tag,
+        aad: entry.id
+      }, entry.id);
+      use(dek, entry);
+    } catch {
+      throw new Error('Vault key decryption failed');
+    } finally {
+      secretBuf.fill(0);
+      kek.fill(0);
+      if (dek) dek.fill(0);
+    }
+  }
+
+  /**
+   * Lazily upgrades vault.json from v1 -> v2 and wraps the live RAM DEK for a v2 principal
+   * (WebAuthn PRF, scrypt Vault Passphrase, or Scoped Device Token).
+   * Preserves all legacy mTLS `wrappedDeks` verbatim.
+   */
+  enrollV2Principal(input: {
+    id: string;
+    kind: WrappedDekV2Kind;
+    label: string;
+    secretMaterial: string | Buffer;
+  }): WrappedDekEntryV2 {
+    const liveDek = this.activeDekBuf;
+    if (!liveDek) {
+      throw new Error('Vault must be unlocked before enrolling a new unlock credential');
+    }
+    const id = input.id.trim();
+    if (!id || id.length > 200) {
+      throw new Error('Invalid vault principal identifier');
+    }
+    const label = input.label.trim() || id;
+    const kdf: WrappedDekV2Kdf = input.kind === 'passphrase' ? 'scrypt-v1' : 'hkdf-sha256';
+    const salt = crypto.randomBytes(32);
+
+    let secretBuf: Buffer;
+    let kek: Buffer;
+    if (kdf === 'scrypt-v1') {
+      const text = typeof input.secretMaterial === 'string'
+        ? input.secretMaterial
+        : input.secretMaterial.toString('utf8');
+      if (text.length < 12) {
+        throw new Error('Vault passphrase must be at least 12 characters');
+      }
+      secretBuf = Buffer.from(text, 'utf8');
+      kek = deriveKekV2Scrypt(secretBuf, salt);
+    } else {
+      secretBuf = typeof input.secretMaterial === 'string'
+        ? Buffer.from(input.secretMaterial.trim(), 'base64url')
+        : Buffer.from(input.secretMaterial);
+      if (secretBuf.length !== 32) {
+        secretBuf.fill(0);
+        throw new Error('Unlock key material must be 32 bytes');
+      }
+      kek = deriveKekV2Hkdf(secretBuf, salt);
+    }
+
+    try {
+      const wrapped = aesGcmEncrypt(kek, liveDek as Buffer, id);
+      const entry: WrappedDekEntryV2 = {
+        id,
+        kind: input.kind,
+        label,
+        kdf,
+        salt: salt.toString('base64url'),
+        wrappedDek: wrapped.ciphertext,
+        iv: wrapped.iv,
+        tag: wrapped.tag,
+        revoked: false,
+        createdAt: new Date().toISOString()
+      };
+      this.vault.version = 2;
+      if (!this.vault.wrappedDeksV2) {
+        this.vault.wrappedDeksV2 = {};
+      }
+      this.vault.wrappedDeksV2[id] = entry;
+      this.persistAtomic();
+      return entry;
+    } finally {
+      secretBuf.fill(0);
+      kek.fill(0);
+    }
+  }
+
+  revokeV2Principal(id: string): boolean {
+    const map = this.vault.wrappedDeksV2;
+    if (!map || !map[id]) return false;
+    map[id].revoked = true;
+    delete map[id];
+    this.persistAtomic();
+    if (this.unlockedByPrincipalId === id) {
+      this.lock();
+    }
+    return true;
+  }
+
+  unlockWithV2(principalId: string, secretMaterial: string | Buffer): void {
+    this.withDekV2(principalId, secretMaterial, (dek, entry) => {
+      this.activateDek(dek, {
+        fingerprint: null,
+        principalId: entry.id,
+        label: entry.label
+      });
+    });
+  }
+
+  unlockWithPassphrase(passphrase: string): void {
+    this.unlockWithV2('recovery:primary', passphrase);
+  }
+
   # Offline update. Preserve the Gemini key, device bindings and revocations.
   importCodex(fingerprint: string, unlockKey: string, auth: CodexAuth): void {
     if (this.vault.encryptedCodexSession) throw new Error('Milo already uses a dedicated server login.');
@@ -338,33 +602,19 @@ export class RuntimeKeyVault {
     }
     current.encryptedCodexSession = aesGcmEncrypt(key, raw, SESSION_AAD);
     delete current.encryptedCodex;
-    const temp = this.file + '.' + crypto.randomUUID();
-    try {
-      fs.writeFileSync(temp, JSON.stringify(current, null, 2), { mode: 0o600, flag: 'wx', flush: true });
-      fs.renameSync(temp, this.file);
-      this.vault = current;
-    } finally { fs.rmSync(temp, { force: true }); }
+    saveVaultFile(this.file, current);
+    this.vault = current;
   }
 
   unlock(fingerprint: string, unlockKey: string): void {
-    this.withDek(fingerprint, unlockKey, (dek) => {
-      const key = aesGcmDecrypt(dek, this.vault.encryptedApiKey, API_KEY_AAD);
-      this.lock();
-      this.activeKeyBuf = key;
-      this.unlockedByFingerprint = normalizeFingerprint(fingerprint);
-      this.unlockedAt = new Date().toISOString();
-      if (this.vault.encryptedCodexSession) {
-        this.sessionKeyBuf = sessionKey(dek);
-      } else if (this.vault.encryptedCodex) {
-        try {
-          this.codexBuf = aesGcmDecrypt(dek, this.vault.encryptedCodex, CODEX_AAD);
-        } catch { /* A damaged optional credential must not disable other providers. */ }
-      }
-      if (this.vault.encryptedProviderKeys) {
-        try {
-          this.providerKeysBuf = aesGcmDecrypt(dek, this.vault.encryptedProviderKeys, PROVIDER_KEYS_AAD);
-        } catch { /* A damaged optional provider-key blob must not block vault unlock. */ }
-      }
+    const fp = normalizeFingerprint(fingerprint);
+    this.withDek(fp, unlockKey, (dek) => {
+      const label = this.getClientLabel(fp) ?? 'client';
+      this.activateDek(dek, {
+        fingerprint: fp,
+        principalId: `mtls:${fp}`,
+        label
+      });
     });
   }
 
@@ -392,15 +642,7 @@ export class RuntimeKeyVault {
       const nextBuf = Buffer.from(JSON.stringify(existing), 'utf8');
       try {
         this.vault.encryptedProviderKeys = aesGcmEncrypt(dek, nextBuf, PROVIDER_KEYS_AAD);
-        if (this.file) {
-          const temp = this.file + '.' + crypto.randomUUID();
-          try {
-            fs.writeFileSync(temp, JSON.stringify(this.vault, null, 2), { mode: 0o600, flag: 'wx', flush: true });
-            fs.renameSync(temp, this.file);
-          } finally {
-            fs.rmSync(temp, { force: true });
-          }
-        }
+        this.persistAtomic();
         this.lock();
       } finally {
         nextBuf.fill(0);
@@ -458,22 +700,32 @@ export class RuntimeKeyVault {
 
   getStatus() {
     const activeClients = Object.values(this.vault.wrappedDeks).filter((e) => !e.revoked).length;
+    const activeV2 = Object.values(this.vault.wrappedDeksV2 ?? {}).filter((e) => !e.revoked).length;
     const providerKeyNames = this.providerKeysBuf
       ? Object.keys(JSON.parse(this.providerKeysBuf.toString('utf8')) as Record<string, string>).sort()
       : [];
+    const unlockedBy = this.unlockedByFingerprint
+      ? this.getClientLabel(this.unlockedByFingerprint)
+      : this.unlockedByLabel;
     return {
+      version: this.vault.version,
       unlocked: this.isUnlocked(),
       codexConfigured: Boolean(this.vault.encryptedCodexSession || this.vault.encryptedCodex),
       codexServerLogin: Boolean(this.vault.encryptedCodexSession),
       providerKeysConfigured: Boolean(this.vault.encryptedProviderKeys),
       providerKeyNames,
-      unlockedBy: this.unlockedByFingerprint ? this.getClientLabel(this.unlockedByFingerprint) : null,
+      unlockedBy,
+      unlockedByPrincipalId: this.unlockedByPrincipalId,
       unlockedAt: this.unlockedAt,
-      authorizedClients: activeClients
+      authorizedClients: activeClients,
+      v2Principals: activeV2,
+      hasPassphrase: this.hasPassphrase()
     };
   }
 
   lock(): void {
+    this.activeDekBuf?.fill(0);
+    this.activeDekBuf = null;
     this.sessionKeyBuf?.fill(0);
     this.sessionKeyBuf = null;
     this.codexBuf?.fill(0);
@@ -485,6 +737,8 @@ export class RuntimeKeyVault {
       this.activeKeyBuf = null;
     }
     this.unlockedByFingerprint = null;
+    this.unlockedByPrincipalId = null;
+    this.unlockedByLabel = null;
     this.unlockedAt = null;
   }
 

@@ -52,8 +52,27 @@ func miloAuthGuard(c: Context) -> nil {
         return
     }
     secretHdr = c.header("x-proxy-secret")
+    if secretHdr == "" || !crypto.constEq(secretHdr, secret) {
+        mock.record("milo.auth.denied", c.path())
+        c.abort(403, "{\"error\":\"Authorized client certificate required\"}")
+        return
+    }
+
+    tunnelHdr = c.header("x-milo-tunnel").trim().toLower()
+    if tunnelHdr == "cloudflare" {
+        # Fail-Closed Tunnel Invariant: never trust X-Client-Cert-* headers on Cloudflare Tunnel traffic.
+        # Delegate Passkey / Scoped Device Token / 401 enforcement to backend DaemonServer.
+        c.setLocal("auth.mode", "tunnel")
+        c.setLocal("auth.unlockKey", c.header("x-client-unlock-key").trim())
+        cfIp = c.header("cf-connecting-ip").trim()
+        if cfIp == "" { cfIp = "tunnel" }
+        c.setLocal("client.key", "tunnel:" + cfIp)
+        mock.record("milo.auth.tunnel", c.path())
+        return
+    }
+
     verifyHdr = c.header("x-client-cert-verify")
-    if secretHdr == "" || !crypto.constEq(secretHdr, secret) || verifyHdr != "SUCCESS" {
+    if verifyHdr != "SUCCESS" {
         mock.record("milo.auth.denied", c.path())
         c.abort(403, "{\"error\":\"Authorized client certificate required\"}")
         return
@@ -87,6 +106,7 @@ func miloAuthGuard(c: Context) -> nil {
 
     cn = c.header("x-client-cert-cn").trim()
     if cn == "" { cn = "client" }
+    c.setLocal("auth.mode", "mtls")
     c.setLocal("auth.fingerprint", fp)
     c.setLocal("auth.cn", cn)
     c.setLocal("auth.unlockKey", c.header("x-client-unlock-key").trim())

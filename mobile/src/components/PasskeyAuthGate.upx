@@ -1,0 +1,272 @@
+import { useState } from 'react';
+import type { AuthSessionResponse, DaemonApiClient } from '../api/client';
+import {
+  isWebAuthnSupported,
+  runPasskeyAuthentication,
+  runPasskeyRegistration
+} from '../utils/webauthn';
+
+interface PasskeyAuthGateProps {
+  api: DaemonApiClient;
+  authSession: AuthSessionResponse | null;
+  initialInviteCode?: string | null;
+  onAuthenticated: (opts: { vaultUnlocked: boolean }) => void;
+}
+
+type GateTab = 'signin' | 'enroll' | 'recovery';
+
+export func PasskeyAuthGate({
+  api,
+  authSession,
+  initialInviteCode,
+  onAuthenticated
+}: PasskeyAuthGateProps) {
+  const [tab, setTab] = useState<GateTab>(initialInviteCode ? 'enroll' : 'signin');
+  const [inviteCode, setInviteCode] = useState(initialInviteCode ?? '');
+  const [deviceLabel, setDeviceLabel] = useState('');
+  const [passphrase, setPassphrase] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const webAuthnReady = isWebAuthnSupported();
+  const passkeyCount = authSession?.webAuthn.passkeyCount ?? 0;
+  const hasPassphrase = Boolean(authSession?.vault.hasPassphrase);
+
+  const handlePasskeySignIn = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const { challengeId, options } = await api.beginPasskeyLogin();
+      const assertion = await runPasskeyAuthentication(options);
+      const verified = await api.verifyPasskeyLogin({
+        challengeId,
+        credentialId: assertion.credentialId,
+        clientDataJSON: assertion.clientDataJSON,
+        authenticatorData: assertion.authenticatorData,
+        signature: assertion.signature,
+        prfKey: assertion.prfKey
+      });
+      onAuthenticated({ vaultUnlocked: verified.vaultUnlocked });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey sign-in failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInviteEnroll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = inviteCode.trim();
+    if (!cleanCode) {
+      setError('Enter the single-use invite code from your server or existing device.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const cleanLabel = deviceLabel.trim() || 'My Device';
+      const { challengeId, options } = await api.beginPasskeyRegister({
+        label: cleanLabel,
+        inviteCode: cleanCode
+      });
+      const attestation = await runPasskeyRegistration(options);
+      const result = await api.verifyPasskeyRegister({
+        challengeId,
+        label: cleanLabel,
+        clientDataJSON: attestation.clientDataJSON,
+        attestationObject: attestation.attestationObject,
+        transports: attestation.transports,
+        prfKey: attestation.prfKey,
+        prfSupported: attestation.prfSupported
+      });
+      onAuthenticated({ vaultUnlocked: Boolean(result.vault?.unlocked) });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey enrollment failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecoveryUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passphrase) {
+      setError('Enter your Vault Recovery Passphrase.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.recoveryUnlock(passphrase, totpCode.trim() || undefined);
+      setPassphrase('');
+      setTotpCode('');
+      onAuthenticated({ vaultUnlocked: Boolean(res.vault?.unlocked) });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Recovery unlock failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="twofa-gate" data-testid="passkey-auth-gate">
+      <div className="twofa-gate-card">
+        <div className="twofa-gate-head">
+          <div className="twofa-gate-icon">
+            <i className="ri-fingerprint-line" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="twofa-gate-title">Sign in to Milo</h1>
+            <p className="twofa-gate-sub">
+              Zero-certificate hardware authentication via Passkey
+              {authSession?.webAuthn.rpId ? ` (${authSession.webAuthn.rpId})` : ''}.
+            </p>
+          </div>
+        </div>
+
+        <div className="auth-gate-tabs" role="tablist" aria-label="Sign in method">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'signin'}
+            className={`auth-gate-tab ${tab === 'signin' ? 'active' : ''}`}
+            data-testid="auth-tab-signin"
+            onClick={() => { setTab('signin'); setError(null); }}
+          >
+            <i className="ri-key-2-line" aria-hidden="true" />
+            <span>Passkey</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'enroll'}
+            className={`auth-gate-tab ${tab === 'enroll' ? 'active' : ''}`}
+            data-testid="auth-tab-enroll"
+            onClick={() => { setTab('enroll'); setError(null); }}
+          >
+            <i className="ri-qr-code-line" aria-hidden="true" />
+            <span>Invite Code</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'recovery'}
+            className={`auth-gate-tab ${tab === 'recovery' ? 'active' : ''}`}
+            data-testid="auth-tab-recovery"
+            onClick={() => { setTab('recovery'); setError(null); }}
+          >
+            <i className="ri-shield-keyhole-line" aria-hidden="true" />
+            <span>Recovery</span>
+          </button>
+        </div>
+
+        {tab === 'signin' && (
+          <div className="twofa-gate-form">
+            <p className="agent-note">
+              {passkeyCount > 0
+                ? `${passkeyCount} passkey${passkeyCount === 1 ? '' : 's'} enrolled. Authenticate with Face ID, Touch ID, Windows Hello, or your security key.`
+                : 'No passkeys are enrolled yet. Switch to Invite Code to register your first device.'}
+            </p>
+            <button
+              type="button"
+              className="primary-btn"
+              data-testid="passkey-signin-btn"
+              disabled={busy || !webAuthnReady}
+              onClick={() => void handlePasskeySignIn()}
+            >
+              <i className="ri-fingerprint-line" aria-hidden="true" />
+              <span>{busy ? 'Waiting for authenticator...' : 'Sign In with Passkey'}</span>
+            </button>
+            {!webAuthnReady && (
+              <p className="twofa-error" role="alert">
+                WebAuthn is not available in this browser context.
+              </p>
+            )}
+          </div>
+        )}
+
+        {tab === 'enroll' && (
+          <form className="twofa-gate-form" onSubmit={(e) => void handleInviteEnroll(e)}>
+            <label className="field-label" htmlFor="enroll-device-label">Device Label</label>
+            <input
+              id="enroll-device-label"
+              type="text"
+              className="field-input"
+              data-testid="enroll-device-label-input"
+              value={deviceLabel}
+              onChange={(e) => setDeviceLabel(e.target.value)}
+              placeholder="e.g. iPhone 16 Pro, MacBook Pro"
+            />
+            <label className="field-label" htmlFor="enroll-invite-code">Single-Use Invite Code</label>
+            <input
+              id="enroll-invite-code"
+              type="text"
+              className="field-input mono"
+              data-testid="enroll-invite-code-input"
+              value={inviteCode}
+              onChange={(e) => setInviteCode(e.target.value)}
+              placeholder="Paste invite code from milo-daemon auth invite"
+              autoComplete="off"
+            />
+            <button
+              type="submit"
+              className="primary-btn"
+              data-testid="enroll-passkey-submit"
+              disabled={busy || !webAuthnReady}
+            >
+              <i className="ri-add-circle-line" aria-hidden="true" />
+              <span>{busy ? 'Registering Passkey...' : 'Enroll Passkey'}</span>
+            </button>
+          </form>
+        )}
+
+        {tab === 'recovery' && (
+          <form className="twofa-gate-form" onSubmit={(e) => void handleRecoveryUnlock(e)}>
+            <p className="agent-note">
+              {hasPassphrase
+                ? 'Use your offline Vault Recovery Passphrase if all registered passkeys are unavailable.'
+                : 'No Vault Recovery Passphrase has been configured yet. Set one in Settings while unlocked.'}
+            </p>
+            <label className="field-label" htmlFor="recovery-passphrase-input">Vault Passphrase</label>
+            <input
+              id="recovery-passphrase-input"
+              type="password"
+              className="field-input"
+              data-testid="recovery-passphrase-input"
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+              placeholder="Enter Vault Recovery Passphrase"
+            />
+            <label className="field-label" htmlFor="recovery-totp-input">2FA Code (if enabled)</label>
+            <input
+              id="recovery-totp-input"
+              type="text"
+              inputMode="numeric"
+              className="field-input mono"
+              data-testid="recovery-totp-input"
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value)}
+              placeholder="Optional 6-digit code"
+              autoComplete="one-time-code"
+            />
+            <button
+              type="submit"
+              className="primary-btn"
+              data-testid="recovery-unlock-submit"
+              disabled={busy || !hasPassphrase}
+            >
+              <i className="ri-lock-unlock-line" aria-hidden="true" />
+              <span>{busy ? 'Unlocking...' : 'Unlock with Recovery Passphrase'}</span>
+            </button>
+          </form>
+        )}
+
+        {error && (
+          <p className="twofa-error" role="alert" data-testid="passkey-auth-error">
+            {error}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}

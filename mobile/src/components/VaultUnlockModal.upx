@@ -1,0 +1,91 @@
+import { useState } from 'react';
+import { BottomSheet } from 'wrapup';
+import type { DaemonApiClient, VaultStatus } from '../api/client';
+
+interface VaultUnlockModalProps {
+  open: boolean;
+  onClose: () => void;
+  api: DaemonApiClient;
+  hasPassphrase: boolean;
+  onUnlocked: (vault: VaultStatus) => void;
+}
+
+export func VaultUnlockModal({
+  open,
+  onClose,
+  api,
+  hasPassphrase,
+  onUnlocked
+}: VaultUnlockModalProps) {
+  const [passphrase, setPassphrase] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passphrase) {
+      setError('Enter your Vault Passphrase.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.unlockVault({ passphrase });
+      setPassphrase('');
+      onUnlocked(res.vault);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Vault unlock failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title="Unlock RAM Vault"
+      ariaLabel="Unlock RAM Vault with passphrase"
+      closeLabel="Close"
+      testId="vault-unlock-modal"
+    >
+      <form className="field-group" onSubmit={(e) => void handleSubmit(e)}>
+        <p className="agent-note">
+          {hasPassphrase
+            ? 'Your API keys remain encrypted at rest. Enter your Vault Passphrase once to decrypt the DEK strictly into volatile RAM.'
+            : 'No Vault Passphrase is configured yet. Unlock with a legacy mTLS key or PRF-capable Passkey, then set a Vault Passphrase in Settings.'}
+        </p>
+        <label className="field-label" htmlFor="vault-modal-passphrase">
+          Vault Passphrase
+        </label>
+        <input
+          id="vault-modal-passphrase"
+          type="password"
+          className="field-input"
+          data-testid="vault-modal-passphrase-input"
+          value={passphrase}
+          onChange={(e) => setPassphrase(e.target.value)}
+          placeholder="Enter Vault Passphrase"
+          autoFocus
+        />
+        {error && (
+          <p className="twofa-error" role="alert" data-testid="vault-modal-error">
+            {error}
+          </p>
+        )}
+        <button
+          type="submit"
+          className="primary-btn"
+          data-testid="vault-modal-submit"
+          disabled={busy || !hasPassphrase}
+        >
+          <i className="ri-lock-unlock-line" aria-hidden="true" />
+          <span>{busy ? 'Decrypting into RAM...' : 'Unlock Vault'}</span>
+        </button>
+      </form>
+    </BottomSheet>
+  );
+}

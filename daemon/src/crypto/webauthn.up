@@ -1,0 +1,586 @@
+import crypto from 'node:crypto';
+
+export type AuthPrincipalType = 'mtls' | 'passkey' | 'device_token';
+
+export type AuthScope =
+  | 'ui:full'
+  | 'mcp:read'
+  | 'mcp:write'
+  | 'queue:manage'
+  | 'host_actions:write'
+  | 'vault:unlock'
+  | 'admin:devices';
+
+export const ALL_AUTH_SCOPES: AuthScope[] = [
+  'ui:full',
+  'mcp:read',
+  'mcp:write',
+  'queue:manage',
+  'host_actions:write',
+  'vault:unlock',
+  'admin:devices'
+];
+
+export const WEBAUTHN_PRF_SALT = 'milo-vault:prf-salt:v2';
+export const SESSION_COOKIE_NAME = '__Host-milo_session';
+
+export func sha256Hex(input: string | Buffer): string {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+export func sha256Buf(input: string | Buffer): Buffer {
+  return crypto.createHash('sha256').update(input).digest();
+}
+
+export func constantTimeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export func normalizeScopes(raw: unknown): AuthScope[] {
+  if (!Array.isArray(raw)) return [];
+  const valid = new Set(ALL_AUTH_SCOPES as string[]);
+  const out: AuthScope[] = [];
+  for (const item of raw) {
+    const s = String(item ?? '').trim();
+    if (valid.has(s) && !out.includes(s as AuthScope)) {
+      out.push(s as AuthScope);
+    }
+  }
+  return out;
+}
+
+export func hasScope(scopes: string[], required: AuthScope): boolean {
+  if (scopes.includes(required)) return true;
+  if (required === 'mcp:read' && scopes.includes('mcp:write')) return true;
+  if (required !== 'admin:devices' && required !== 'vault:unlock' && scopes.includes('ui:full')) {
+    return true;
+  }
+  return false;
+}
+
+export func mintDeviceToken(): { id: string; rawToken: string; tokenHash: string } {
+  const id = crypto.randomBytes(6).toString('hex');
+  const secret = crypto.randomBytes(32).toString('base64url');
+  const rawToken = `milo_tok_${id}_${secret}`;
+  const tokenHash = sha256Hex(secret);
+  return { id, rawToken, tokenHash };
+}
+
+export func parseDeviceToken(rawToken: string): { id: string; secret: string } | null {
+  const trimmed = rawToken.trim();
+  if (!trimmed.startsWith('milo_tok_')) return null;
+  const rest = trimmed.slice('milo_tok_'.length);
+  const sep = rest.indexOf('_');
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  const id = rest.slice(0, sep);
+  const secret = rest.slice(sep + 1);
+  if (!/^[a-f0-9]{8,24}$/i.test(id)) return null;
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(secret)) return null;
+  return { id, secret };
+}
+
+export func mintOpaqueSecret(bytes = 32): { raw: string; hash: string } {
+  const raw = crypto.randomBytes(bytes).toString('base64url');
+  return { raw, hash: sha256Hex(raw) };
+}
+
+export func parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export func buildSessionCookie(token: string | null, maxAgeSec = 604800.0): string {
+  if (!token) {
+    return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
+  }
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${Math.trunc(maxAgeSec)}`;
+}
+
+/**
+ * Extracts a registrable parent domain for default WebAuthn rpId when MILO_WEBAUTHN_RP_ID is not set.
+ * Example: "next.milo.example.com" -> "milo.example.com", "localhost" -> "localhost".
+ */
+export func deriveDefaultRpId(hostname: string): string {
+  const clean = hostname.trim().toLowerCase().replace(/:\d+$/, '');
+  if (!clean || clean === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(clean) || clean.includes(':')) {
+    return clean || 'localhost';
+  }
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length >= 4 && parts[0] === 'next') {
+    return parts.slice(1).join('.');
+  }
+  return clean;
+}
+
+export func resolveRequestOrigin(headers: Record<string, string | string[] | undefined>): {
+  host: string;
+  origin: string;
+} {
+  const fwdHost = typeof headers['x-forwarded-host'] === 'string' ? headers['x-forwarded-host'].split(',')[0].trim() : '';
+  const hostHdr = typeof headers.host === 'string' ? headers.host.trim() : '';
+  const host = fwdHost || hostHdr || 'localhost';
+  const fwdProto = typeof headers['x-forwarded-proto'] === 'string' ? headers['x-forwarded-proto'].split(',')[0].trim() : '';
+  const proto = fwdProto || (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
+  return { host, origin: `${proto}://${host}` };
+}
+
+export func isAllowedOrigin(
+  candidateOrigin: string,
+  allowedOrigins: string[],
+  rpId: string,
+  requestOrigin?: string
+): boolean {
+  if (!candidateOrigin) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidateOrigin);
+  } catch {
+    return false;
+  }
+  const normalized = `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  if (allowedOrigins.length > 0) {
+    return allowedOrigins.some((o) => o.trim().toLowerCase().replace(/\/+$/, '') === normalized);
+  }
+  if (requestOrigin && normalized === requestOrigin.toLowerCase().replace(/\/+$/, '')) {
+    return true;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const rp = rpId.toLowerCase();
+  if (parsed.protocol !== 'https:' && host !== 'localhost' && host !== '127.0.0.1') {
+    return false;
+  }
+  return host === rp || host.endsWith(`.${rp}`);
+}
+
+export func isValidCsrfForCookieSession(
+  method: string,
+  headers: Record<string, string | string[] | undefined>,
+  allowedOrigins: string[],
+  rpId: string
+): boolean {
+  const upper = method.toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') {
+    return true;
+  }
+  const originHdr = typeof headers.origin === 'string' ? headers.origin.trim() : '';
+  const secFetchSite = typeof headers['sec-fetch-site'] === 'string' ? headers['sec-fetch-site'].trim().toLowerCase() : '';
+  const { origin: reqOrigin } = resolveRequestOrigin(headers);
+
+  if (originHdr) {
+    return isAllowedOrigin(originHdr, allowedOrigins, rpId, reqOrigin);
+  }
+  if (secFetchSite === 'same-origin') {
+    return true;
+  }
+  return false;
+}
+
+# --- Minimal RFC 8949 CBOR Decoder (strict bounds-checked for WebAuthn) ---
+
+class CborReader {
+  private pos: int = 0;
+
+  constructor(private readonly buf: Buffer) {}
+
+  get offset(): int {
+    return this.pos;
+  }
+
+  private readByte(): int {
+    if (this.pos >= int(this.buf.length)) throw new Error('CBOR unexpected end of input');
+    const b = int(this.buf[this.pos]);
+    this.pos += 1;
+    return b;
+  }
+
+  private readUint(ai: int): int {
+    const bufLen = int(this.buf.length);
+    if (ai < 24) return ai;
+    if (ai === 24) return this.readByte();
+    if (ai === 25) {
+      if (this.pos + 2 > bufLen) throw new Error('CBOR truncated uint16');
+      const v = int(this.buf.readUInt16BE(this.pos));
+      this.pos += 2;
+      return v;
+    }
+    if (ai === 26) {
+      if (this.pos + 4 > bufLen) throw new Error('CBOR truncated uint32');
+      const v = int(this.buf.readUInt32BE(this.pos));
+      this.pos += 4;
+      return v;
+    }
+    if (ai === 27) {
+      if (this.pos + 8 > bufLen) throw new Error('CBOR truncated uint64');
+      const v = int(Number(this.buf.readBigUInt64BE(this.pos)));
+      this.pos += 8;
+      return v;
+    }
+    throw new Error(`Unsupported CBOR additional info: ${ai}`);
+  }
+
+  readValue(depth: int = 0): unknown {
+    if (depth > 16) throw new Error('CBOR nesting limit exceeded');
+    const bufLen = int(this.buf.length);
+    const initial = this.readByte();
+    const major = initial >> 5;
+    const ai = initial & 0x1f;
+
+    if (major === 0) {
+      return this.readUint(ai);
+    }
+    if (major === 1) {
+      return -1 - this.readUint(ai);
+    }
+    if (major === 2) {
+      const len = this.readUint(ai);
+      if (this.pos + len > bufLen) throw new Error('CBOR truncated byte string');
+      const slice = this.buf.subarray(this.pos, this.pos + len);
+      this.pos += len;
+      return Buffer.from(slice);
+    }
+    if (major === 3) {
+      const len = this.readUint(ai);
+      if (this.pos + len > bufLen) throw new Error('CBOR truncated text string');
+      const str = this.buf.subarray(this.pos, this.pos + len).toString('utf8');
+      this.pos += len;
+      return str;
+    }
+    if (major === 4) {
+      const len = this.readUint(ai);
+      const arr: unknown[] = [];
+      for (let i = 0; i < len; i += 1) {
+        arr.push(this.readValue(depth + 1));
+      }
+      return arr;
+    }
+    if (major === 5) {
+      const len = this.readUint(ai);
+      const map = new Map();
+      for (let i = 0; i < len; i += 1) {
+        const k = this.readValue(depth + 1);
+        const v = this.readValue(depth + 1);
+        map.set(k, v);
+      }
+      return map;
+    }
+    if (major === 6) {
+      this.readUint(ai);
+      return this.readValue(depth + 1);
+    }
+    if (major === 7) {
+      if (ai === 20) return false;
+      if (ai === 21) return true;
+      if (ai === 22) return null;
+      if (ai === 23) return undefined;
+      throw new Error(`Unsupported CBOR simple value: ${ai}`);
+    }
+    throw new Error(`Unsupported CBOR major type: ${major}`);
+  }
+}
+
+export func decodeCborFirst(buf: Buffer): { value: unknown; bytesRead: number } {
+  const reader = new CborReader(buf);
+  const value = reader.readValue();
+  return { value, bytesRead: reader.offset };
+}
+
+export func coseKeyToSpkiPem(coseMap: Map<unknown, unknown>): { publicKeyPem: string; algorithm: number } {
+  const kty = coseMap.get(1);
+  const alg = coseMap.get(3);
+  if (typeof alg !== 'number') {
+    throw new Error('COSE public key missing algorithm');
+  }
+
+  # ES256 (EC2 / P-256)
+  if (kty === 2 && alg === -7) {
+    const crv = coseMap.get(-1);
+    const x = coseMap.get(-2);
+    const y = coseMap.get(-3);
+    if (crv !== 1 || !Buffer.isBuffer(x) || !Buffer.isBuffer(y) || x.length !== 32 || y.length !== 32) {
+      throw new Error('Invalid COSE ES256 public key parameters');
+    }
+    const keyObj = crypto.createPublicKey({
+      key: {
+        kty: 'EC',
+        crv: 'P-256',
+        x: x.toString('base64url'),
+        y: y.toString('base64url')
+      },
+      format: 'jwk'
+    });
+    return {
+      publicKeyPem: keyObj.export({ type: 'spki', format: 'pem' }).toString(),
+      algorithm: -7
+    };
+  }
+
+  # RS256 (RSA)
+  if (kty === 3 && alg === -257) {
+    const n = coseMap.get(-1);
+    const e = coseMap.get(-2);
+    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 128) {
+      throw new Error('Invalid COSE RS256 public key parameters');
+    }
+    const keyObj = crypto.createPublicKey({
+      key: {
+        kty: 'RSA',
+        n: n.toString('base64url'),
+        e: e.toString('base64url')
+      },
+      format: 'jwk'
+    });
+    return {
+      publicKeyPem: keyObj.export({ type: 'spki', format: 'pem' }).toString(),
+      algorithm: -257
+    };
+  }
+
+  # EdDSA (OKP / Ed25519)
+  if (kty === 1 && alg === -8) {
+    const crv = coseMap.get(-1);
+    const x = coseMap.get(-2);
+    if (crv !== 6 || !Buffer.isBuffer(x) || x.length !== 32) {
+      throw new Error('Invalid COSE EdDSA public key parameters');
+    }
+    const keyObj = crypto.createPublicKey({
+      key: {
+        kty: 'OKP',
+        crv: 'Ed25519',
+        x: x.toString('base64url')
+      },
+      format: 'jwk'
+    });
+    return {
+      publicKeyPem: keyObj.export({ type: 'spki', format: 'pem' }).toString(),
+      algorithm: -8
+    };
+  }
+
+  throw new Error(`Unsupported WebAuthn COSE algorithm: ${String(alg)}`);
+}
+
+export interface ParsedAuthenticatorData {
+  rpIdHash: Buffer;
+  flags: number;
+  userPresent: boolean;
+  userVerified: boolean;
+  attestedCredentialDataIncluded: boolean;
+  signCount: number;
+  credentialId?: string;
+  publicKeyPem?: string;
+  algorithm?: number;
+}
+
+export func parseAuthenticatorData(authData: Buffer): ParsedAuthenticatorData {
+  if (authData.length < 37) {
+    throw new Error('WebAuthn authenticatorData too short');
+  }
+  const rpIdHash = authData.subarray(0, 32);
+  const flags = int(authData[32]);
+  const userPresent = (flags & 0x01) !== 0;
+  const userVerified = (flags & 0x04) !== 0;
+  const attestedCredentialDataIncluded = (flags & 0x40) !== 0;
+  const signCount = Number(authData.readUInt32BE(33));
+
+  const result: ParsedAuthenticatorData = {
+    rpIdHash,
+    flags: float(flags),
+    userPresent,
+    userVerified,
+    attestedCredentialDataIncluded,
+    signCount
+  };
+
+  if (attestedCredentialDataIncluded) {
+    if (authData.length < 55) {
+      throw new Error('WebAuthn attested credential data truncated');
+    }
+    const credIdLen = int(authData.readUInt16BE(53));
+    const credIdEnd = 55 + credIdLen;
+    if (credIdLen === 0 || credIdEnd >= int(authData.length)) {
+      throw new Error('WebAuthn credentialId invalid or truncated');
+    }
+    result.credentialId = authData.subarray(55, credIdEnd).toString('base64url');
+    const coseSlice = authData.subarray(credIdEnd);
+    const decoded = decodeCborFirst(coseSlice);
+    if (!(decoded.value instanceof Map)) {
+      throw new Error('WebAuthn COSE public key must be a CBOR map');
+    }
+    const { publicKeyPem, algorithm } = coseKeyToSpkiPem(decoded.value);
+    result.publicKeyPem = publicKeyPem;
+    result.algorithm = algorithm;
+  }
+
+  return result;
+}
+
+export interface VerifyRegistrationInput {
+  clientDataJSON: string;
+  attestationObject: string;
+  expectedChallenge: string;
+  expectedRpId: string;
+  allowedOrigins: string[];
+  requestOrigin?: string;
+  requireUserVerification?: boolean;
+}
+
+export interface VerifiedRegistration {
+  credentialId: string;
+  publicKeyPem: string;
+  algorithm: number;
+  signCount: number;
+  origin: string;
+}
+
+export func verifyWebAuthnRegistration(input: VerifyRegistrationInput): VerifiedRegistration {
+  const clientDataBuf = Buffer.from(input.clientDataJSON, 'base64url');
+  let clientData: { type?: string; challenge?: string; origin?: string };
+  try {
+    clientData = JSON.parse(clientDataBuf.toString('utf8')) as { type?: string; challenge?: string; origin?: string };
+  } catch {
+    throw new Error('Invalid WebAuthn clientDataJSON');
+  }
+  if (clientData.type !== 'webauthn.create') {
+    throw new Error('WebAuthn clientData type mismatch');
+  }
+  if (typeof clientData.challenge !== 'string' || !constantTimeEqualStr(clientData.challenge, input.expectedChallenge)) {
+    throw new Error('WebAuthn challenge mismatch');
+  }
+  if (
+    typeof clientData.origin !== 'string' ||
+    !isAllowedOrigin(clientData.origin, input.allowedOrigins, input.expectedRpId, input.requestOrigin)
+  ) {
+    throw new Error('WebAuthn origin not allowed');
+  }
+
+  const attBuf = Buffer.from(input.attestationObject, 'base64url');
+  const decoded = decodeCborFirst(attBuf);
+  if (!(decoded.value instanceof Map)) {
+    throw new Error('Invalid WebAuthn attestationObject');
+  }
+  const authData = decoded.value.get('authData');
+  if (!Buffer.isBuffer(authData)) {
+    throw new Error('WebAuthn attestationObject missing authData');
+  }
+
+  const parsed = parseAuthenticatorData(authData);
+  const expectedRpHash = sha256Buf(input.expectedRpId);
+  if (!crypto.timingSafeEqual(parsed.rpIdHash, expectedRpHash)) {
+    throw new Error('WebAuthn rpIdHash mismatch');
+  }
+  if (!parsed.userPresent) {
+    throw new Error('WebAuthn user presence flag missing');
+  }
+  if (input.requireUserVerification !== false && !parsed.userVerified) {
+    throw new Error('WebAuthn user verification required');
+  }
+  if (!parsed.attestedCredentialDataIncluded || !parsed.credentialId || !parsed.publicKeyPem || parsed.algorithm === undefined) {
+    throw new Error('WebAuthn attested credential data missing');
+  }
+
+  return {
+    credentialId: parsed.credentialId,
+    publicKeyPem: parsed.publicKeyPem,
+    algorithm: parsed.algorithm,
+    signCount: parsed.signCount,
+    origin: clientData.origin
+  };
+}
+
+export interface VerifyAuthenticationInput {
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+  expectedChallenge: string;
+  expectedRpId: string;
+  allowedOrigins: string[];
+  requestOrigin?: string;
+  publicKeyPem: string;
+  algorithm: number;
+  storedSignCount: number;
+  requireUserVerification?: boolean;
+}
+
+export interface VerifiedAuthentication {
+  newSignCount: number;
+  origin: string;
+}
+
+export func verifyWebAuthnAuthentication(input: VerifyAuthenticationInput): VerifiedAuthentication {
+  const clientDataBuf = Buffer.from(input.clientDataJSON, 'base64url');
+  let clientData: { type?: string; challenge?: string; origin?: string };
+  try {
+    clientData = JSON.parse(clientDataBuf.toString('utf8')) as { type?: string; challenge?: string; origin?: string };
+  } catch {
+    throw new Error('Invalid WebAuthn clientDataJSON');
+  }
+  if (clientData.type !== 'webauthn.get') {
+    throw new Error('WebAuthn clientData type mismatch');
+  }
+  if (typeof clientData.challenge !== 'string' || !constantTimeEqualStr(clientData.challenge, input.expectedChallenge)) {
+    throw new Error('WebAuthn challenge mismatch');
+  }
+  if (
+    typeof clientData.origin !== 'string' ||
+    !isAllowedOrigin(clientData.origin, input.allowedOrigins, input.expectedRpId, input.requestOrigin)
+  ) {
+    throw new Error('WebAuthn origin not allowed');
+  }
+
+  const authDataBuf = Buffer.from(input.authenticatorData, 'base64url');
+  const parsed = parseAuthenticatorData(authDataBuf);
+  const expectedRpHash = sha256Buf(input.expectedRpId);
+  if (!crypto.timingSafeEqual(parsed.rpIdHash, expectedRpHash)) {
+    throw new Error('WebAuthn rpIdHash mismatch');
+  }
+  if (!parsed.userPresent) {
+    throw new Error('WebAuthn user presence flag missing');
+  }
+  if (input.requireUserVerification !== false && !parsed.userVerified) {
+    throw new Error('WebAuthn user verification required');
+  }
+
+  # Strict signCount replay protection: if either stored or incoming counter is non-zero,
+  # incoming counter MUST strictly exceed storedSignCount (cloned authenticator detection).
+  if ((input.storedSignCount > 0.0 || parsed.signCount > 0.0) && parsed.signCount <= input.storedSignCount) {
+    throw new Error('WebAuthn signCount replay detected');
+  }
+
+  const clientDataHash = sha256Buf(clientDataBuf);
+  const signedPayload = Buffer.concat([authDataBuf, clientDataHash]);
+  const sigBuf = Buffer.from(input.signature, 'base64url');
+  const keyObj = crypto.createPublicKey(input.publicKeyPem);
+
+  let ok = false;
+  if (input.algorithm === -7.0 || input.algorithm === -257.0) {
+    ok = crypto.verify('sha256', signedPayload, keyObj, sigBuf);
+  } else if (input.algorithm === -8.0) {
+    ok = crypto.verify(null, signedPayload, keyObj, sigBuf);
+  } else {
+    throw new Error(`Unsupported WebAuthn algorithm: ${input.algorithm}`);
+  }
+  if (!ok) {
+    throw new Error('WebAuthn signature verification failed');
+  }
+
+  return {
+    newSignCount: parsed.signCount,
+    origin: clientData.origin
+  };
+}

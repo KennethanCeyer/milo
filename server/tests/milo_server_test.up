@@ -466,6 +466,83 @@ test "milo in-process route groups openapi 3.1 schema and auth policy with mock 
     mock.resetAll()
 }
 
+test "milo uplift server tunnel fail-closed and auth routes" {
+    mock.resetAll()
+    mock.stub("milo.upstream", "200|{\"ok\":true}")
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "stunnel"
+    app = buildMiloApp(cfg)
+
+    # Tunnel request without valid proxy secret MUST still be rejected with 403
+    badTunnelHeaders = Map<str, str>()
+    badTunnelHeaders["x-milo-tunnel"] = "cloudflare"
+    badReq = HttpRequest()
+    badReq.method = "GET"
+    badReq.path = "/api/auth/session"
+    badReq.headers = badTunnelHeaders
+    badReq.valid = true
+    badReq.complete = true
+    badRes = app.handle(badReq)
+    assertEq(badRes.statusCode, 403)
+
+    # Tunnel request with valid proxy secret forwards all /api/auth/* & /api/vault/passphrase routes
+    tunnelHeaders = Map<str, str>()
+    tunnelHeaders["x-proxy-secret"] = "stunnel"
+    tunnelHeaders["x-milo-tunnel"] = "cloudflare"
+    tunnelHeaders["x-client-cert-verify"] = "SUCCESS"
+    tunnelHeaders["authorization"] = "Bearer milo_tok_abc12345_secret"
+    tunnelHeaders["origin"] = "https://next.milo.example.com"
+    tunnelHeaders["sec-fetch-site"] = "same-origin"
+    tunnelHeaders["x-forwarded-host"] = "next.milo.example.com"
+    tunnelHeaders["x-forwarded-proto"] = "https"
+
+    authRoutes = [
+        ["GET", "/api/auth/session"],
+        ["POST", "/api/auth/passkey/register/options"],
+        ["POST", "/api/auth/passkey/register/verify"],
+        ["POST", "/api/auth/passkey/login/options"],
+        ["POST", "/api/auth/passkey/login/verify"],
+        ["POST", "/api/auth/recovery/unlock"],
+        ["POST", "/api/auth/logout"],
+        ["GET", "/api/auth/devices"],
+        ["POST", "/api/auth/tokens"],
+        ["POST", "/api/auth/invites"],
+        ["DELETE", "/api/auth/devices/token/abc"],
+        ["POST", "/api/vault/passphrase"]
+    ]
+    for i in range(len(authRoutes)) {
+        m = authRoutes[i][0]
+        p = authRoutes[i][1]
+        req = HttpRequest()
+        req.method = m
+        req.path = p
+        req.headers = tunnelHeaders
+        req.valid = true
+        req.complete = true
+        res = app.handle(req)
+        assertEq(res.statusCode, 200)
+    }
+
+    # Verify buildUpstreamWireRequest strips X-Client-Cert-* and emits X-Milo-Tunnel in tunnel mode
+    wireReq = HttpRequest()
+    wireReq.method = "POST"
+    wireReq.path = "/api/auth/tokens"
+    wireReq.headers = tunnelHeaders
+    cfgMap = Map<str, str>()
+    cfgMap["proxySecret"] = "stunnel"
+    c = Context(wireReq, HttpResponse(), -1, 0, cfgMap)
+    c.setLocal("auth.mode", "tunnel")
+    wire = buildUpstreamWireRequest(c)
+    assertTrue(wire.contains("X-Milo-Tunnel: cloudflare"))
+    assertTrue(wire.contains("Authorization: Bearer milo_tok_abc12345_secret"))
+    assertTrue(wire.contains("Origin: https://next.milo.example.com"))
+    assertTrue(!wire.contains("X-Client-Cert-Verify"))
+
+    app.release()
+    mock.resetAll()
+}
+
 test "live milo uplift server e2e with uplift TestClient and mock stubs/spies" {
     mock.resetAll()
 

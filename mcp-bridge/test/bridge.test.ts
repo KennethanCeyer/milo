@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,7 @@ import { MtlsMcpBridge } from '../src/bridge.js';
 import { AgentRunner } from '../../daemon/src/agent/runner.js';
 import { generateCA, generateClientCert, generateServerCert } from '../../daemon/src/crypto/pki.js';
 import { createEncryptedVault, RuntimeKeyVault } from '../../daemon/src/crypto/vault.js';
+import { mintDeviceToken } from '../../daemon/src/crypto/webauthn.js';
 import { DaemonDatabase } from '../../daemon/src/db/database.js';
 import { WorkspaceManager } from '../../daemon/src/files/workspace.js';
 import { QueueManager } from '../../daemon/src/queue/manager.js';
@@ -179,6 +181,125 @@ describe('MtlsMcpBridge', () => {
         badBridge.forward = origForward;
       } finally {
         await new Promise<void>((r) => rawServer.close(() => r()));
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('forwards JSON-RPC in zero-.p12 Bearer Device Token mode with optional X-Client-Unlock-Key', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-bridge-token-'));
+    try {
+      const legacyFp = crypto.randomBytes(32).toString('hex');
+      const { vault, clientUnlockKeys } = createEncryptedVault('AIzaSyTOKEN_BRIDGE_SECRET', [
+        { label: 'legacy', fingerprint: legacyFp }
+      ]);
+      const runtime = new RuntimeKeyVault(vault);
+      runtime.unlock(legacyFp, clientUnlockKeys.legacy);
+
+      const db = new DaemonDatabase(path.join(tmp, 'daemon.sqlite'));
+      const workspace = new WorkspaceManager(path.join(tmp, 'workspace'));
+      const runner = new AgentRunner({
+        workspace,
+        provider: {
+          async *streamTurn() {
+            yield { kind: 'text', text: 'Token bridge ok' };
+          }
+        }
+      });
+      const queue = new QueueManager({ db, vault: runtime, runner, autoLockOnDrain: false });
+
+      const minted = mintDeviceToken();
+      db.createDeviceToken({
+        id: minted.id,
+        label: 'pc-mcp-token',
+        tokenHash: minted.tokenHash,
+        scopes: ['mcp:read', 'mcp:write', 'vault:unlock'],
+        createdBy: 'mtls:test'
+      });
+      const rawUnlock = crypto.randomBytes(32);
+      runtime.enrollV2Principal({
+        id: `token:${minted.id}`,
+        kind: 'device_token',
+        label: 'pc-mcp-token',
+        secretMaterial: rawUnlock
+      });
+      const unlockKeyStr = rawUnlock.toString('base64url');
+      runtime.lock();
+
+      const tokenFile = path.join(tmp, 'token');
+      const unlockFile = path.join(tmp, 'unlock.key');
+      fs.writeFileSync(tokenFile, minted.rawToken, { mode: 0o600 });
+      fs.writeFileSync(unlockFile, unlockKeyStr, { mode: 0o600 });
+
+      const server = new DaemonServer({ db, vault: runtime, workspace, queue });
+      const { port } = await server.listen(0, '127.0.0.1');
+
+      try {
+        expect(() => new MtlsMcpBridge({ serverUrl: `http://127.0.0.1:${port}` })).toThrow(/requires either/);
+
+        const bridge = new MtlsMcpBridge({
+          serverUrl: `http://127.0.0.1:${port}`,
+          tokenFilePath: tokenFile,
+          unlockKeyPath: unlockFile
+        });
+        expect(bridge.getAuthMode()).toBe('token');
+
+        const list = await bridge.forward({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+        expect(((list?.result as { tools: unknown[] }).tools).length).toBeGreaterThanOrEqual(10);
+
+        // Calling agent_enqueue_task with locked vault automatically unlocks via X-Client-Unlock-Key!
+        const enq = await bridge.forward({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'agent_enqueue_task', arguments: { prompt: 'hello from bearer token' } }
+        });
+        expect((enq?.result as { isError: boolean }).isError).toBe(false);
+        expect(runtime.isUnlocked()).toBe(true);
+
+        // Direct deviceToken + raw unlockKey (without tokenFilePath/unlockKeyPath)
+        const directTokenBridge = new MtlsMcpBridge({
+          serverUrl: `http://127.0.0.1:${port}`,
+          deviceToken: minted.rawToken,
+          unlockKey: unlockKeyStr
+        });
+        expect(directTokenBridge.getAuthMode()).toBe('token');
+        const pingDirect = await directTokenBridge.forward({ jsonrpc: '2.0', id: 20, method: 'ping' });
+        expect(pingDirect?.result).toEqual({});
+
+        // Token mode over HTTPS with optional caCertPath
+        const ca = generateCA(path.join(tmp, 'ca'));
+        const tlsSrvCert = generateServerCert(path.join(tmp, 'tls-srv'), ca.certPath, ca.keyPath, ['127.0.0.1']);
+        const https = await import('node:https');
+        const httpsEcho = https.createServer(
+          { key: fs.readFileSync(tlsSrvCert.keyPath), cert: fs.readFileSync(tlsSrvCert.certPath) },
+          (req, res) => {
+            expect(req.headers.authorization).toBe(`Bearer ${minted.rawToken}`);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: 21, result: { ok: true } }));
+          }
+        );
+        await new Promise<void>((r) => httpsEcho.listen(0, '127.0.0.1', r));
+        const httpsPort = (httpsEcho.address() as { port: number }).port;
+        try {
+          const httpsTokenBridge = new MtlsMcpBridge({
+            serverUrl: `https://127.0.0.1:${httpsPort}`,
+            deviceToken: minted.rawToken,
+            caCertPath: ca.certPath
+          });
+          const respHttps = await httpsTokenBridge.forward({ jsonrpc: '2.0', id: 21, method: 'ping' });
+          expect((respHttps?.result as { ok: boolean }).ok).toBe(true);
+        } finally {
+          await new Promise<void>((r) => httpsEcho.close(() => r()));
+        }
+
+        // Revoking token causes 401
+        db.revokeDeviceToken(minted.id);
+        await expect(bridge.forward({ jsonrpc: '2.0', id: 3, method: 'ping' })).rejects.toThrow(/HTTP 401/);
+      } finally {
+        await server.close();
+        db.close();
       }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

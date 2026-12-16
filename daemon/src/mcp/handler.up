@@ -365,7 +365,14 @@ export class McpHandler {
 
   async handle(
     req: JsonRpcRequest,
-    auth: { clientCn: string; fingerprint: string; unlockKey?: string }
+    auth: {
+      clientCn: string;
+      fingerprint: string;
+      unlockKey?: string;
+      principalId?: string;
+      principalType?: 'mtls' | 'passkey' | 'device_token';
+      scopes?: string[];
+    }
   ): Promise<JsonRpcResponse | null> {
     const id = req.id ?? null;
 
@@ -435,19 +442,46 @@ export class McpHandler {
     };
   }
 
+  private unlockVaultForAuth(auth: {
+    clientCn: string;
+    fingerprint: string;
+    unlockKey?: string;
+    principalId?: string;
+    principalType?: 'mtls' | 'passkey' | 'device_token';
+    scopes?: string[];
+  }): void {
+    if (this.vault.isUnlocked()) return;
+    if (!auth.unlockKey) {
+      throw new Error('Vault is locked: request must include X-Client-Unlock-Key');
+    }
+    if (auth.principalType === 'device_token' || auth.principalType === 'passkey') {
+      if (auth.scopes && !auth.scopes.includes('vault:unlock')) {
+        throw new Error('Vault unlock requires vault:unlock scope');
+      }
+      if (!auth.principalId) {
+        throw new Error('Missing principal identifier for vault unlock');
+      }
+      this.vault.unlockWithV2(auth.principalId, auth.unlockKey);
+      return;
+    }
+    this.vault.unlock(auth.fingerprint, auth.unlockKey);
+  }
+
   private async callTool(
     name: string,
     args: Record<string, unknown>,
-    auth: { clientCn: string; fingerprint: string; unlockKey?: string }
+    auth: {
+      clientCn: string;
+      fingerprint: string;
+      unlockKey?: string;
+      principalId?: string;
+      principalType?: 'mtls' | 'passkey' | 'device_token';
+      scopes?: string[];
+    }
   ): Promise<unknown> {
     switch (name) {
       case 'agent_enqueue_task': {
-        if (!this.vault.isUnlocked()) {
-          if (!auth.unlockKey) {
-            throw new Error('Vault is locked: request must include X-Client-Unlock-Key bound to client certificate');
-          }
-          this.vault.unlock(auth.fingerprint, auth.unlockKey);
-        }
+        this.unlockVaultForAuth(auth);
         return this.queue.enqueue({
           prompt: String(args.prompt ?? ''),
           clientCn: auth.clientCn,
@@ -588,12 +622,7 @@ export class McpHandler {
       }
       case 'job_watch_check_now': {
         if (!this.supervisor) throw new Error('Job supervisor is unavailable');
-        if (!this.vault.isUnlocked()) {
-          if (!auth.unlockKey) {
-            throw new Error('Vault is locked: request must include X-Client-Unlock-Key bound to client certificate');
-          }
-          this.vault.unlock(auth.fingerprint, auth.unlockKey);
-        }
+        this.unlockVaultForAuth(auth);
         return this.supervisor.triggerCheckNow(String(args.watchId ?? '').trim());
       }
       case 'job_watch_update': {

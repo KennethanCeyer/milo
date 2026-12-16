@@ -197,6 +197,71 @@ class MiloVaultRoutes {
     @apiSummary("Zeroize decrypted vault keys in RAM")
     @apiResponse(status = 200, description = "Vault locked")
     func lock(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Sets or rotates the Vault v2 scrypt recovery passphrase while unlocked.
+    @post("/passphrase")
+    @apiSummary("Set or rotate Vault v2 recovery passphrase")
+    @apiResponse(status = 200, description = "Vault passphrase updated")
+    func setPassphrase(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/auth` route group for WebAuthn Passkeys, sessions, invites, and Scoped Device Tokens.
+@routeGroup("/auth", parent = MiloApiGroup, tag = "auth")
+class MiloAuthRoutes {
+    ## Inspects current authentication session and available auth modes.
+    @get("/session")
+    @apiSummary("Inspect current session and auth modes")
+    func session(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Issues WebAuthn Passkey registration options.
+    @post("/passkey/register/options")
+    @apiSummary("Begin WebAuthn Passkey registration")
+    func registerOptions(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Verifies WebAuthn Passkey attestation and stores credential.
+    @post("/passkey/register/verify")
+    @apiSummary("Verify WebAuthn Passkey registration")
+    func registerVerify(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Issues WebAuthn Passkey authentication challenge options.
+    @post("/passkey/login/options")
+    @apiSummary("Begin WebAuthn Passkey login")
+    func loginOptions(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Verifies WebAuthn Passkey assertion and issues __Host-milo_session cookie.
+    @post("/passkey/login/verify")
+    @apiSummary("Verify WebAuthn Passkey login")
+    func loginVerify(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Emergency recovery unlock via Vault Passphrase (and optional TOTP).
+    @post("/recovery/unlock")
+    @apiSummary("Emergency recovery unlock via Vault Passphrase")
+    func recoveryUnlock(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Revokes current browser session and clears __Host-milo_session cookie.
+    @post("/logout")
+    @apiSummary("Sign out and revoke current browser session")
+    func logout(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Lists enrolled passkeys, active sessions, scoped device tokens, invites, and legacy mTLS clients.
+    @get("/devices")
+    @apiSummary("List all enrolled credentials and active sessions")
+    func listDevices(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Mints a least-privilege Scoped Device Token (returned once).
+    @post("/tokens")
+    @apiSummary("Create a Scoped Device Token")
+    func createToken(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Creates a single-use Passkey enrollment invite code.
+    @post("/invites")
+    @apiSummary("Create a single-use Passkey enrollment invite")
+    func createInvite(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Immediately revokes a passkey, device token, session, invite, or mTLS client.
+    @delete("/devices/:kind/:id")
+    @apiSummary("Revoke an enrolled device, token, or session")
+    func revokeDevice(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/projects` route group for workspace project CRUD.
