@@ -216,6 +216,48 @@ func driveLiveProxyClient(port: int, cancelHandle: int, secret: str) -> int {
     return 1
 }
 
+## Minimal slow SSE upstream that holds `/api/events` open for 120ms before sending an event,
+## proving detached proxying never blocks `/internal/health` on a single-worker `milo-server`.
+## @param listenFd Listening upstream socket descriptor.
+## @returns `1` after streaming one SSE frame.
+func runSlowSseUpstreamOnce(listenFd: int) -> int {
+    sfd = net.accept(listenFd)
+    net.closeFd(listenFd)
+    if sfd < 0 { return 0 }
+    net.readFd(sfd, 8192)
+    hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    net.writeAllFd(sfd, hdr + "event: snapshot\ndata: {\"ok\":true}\n\n")
+    time.sleepMs(120)
+    net.writeAllFd(sfd, "event: keepalive\ndata: {}\n\n")
+    net.closeFd(sfd)
+    return 1
+}
+
+## Client helper holding a live SSE connection open while verifying `/internal/health` responds concurrently.
+## @param port Milo uplift server port.
+## @param cancelHandle Server cancellation handle.
+## @param secret Proxy secret.
+## @returns `1` when concurrent health check succeeds while SSE is open.
+func driveConcurrentSseHealthClient(port: int, cancelHandle: int, secret: str) -> int {
+    out cancel.triggerReason(cancelHandle, "sse_concurrent_done")
+    time.sleepMs(25)
+    sseFd = net.connect("127.0.0.1", port)
+    assertTrue(sseFd >= 0)
+    req = "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:" + str(port) + "\r\nX-Proxy-Secret: " + secret + "\r\nX-Client-Cert-Verify: SUCCESS\r\nX-Client-Cert-Fingerprint: CAFE0022\r\nX-Client-Cert-Cn: win-chrome\r\nConnection: close\r\n\r\n"
+    net.writeAllFd(sseFd, req)
+    firstChunk = net.readFd(sseFd, 4096)
+    assertTrue(firstChunk.contains("event: snapshot"))
+
+    # While sseFd is still held open on this 1-worker server, /internal/health must respond immediately!
+    cli = TestClient("127.0.0.1", port)
+    cli.get("/internal/health").assertOk().assertBodyContains("\"server\":\"uplift\"")
+
+    rest = net.readFd(sseFd, 4096)
+    net.closeFd(sseFd)
+    assertTrue(firstChunk.contains("keepalive") || rest.contains("keepalive"))
+    return 1
+}
+
 ## Helper adding valid Milo mTLS trusted-proxy headers to a `TestRequest`.
 ## @param tr Base `TestRequest`.
 ## @param secret Shared proxy secret.
@@ -485,6 +527,33 @@ test "milo uplift server real tcp upstream proxy forwarding" {
     assertTrue(rxRaw.contains("X-Proxy-Secret: live-secret"))
     assertTrue(rxRaw.contains("X-Client-Cert-Fingerprint: CAFE0011"))
     assertTrue(rxRaw.contains("X-Client-Cert-Cn: mac-cli"))
+
+    app.release()
+    mock.resetAll()
+}
+
+test "milo uplift server detached SSE proxy never blocks concurrent health checks on single worker" {
+    mock.resetAll()
+    mock.stub("milo.health.upstream", "ok")
+
+    sseLfd = net.listenBlocking("127.0.0.1", 0, 16)
+    ssePort = net.port(sseLfd)
+    assertTrue(ssePort > 0)
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "sse-secret"
+    cfg.upstreamHost = "127.0.0.1"
+    cfg.upstreamPort = ssePort
+    app = buildMiloApp(cfg)
+    port = app.bind(cfg.host, cfg.port)
+    assertTrue(port > 0)
+
+    upSse = up runSlowSseUpstreamOnce(sseLfd)
+    time.sleepMs(15)
+    cliSse = up driveConcurrentSseHealthClient(port, app.cancelHandle, "sse-secret")
+    app.serveBlocking(false)
+    assertEq(down cliSse, 1)
+    assertEq(down upSse, 1)
 
     app.release()
     mock.resetAll()
