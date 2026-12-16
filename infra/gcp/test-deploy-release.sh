@@ -134,7 +134,90 @@ assert_contains "${STATIC_DIR}/index.html" "milo v1.0.0"
 assert_contains "${FALLBACK_DIR}/index.html" "milo v1.0.0"
 echo "  PASS automatic rollback"
 
-echo "=== 6. setup-wif-cd.sh --dry-run smoke test ==="
+echo "=== 6. Defers Blue-Green swap when active tasks are running and auto-promotes once idle ==="
+TEST_DB="${TMP_ROOT}/daemon.sqlite"
+STAGED_DIR="${OPT_DIR}/.staged-release"
+RELOAD_CALLED="${TMP_ROOT}/reload-called.flag"
+RELOAD_TRACK="${TMP_ROOT}/reload-track.sh"
+cat > "$RELOAD_TRACK" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+touch "${RELOAD_CALLED}"
+echo "tracked reload ok"
+EOF
+chmod +x "$RELOAD_TRACK"
+
+node -e '
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(process.argv[1]);
+  db.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL)");
+  db.prepare("INSERT INTO tasks (id, status) VALUES (?, ?)").run("tsk_live_1", "running");
+  db.close();
+' "$TEST_DB"
+
+V3_TAR="${TMP_ROOT}/v3.tar.gz"
+make_release_bundle "v3.0.0" "$V3_TAR"
+
+MILO_OPT_DIR="$OPT_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_RELOAD_CMD="$RELOAD_TRACK" \
+MILO_DB_PATH="$TEST_DB" \
+MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_IDLE_SETTLE_SEC=0 \
+MILO_SKIP_CHOWN=1 \
+  bash "${SCRIPT_DIR}/deploy-release.sh" "$V3_TAR" "${V3_TAR}.sha256" "v3busy"
+
+test ! -f "$RELOAD_CALLED"
+test -f "${STAGED_DIR}/milo-update.tar.gz"
+assert_contains "${OPT_DIR}/daemon/dist/index.js" "v1.0.0"
+assert_contains "${STATIC_DIR}/index.html" "milo v1.0.0"
+echo "  PASS active-task deferral (live slot untouched, release staged)"
+
+# Direct blue-green-reload.sh must also refuse while tasks are running
+if MILO_DB_PATH="$TEST_DB" MILO_IDLE_SETTLE_SEC=0 bash "${SCRIPT_DIR}/blue-green-reload.sh" >/dev/null 2>&1; then
+  echo "ASSERTION FAILED: blue-green-reload.sh must refuse swap while tasks are running" >&2
+  exit 1
+fi
+echo "  PASS blue-green-reload busy guard"
+
+# Timer promoter must remain a no-op while tasks are running
+MILO_OPT_DIR="$OPT_DIR" \
+MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_DEPLOY_CMD="${SCRIPT_DIR}/deploy-release.sh" \
+MILO_DB_PATH="$TEST_DB" \
+MILO_IDLE_SETTLE_SEC=0 \
+  bash "${SCRIPT_DIR}/promote-staged-release.sh"
+test ! -f "$RELOAD_CALLED"
+assert_contains "${OPT_DIR}/daemon/dist/index.js" "v1.0.0"
+
+# Mark task completed -> promoter automatically installs staged v3.0.0 and cleans up
+node -e '
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(process.argv[1]);
+  db.prepare("UPDATE tasks SET status=? WHERE id=?").run("completed", "tsk_live_1");
+  db.close();
+' "$TEST_DB"
+
+MILO_OPT_DIR="$OPT_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_RELOAD_CMD="$RELOAD_TRACK" \
+MILO_DEPLOY_CMD="${SCRIPT_DIR}/deploy-release.sh" \
+MILO_DB_PATH="$TEST_DB" \
+MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_IDLE_SETTLE_SEC=0 \
+MILO_SKIP_CHOWN=1 \
+  bash "${SCRIPT_DIR}/promote-staged-release.sh"
+
+test -f "$RELOAD_CALLED"
+test ! -d "$STAGED_DIR"
+assert_contains "${OPT_DIR}/daemon/dist/index.js" "v3.0.0"
+assert_contains "${STATIC_DIR}/index.html" "milo v3.0.0"
+assert_contains "${OPT_DIR}/.last-release" "commit=v3busy"
+echo "  PASS automatic idle staged promotion"
+
+echo "=== 7. setup-wif-cd.sh --dry-run smoke test ==="
 DRY_OUT="$(bash "${SCRIPT_DIR}/setup-wif-cd.sh" \
   --project "demo-project" \
   --zone "us-west1-b" \

@@ -220,7 +220,32 @@ ufw allow 8443/tcp comment 'Antigravity mTLS HTTPS'
 ufw allow from 35.235.240.0/20 to any port 22 proto tcp comment 'GCP IAP SSH only'
 ufw --force enable
 
-# 8. Enable automatic security updates
+# 8. Install zero-kill staged release promotion timer (runs every 60s; promotes staged CD bundles once idle)
+cat >/etc/systemd/system/milo-staged-reload.service <<'EOF'
+[Unit]
+Description=Promote staged Milo Blue-Green release when daemon is idle
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/antigravity-remote/infra/promote-staged-release.sh
+EOF
+
+cat >/etc/systemd/system/milo-staged-reload.timer <<'EOF'
+[Unit]
+Description=Check every 60s for staged Milo releases awaiting idle zero-kill cutover
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+Unit=milo-staged-reload.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# 9. Enable automatic security updates and staged release timer
 systemctl enable --now unattended-upgrades || true
 systemctl daemon-reload
+systemctl enable --now milo-staged-reload.timer || true
 echo "VM hardened setup complete."

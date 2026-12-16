@@ -4,6 +4,47 @@ set -euo pipefail
 # Zero-downtime Blue-Green reload script for Antigravity Daemon on GCP VM.
 # Starts standby slot (9001 <-> 9002), verifies /internal/health, atomically
 # switches Nginx upstream, reloads Nginx (0 dropped connections), then drains old slot.
+#
+# Safety guard: refuses to swap slots while tasks have status='running' in SQLite
+# unless MILO_FORCE_RELOAD=1, preventing in-flight prompts from being killed or
+# clobbered by standby slot startup recovery.
+
+DB_PATH="${MILO_DB_PATH:-/var/lib/agy-daemon/daemon.sqlite}"
+FORCE_RELOAD="${MILO_FORCE_RELOAD:-0}"
+IDLE_SETTLE_SEC="${MILO_IDLE_SETTLE_SEC:-3}"
+
+query_task_counts() {
+  if [ ! -f "$DB_PATH" ]; then
+    echo "0 0"
+    return 0
+  fi
+  node --no-warnings -e '
+    const fs = require("node:fs");
+    const dbPath = process.argv[1];
+    if (!fs.existsSync(dbPath)) { console.log("0 0"); process.exit(0); }
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type=\x27table\x27 AND name=\x27tasks\x27").get();
+    if (!has) { db.close(); console.log("0 0"); process.exit(0); }
+    const running = Number((db.prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status=\x27running\x27").get() || {}).cnt || 0);
+    const queued = Number((db.prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status=\x27queued\x27").get() || {}).cnt || 0);
+    db.close();
+    console.log(running + " " + queued);
+  ' "$DB_PATH"
+}
+
+if [ "$FORCE_RELOAD" != "1" ]; then
+  read -r RUNNING_COUNT QUEUED_COUNT <<< "$(query_task_counts)"
+  if [ "$RUNNING_COUNT" -eq 0 ] && [ "$QUEUED_COUNT" -gt 0 ] && [ "$IDLE_SETTLE_SEC" -gt 0 ]; then
+    sleep "$IDLE_SETTLE_SEC"
+    read -r RUNNING_COUNT QUEUED_COUNT <<< "$(query_task_counts)"
+  fi
+  if [ "$RUNNING_COUNT" -gt 0 ]; then
+    echo "ABORT: Refusing Blue-Green slot swap while ${RUNNING_COUNT} task(s) are running (${QUEUED_COUNT} queued)." >&2
+    echo "       Use deploy-release.sh to stage for zero-kill automatic promotion, or set MILO_FORCE_RELOAD=1." >&2
+    exit 2
+  fi
+fi
 
 CURRENT_PORT=$(grep -oE '900[12]' /etc/nginx/conf.d/agy-upstream.inc | head -n1 || echo "9001")
 if [ "$CURRENT_PORT" = "9001" ]; then

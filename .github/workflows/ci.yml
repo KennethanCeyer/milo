@@ -80,7 +80,9 @@ jobs:
             server/dist/milo-server \
             daemon/dist \
             mobile/dist \
-            infra/gcp/blue-green-reload.sh
+            infra/gcp/blue-green-reload.sh \
+            infra/gcp/deploy-release.sh \
+            infra/gcp/promote-staged-release.sh
           (cd /tmp/milo-release-bundle && sha256sum milo-update.tar.gz > milo-update.tar.gz.sha256)
           cp infra/gcp/deploy-release.sh /tmp/milo-release-bundle/deploy-release.sh
           chmod +x /tmp/milo-release-bundle/deploy-release.sh
