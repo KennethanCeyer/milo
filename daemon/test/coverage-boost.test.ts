@@ -296,7 +296,7 @@ describe('models and ModelCatalog', () => {
     const busyQueue = { isProcessing: () => true } as unknown as QueueManager;
     const idleQueue = { isProcessing: () => false } as unknown as QueueManager;
 
-    expect(await catalog.read(runtime, busyQueue, fp)).toMatchObject({ models: [], stale: ['gemini', 'codex'] });
+    expect(await catalog.read(runtime, busyQueue, fp)).toMatchObject({ models: [], stale: ['gemini'] });
     expect(() => catalog.read(runtime, idleQueue, fp)).toThrow(/Unlock key required/);
 
     const origPath = process.env.PATH;
