@@ -108,10 +108,25 @@ export func buildClientNotificationSummary(
     };
   }
 
+  let lastToolIdx = -1;
+  for (let i = 0; i < events.length; i++) {
+    const t = events[i].type;
+    if (t === 'tool_call' || t === 'tool_result') {
+      lastToolIdx = i;
+    }
+  }
   let answerText = '';
-  for (const ev of events) {
+  for (let i = lastToolIdx + 1; i < events.length; i++) {
+    const ev = events[i];
     if (ev.type === 'content_delta' && typeof ev.payload?.text === 'string') {
       answerText += ev.payload.text;
+    }
+  }
+  if (!answerText.trim()) {
+    for (const ev of events) {
+      if (ev.type === 'content_delta' && typeof ev.payload?.text === 'string') {
+        answerText += ev.payload.text;
+      }
     }
   }
 

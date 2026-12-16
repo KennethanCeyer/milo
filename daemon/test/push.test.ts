@@ -7,7 +7,7 @@ import webpush from 'web-push';
 import { DaemonDatabase } from '../src/db/database.js';
 import { createEncryptedVault, RuntimeKeyVault } from '../src/crypto/vault.js';
 import { CompletionPush } from '../src/push.js';
-import { buildNotificationPreview } from '../src/notificationSummary.js';
+import { buildNotificationPreview, buildTaskNotificationPreview } from '../src/notificationSummary.js';
 
 it('scopes encrypted notifications to the requesting certificate, includes rich summary and media, and drops expired endpoints', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-notify-'));
@@ -95,4 +95,24 @@ it('builds concise notification titles, bodies, and video/audio media attachment
   expect(failPreview.title).toBe('Deploy release');
   expect(failPreview.subtitle).toBe('Failed');
   expect(failPreview.body).toBe('Connection refused on port 8443');
+});
+
+it('summarizes only the final response after the last tool call in multi-turn tasks', () => {
+  const db = new DaemonDatabase(':memory:');
+  try {
+    const task = db.createTask({ prompt: 'Audit server health', model: 'codex', clientCn: 'phone', thinkingBudget: 4096 });
+    db.appendEvent(task.id, 'content_delta', { text: 'Let me inspect the server logs first...' });
+    db.appendEvent(task.id, 'tool_call', { name: 'run_command', args: { cmd: 'uptime' } });
+    db.appendEvent(task.id, 'tool_result', { name: 'run_command', result: 'up 12 days' });
+    db.appendEvent(task.id, 'content_delta', { text: 'All services are healthy. Uptime is 12 days with 0 errors.' });
+    db.updateTaskStatus(task.id, 'completed');
+
+    const completed = db.getTask(task.id)!;
+    const preview = buildTaskNotificationPreview(db, completed);
+    expect(preview).not.toBeNull();
+    expect(preview!.title).toBe('Audit server health');
+    expect(preview!.body).toBe('All services are healthy. Uptime is 12 days with 0 errors.');
+  } finally {
+    db.close();
+  }
 });

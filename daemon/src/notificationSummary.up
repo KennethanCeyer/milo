@@ -188,15 +188,36 @@ export func buildNotificationPreview(opts: {
   return preview;
 }
 
+export func extractFinalAnswerText(events: TaskEventRecord[]): string {
+  let lastToolIdx = -1;
+  for (let i = 0; i < events.length; i++) {
+    const t = events[i].type;
+    if (t === 'tool_call' || t === 'tool_result') {
+      lastToolIdx = i;
+    }
+  }
+  let finalText = '';
+  for (let i = lastToolIdx + 1; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.type === 'content_delta' && typeof ev.payload?.text === 'string') {
+      finalText += ev.payload.text;
+    }
+  }
+  if (finalText.trim().length > 0) return finalText;
+
+  let allText = '';
+  for (const ev of events) {
+    if (ev.type === 'content_delta' && typeof ev.payload?.text === 'string') {
+      allText += ev.payload.text;
+    }
+  }
+  return allText;
+}
+
 export func buildTaskNotificationPreview(db: DaemonDatabase, task: TaskRecord): NotificationPreview | null {
   if (task.status !== 'completed' && task.status !== 'failed') return null;
   const events = db.getTaskEvents(task.id);
-  let answerText = '';
-  for (const ev of events) {
-    if (ev.type === 'content_delta' && typeof ev.payload?.text === 'string') {
-      answerText += ev.payload.text;
-    }
-  }
+  const answerText = extractFinalAnswerText(events);
   const session = task.sessionId ? db.getSession(task.sessionId) : null;
   return buildNotificationPreview({
     prompt: task.prompt,
@@ -206,5 +227,23 @@ export func buildTaskNotificationPreview(db: DaemonDatabase, task: TaskRecord): 
     sessionTitle: session?.title ?? null,
     projectDirectory: session?.projectDirectory ?? null,
     events
+  });
+}
+
+export func enrichTasksWithNotificationPreviews(
+  db: DaemonDatabase,
+  tasks: TaskRecord[],
+  maxPreviews = 30
+): TaskRecord[] {
+  let budget = maxPreviews;
+  return tasks.map((t) => {
+    if (budget > 0 && (t.status === 'completed' || t.status === 'failed')) {
+      budget -= 1;
+      const notificationPreview = buildTaskNotificationPreview(db, t);
+      if (notificationPreview) {
+        return { ...t, notificationPreview } as TaskRecord;
+      }
+    }
+    return t;
   });
 }

@@ -1,6 +1,7 @@
 import { isCodex } from '../agent/models.js';
 import { EventEmitter } from 'node:events';
 import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
+import { enrichTasksWithNotificationPreviews } from '../notificationSummary.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import { formatReadableError, isTransientProviderError, type AgentRunner } from '../agent/runner.js';
 import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
@@ -133,7 +134,7 @@ export class QueueManager extends EventEmitter {
   }
 
   listTasks(limit = 100, sessionId?: string): TaskRecord[] {
-    return this.db.listTasks(limit, sessionId);
+    return enrichTasksWithNotificationPreviews(this.db, this.db.listTasks(limit, sessionId));
   }
 
   notifySessionsChanged(): void {
@@ -354,7 +355,7 @@ export class QueueManager extends EventEmitter {
       await this.executeSingleTask(task, worker.controller);
     } finally {
       this.activeWorkers.delete(task.id);
-      this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+      this.broadcast('queue_updated', { tasks: this.listTasks() });
       this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
 
       if (!this.draining && this.vault.isUnlocked()) {
