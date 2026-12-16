@@ -75,6 +75,19 @@ export interface TaskDetail extends TaskRecord {
   steerings: SteeringRecord[];
 }
 
+export interface TaskCheckpoint {
+  version: 1;
+  engine: 'gemini' | 'codex';
+  turn: number;
+  history?: Array<Record<string, unknown>>;
+  totalAssistantText: string;
+  pendingCalls?: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }>;
+  completedResponses?: Array<{ name: string; response: Record<string, unknown> }>;
+  interruptedTool?: { name: string; args: Record<string, unknown> } | null;
+  codexToolSummary?: string[];
+  updatedAt: string;
+}
+
 export type HostActionStatus = 'pending' | 'done' | 'dismissed';
 export type HostActionPriority = 'low' | 'normal' | 'high' | 'critical';
 
@@ -243,6 +256,12 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_host_actions_status ON host_actions(status, priority, updated_at);
+
+      CREATE TABLE IF NOT EXISTS task_checkpoints (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        checkpoint_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
 
     # Safe migration for existing databases created before session_id existed
@@ -258,7 +277,16 @@ export class DaemonDatabase {
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)`);
   }
 
+  checkpointWal(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      # Ignore if database is in-memory or read-only
+    }
+  }
+
   close(): void {
+    this.checkpointWal();
     this.db.close();
   }
 
@@ -407,6 +435,83 @@ export class DaemonDatabase {
     `);
     const info = stmt.run();
     return Number(info.changes);
+  }
+
+  pauseTaskForRestart(id: string): TaskRecord | null {
+    this.db
+      .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, error = NULL WHERE id = ? AND status = 'running'`)
+      .run(id);
+    return this.getTask(id);
+  }
+
+  saveTaskCheckpoint(taskId: string, checkpoint: TaskCheckpoint): void {
+    const now = checkpoint.updatedAt || new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO task_checkpoints (task_id, checkpoint_json, updated_at)
+        VALUES (?, ?, ?)
+      `)
+      .run(taskId, JSON.stringify({ ...checkpoint, updatedAt: now }), now);
+  }
+
+  getTaskCheckpoint(taskId: string): TaskCheckpoint | null {
+    const row = this.db
+      .prepare(`SELECT checkpoint_json FROM task_checkpoints WHERE task_id = ?`)
+      .get(taskId) as { checkpoint_json?: string } | undefined;
+    if (!row?.checkpoint_json) return null;
+    try {
+      const parsed = JSON.parse(String(row.checkpoint_json)) as TaskCheckpoint;
+      if (!parsed || parsed.version !== 1) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  deleteTaskCheckpoint(taskId: string): void {
+    this.db.prepare(`DELETE FROM task_checkpoints WHERE task_id = ?`).run(taskId);
+  }
+
+  buildFallbackResumeSummary(taskId: string, maxChars = 6000): string | null {
+    const events = this.getTaskEvents(taskId);
+    if (events.length === 0) return null;
+
+    const toolLines: string[] = [];
+    let partialOutput = '';
+    for (const ev of events) {
+      if (ev.type === 'tool_call' && typeof ev.payload.name === 'string') {
+        const args = ev.payload.args as Record<string, unknown> | undefined;
+        const hint =
+          typeof args?.command === 'string'
+            ? args.command.replace(/\s+/g, ' ').slice(0, 120)
+            : typeof args?.path === 'string'
+              ? args.path
+              : typeof args?.jobId === 'string'
+                ? args.jobId
+                : '';
+        toolLines.push(`- tool_call ${ev.payload.name}${hint ? `: ${hint}` : ''}`);
+      } else if (ev.type === 'tool_result' && typeof ev.payload.name === 'string') {
+        const res = ev.payload.result as Record<string, unknown> | undefined;
+        const ok = res?.ok === false || res?.error ? 'failed' : 'ok';
+        toolLines.push(`  -> tool_result ${ev.payload.name}: ${ok}`);
+      } else if (ev.type === 'content_delta' && typeof ev.payload.text === 'string') {
+        partialOutput += ev.payload.text;
+      }
+    }
+
+    if (toolLines.length === 0 && !partialOutput.trim()) return null;
+
+    const parts: string[] = [];
+    if (toolLines.length > 0) {
+      const recentTools = toolLines.slice(-40).join('\n');
+      parts.push(`Recorded tool activity (${toolLines.length} events, showing latest):\n${recentTools}`);
+    }
+    if (partialOutput.trim()) {
+      const tail = partialOutput.trim().slice(-1500);
+      parts.push(`Partial assistant output already streamed:\n${tail}`);
+    }
+    const combined = parts.join('\n\n');
+    return combined.length > maxChars ? combined.slice(-maxChars) : combined;
   }
 
   createTask(input: {

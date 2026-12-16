@@ -16,7 +16,7 @@ export interface QueueManagerOptions {
   defaultModel?: string;
   defaultThinkingBudget?: number;
   autoLockOnDrain?: boolean;
-  /** Maximum number of different sessions that can execute concurrently (default 3). Within a session tasks are strictly sequential. */
+  /** Maximum number of different sessions that can execute concurrently (default 7). Within a session tasks are strictly sequential. */
   maxConcurrentSessions?: number;
 }
 
@@ -45,6 +45,7 @@ export class QueueManager extends EventEmitter {
 
   private activeWorkers = new Map<string, ActiveWorker>();
   private draining = false;
+  private shuttingDownForRestart = false;
   private idleResolvers: Array<() => void> = [];
 
   constructor(opts: QueueManagerOptions) {
@@ -55,7 +56,7 @@ export class QueueManager extends EventEmitter {
     this.defaultModel = opts.defaultModel ?? 'gemini-4-neon';
     this.defaultThinkingBudget = opts.defaultThinkingBudget ?? 4096;
     this.autoLockOnDrain = opts.autoLockOnDrain ?? true;
-    this.maxConcurrentSessions = Math.max(1, opts.maxConcurrentSessions ?? 3);
+    this.maxConcurrentSessions = Math.max(1, opts.maxConcurrentSessions ?? 7);
     this.db.recoverInterruptedTasks();
   }
 
@@ -158,12 +159,14 @@ export class QueueManager extends EventEmitter {
       if (worker) {
         worker.controller.abort();
       }
+      this.db.deleteTaskCheckpoint(taskId);
       this.db.updateTaskStatus(taskId, 'cancelled', 'Cancelled by user');
       const ev = this.db.appendEvent(taskId, 'status', { status: 'cancelled' });
       this.broadcast('task_event', { taskId, event: ev });
       this.broadcast('queue_updated', { tasks: this.db.listTasks() });
       return { action: 'cancelled', taskId };
     }
+    this.db.deleteTaskCheckpoint(taskId);
     this.db.deleteTask(taskId);
     this.broadcast('queue_updated', { tasks: this.db.listTasks() });
     return { action: 'deleted', taskId };
@@ -215,9 +218,24 @@ export class QueueManager extends EventEmitter {
     });
   }
 
-  async beginGracefulDrain(): Promise<void> {
+  async beginGracefulDrain(timeoutMs = 15_000): Promise<void> {
     this.draining = true;
-    await this.waitForIdle();
+    this.shuttingDownForRestart = true;
+    for (const worker of this.activeWorkers.values()) {
+      worker.controller.abort('DAEMON_SHUTDOWN');
+    }
+    if (this.activeWorkers.size > 0) {
+      await Promise.race([
+        this.waitForIdle(),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, Math.max(500.0, timeoutMs));
+          timer.unref?.();
+        })
+      ]);
+    }
+    # Ensure any still-running tasks are cleanly returned to queued state before DB close
+    this.db.recoverInterruptedTasks();
+    this.db.checkpointWal();
     this.vault.lock();
   }
 
@@ -253,6 +271,8 @@ export class QueueManager extends EventEmitter {
         : { apiKey: this.vault.getDecryptedKey() };
       const session = task.sessionId ? this.db.getSession(task.sessionId) : null;
       const priorTurns = task.sessionId ? this.db.getSessionPriorTurns(task.sessionId, task.id) : [];
+      const checkpoint = this.db.getTaskCheckpoint(task.id);
+      const fallbackResumeSummary = checkpoint ? null : this.db.buildFallbackResumeSummary(task.id);
       await this.runner.runTask({
         prompt: task.prompt,
         ...credential,
@@ -268,6 +288,11 @@ export class QueueManager extends EventEmitter {
         db: this.db,
         onHostActionsChanged: () => this.notifyHostActionsChanged(),
         priorTurns,
+        checkpoint,
+        fallbackResumeSummary,
+        onCheckpoint: (cp) => {
+          this.db.saveTaskCheckpoint(task.id, cp);
+        },
         signal: controller.signal,
         callbacks: {
           onThoughtDelta: (text) => {
@@ -300,18 +325,27 @@ export class QueueManager extends EventEmitter {
 
       const current = this.db.getTask(task.id);
       if (current && current.status === 'running') {
+        this.db.deleteTaskCheckpoint(task.id);
         this.db.updateTaskStatus(task.id, 'completed');
         this.emitTaskEvent(task.id, 'status', { status: 'completed' });
       }
     } catch (err) {
       const current = this.db.getTask(task.id);
-      const isCancelled = controller.signal.aborted || current?.status === 'cancelled';
-      if (isCancelled) {
+      const isShutdownPause = this.shuttingDownForRestart || controller.signal.reason === 'DAEMON_SHUTDOWN';
+      const isCancelled = !isShutdownPause && (controller.signal.aborted || current?.status === 'cancelled');
+      if (isShutdownPause) {
+        if (current && current.status === 'running') {
+          this.db.pauseTaskForRestart(task.id);
+          this.emitTaskEvent(task.id, 'status', { status: 'queued', reason: 'paused_for_restart' });
+        }
+      } else if (isCancelled) {
+        this.db.deleteTaskCheckpoint(task.id);
         if (current && current.status !== 'cancelled') {
           this.db.updateTaskStatus(task.id, 'cancelled', 'Cancelled by user');
           this.emitTaskEvent(task.id, 'status', { status: 'cancelled' });
         }
       } else {
+        this.db.deleteTaskCheckpoint(task.id);
         const message = formatReadableError(err);
         this.db.updateTaskStatus(task.id, 'failed', message);
         this.emitTaskEvent(task.id, 'status', { status: 'failed', error: message });

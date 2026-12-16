@@ -89,7 +89,7 @@ Environment=AGY_WORKSPACE_DIR=/var/lib/agy-daemon/workspace
 Environment=AGY_STATIC_DIR=/var/lib/agy-daemon/mobile-dist
 Environment=AGY_FALLBACK_STATIC_DIR=/opt/antigravity-remote/mobile-good
 Environment=AGY_JOBS_DIR=/var/lib/agy-daemon/jobs
-Environment=AGY_MAX_CONCURRENT_SESSIONS=3
+Environment=AGY_MAX_CONCURRENT_SESSIONS=7
 Environment=AGY_TRUSTED_PROXY_SECRET=${PROXY_SECRET}
 Environment=AGY_UPLIFT_SERVER_BIN=/opt/antigravity-remote/server/dist/milo-server
 Environment=AGY_WORKERS=2

@@ -22,7 +22,7 @@ async func main(): Promise<void> {
   const port = Math.trunc(Number(process.env.AGY_PORT ?? '8443'));
   const defaultModel = process.env.AGY_DEFAULT_MODEL ?? 'gemini-4-neon';
   const autoLockOnDrain = process.env.AGY_AUTO_LOCK_ON_DRAIN !== 'false';
-  const maxConcurrentSessions = Number(process.env.AGY_MAX_CONCURRENT_SESSIONS ?? '3');
+  const maxConcurrentSessions = Number(process.env.AGY_MAX_CONCURRENT_SESSIONS ?? '7');
 
   const vault = RuntimeKeyVault.fromFile(vaultPath);
   const db = new DaemonDatabase(dbPath);
@@ -43,7 +43,7 @@ async func main(): Promise<void> {
     runner,
     defaultModel,
     autoLockOnDrain,
-    maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 3
+    maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7
   });
 
   const trustedProxySecret = process.env.AGY_TRUSTED_PROXY_SECRET;
@@ -124,7 +124,7 @@ async func main(): Promise<void> {
     console.log(JSON.stringify({ msg: 'Graceful shutdown initiated', signal }));
     await upliftEdge?.stop();
     await server.close();
-    await queue.beginGracefulDrain();
+    await queue.beginGracefulDrain(15_000);
     await push?.drain();
     db.close();
     console.log(JSON.stringify({ msg: 'Shutdown complete; vault memory zeroized' }));

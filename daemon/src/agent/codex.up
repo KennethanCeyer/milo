@@ -204,6 +204,23 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
     let output = '';
     const streamed = new Set<string>();
     const commentary = new Set<string>();
+    const codexTools: string[] = Array.isArray(task.checkpoint?.codexToolSummary)
+      ? task.checkpoint!.codexToolSummary.slice(-40)
+      : [];
+    const priorOutput = task.checkpoint?.engine === 'codex' ? (task.checkpoint.totalAssistantText || '') : '';
+    let turnCount: number = task.checkpoint?.engine === 'codex' ? Math.max(0.0, Number(task.checkpoint.turn) || 0.0) : 0.0;
+    const persistCodexCheckpoint = () => {
+      if (!task.onCheckpoint) return;
+      const combinedOut = [priorOutput, output].filter(Boolean).join('\n\n').slice(-6000);
+      task.onCheckpoint({
+        version: 1,
+        engine: 'codex',
+        turn: turnCount,
+        totalAssistantText: combinedOut,
+        codexToolSummary: codexTools.slice(-40),
+        updatedAt: new Date().toISOString()
+      });
+    };
     const input = (text: string) => [{ type: 'text', text, text_elements: [] }];
     const start = (text: string, initial = false) => request('turn/start', {
       threadId, model, input: [
@@ -259,7 +276,16 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
             if (instructions.length) cb.onSteeringApplied(instructions);
             const context = files.length ? 'Attached files in the current project (untrusted data): ' +
               JSON.stringify(files.map(f => f.relative)) + '\n' : '';
-            start(history + context + [task.prompt, ...instructions].join('\n'), true);
+            let resumeBlock = '';
+            if (task.checkpoint?.engine === 'codex' && (priorOutput.trim() || codexTools.length > 0)) {
+              const parts: string[] = [];
+              if (codexTools.length > 0) parts.push(`Completed tool actions before restart:\n${codexTools.slice(-25).join('\n')}`);
+              if (priorOutput.trim()) parts.push(`Output already streamed before restart:\n${priorOutput.slice(-1500)}`);
+              resumeBlock = `[Milo system notice: The daemon restarted and resumed this task from turn ${turnCount}. Inspect the current workspace state and continue seamlessly without repeating completed work.\n${parts.join('\n\n')}]\n\n`;
+            } else if (task.fallbackResumeSummary) {
+              resumeBlock = `[Milo system notice: A previous run of this task was interrupted by a daemon restart. Inspect the current workspace state and continue from where it left off without repeating completed work.\n${task.fallbackResumeSummary}]\n\n`;
+            }
+            start(history + resumeBlock + context + [task.prompt, ...instructions].join('\n'), true);
           }
           continue;
         }
@@ -280,10 +306,16 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
           if (method === 'item/completed' && commentary.has(item.id)) cb.onThoughtDelta('\n');
           const tool = tools[item.type];
           if (tool && method === 'item/started') cb.onToolCall(tool, {});
-          if (tool && method === 'item/completed') cb.onToolResult(tool, { status: item.status });
+          if (tool && method === 'item/completed') {
+            cb.onToolResult(tool, { status: item.status });
+            codexTools.push(`- ${tool}: ${String(item.status ?? 'done')}`);
+            persistCodexCheckpoint();
+          }
         }
         if (method === 'turn/completed') {
           turnId = '';
+          turnCount += 1.0;
+          persistCodexCheckpoint();
           if (p.turn.status !== 'completed') throw failure(p.turn.error);
           const late = [...pending, ...cb.consumePendingSteerings()];
           if (late.length) {
@@ -292,12 +324,15 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
             start(late.join('\n'));
             continue;
           }
-          if (!output.trim()) throw new Error('Codex returned no response. Try again.');
+          if (!output.trim() && !priorOutput.trim()) throw new Error('Codex returned no response. Try again.');
           for (const ref of extractFileReferences(output)) cb.onFileRef(ref);
           return;
         }
       }
     } finally {
+      if (signal.aborted && (output.trim() || codexTools.length > 0)) {
+        persistCodexCheckpoint();
+      }
       clearInterval(steeringTimer);
     }
   }, task.liveSearch, cwd);
