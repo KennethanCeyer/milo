@@ -159,6 +159,8 @@ Every layer assumes the remote host could eventually be inspected at rest and ke
 
 Full interactive architecture notes, an mTLS and MCP schema inspector, and operations runbooks are published at [milo.uplang.dev](https://milo.uplang.dev). Repository guides are also available directly under `docs/`:
 
+- [Setup and Federation Guide](./docs/setup-guide.md): Illustrated step by step walkthrough covering workstation provisioning, cloud VM bootstrap, Cloudflare Tunnel and Passkey sign in, desktop MCP setup, and optional 3 node Windows and macOS federation with managed `agy` sessions.
+- [Zero-.p12 Auth and Cloudflare Tunnel Migration](./docs/auth-passkey-tunnel-migration.md): Architecture and 3 phase zero downtime rollout specification replacing client `.p12` profiles with WebAuthn Passkeys, Scoped Device Tokens, and RAM Vault v2.
 - [iPhone Native App Install Guide](./docs/iphone-install.md): Visual step-by-step walkthrough for [AltServer](https://altstore.io/) `.ipa` sideloading, one-time iOS Developer Mode setup, and 1 second encrypted QR pairing.
 - [MCP Specification](./docs/mcp.md): Streamable HTTP `/mcp` protocol, authentication headers, tool schemas, JSON-RPC examples, and local stdio bridge configuration.
 - [Deployment Guide](./docs/deployment.md): Offline PKI and vault provisioning, hardened GCP `e2-micro` setup, Blue-Green zero-downtime reloads, and USB `.mobileconfig` fallback installation.

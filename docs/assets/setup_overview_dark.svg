@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" width="960" height="320" role="img" aria-label="Milo setup roadmap">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700&amp;family=Roboto+Mono:wght@400;500&amp;display=swap');
+  .sans { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+  .mono { font-family: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#FFFFFF" />
+  </marker>
+  <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#52525B" />
+  </marker>
+</defs>
+  <rect width="960" height="320" fill="#000000" />
+  <text x="32" y="42" class="sans" font-size="18" font-weight="700" fill="#FFFFFF">Milo Setup Roadmap</text>
+  <text x="32" y="64" class="sans" font-size="12.5" font-weight="500" fill="#A1A1AA">Complete Steps 01 through 03 for a single cloud host, then add Step 04 whenever you need macOS or Windows runners.</text>
+  
+  <rect x="32" y="92" width="206" height="188" rx="8" fill="#0E0E10" stroke="#27272A" stroke-width="1" />
+  <text x="48" y="120" class="mono" font-size="11" font-weight="500" fill="#71717A">STEP 01</text>
+  <rect x="156" y="106" width="66" height="20" rx="4" fill="#FFFFFF" />
+  <text x="189" y="120" text-anchor="middle" class="mono" font-size="9.5" font-weight="500" fill="#000000">REQUIRED</text>
+  <text x="48" y="150" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">Workstation</text>
+  <text x="48" y="170" class="sans" font-size="12" font-weight="500" fill="#A1A1AA">Provision once</text>
+  <line x1="48" y1="186" x2="222" y2="186" stroke="#27272A" stroke-width="1" />
+  <text x="48" y="210" class="mono" font-size="10.5" fill="#A1A1AA">- Build daemon + bridge</text>
+  <text x="48" y="232" class="mono" font-size="10.5" fill="#A1A1AA">- Create encrypted vault</text>
+  <text x="48" y="254" class="mono" font-size="10.5" fill="#A1A1AA">- Keep secrets off VM</text>  <line x1="240" y1="186" x2="258" y2="186" stroke="#FFFFFF" stroke-width="1.5" marker-end="url(#arr)" />
+  <rect x="262" y="92" width="206" height="188" rx="8" fill="#0E0E10" stroke="#27272A" stroke-width="1" />
+  <text x="278" y="120" class="mono" font-size="11" font-weight="500" fill="#71717A">STEP 02</text>
+  <rect x="386" y="106" width="66" height="20" rx="4" fill="#FFFFFF" />
+  <text x="419" y="120" text-anchor="middle" class="mono" font-size="9.5" font-weight="500" fill="#000000">REQUIRED</text>
+  <text x="278" y="150" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">Cloud Host</text>
+  <text x="278" y="170" class="sans" font-size="12" font-weight="500" fill="#A1A1AA">Run always on</text>
+  <line x1="278" y1="186" x2="452" y2="186" stroke="#27272A" stroke-width="1" />
+  <text x="278" y="210" class="mono" font-size="10.5" fill="#A1A1AA">- Ubuntu + SQLite WAL</text>
+  <text x="278" y="232" class="mono" font-size="10.5" fill="#A1A1AA">- Blue-Green reload</text>
+  <text x="278" y="254" class="mono" font-size="10.5" fill="#A1A1AA">- Cloudflare Tunnel</text>  <line x1="470" y1="186" x2="488" y2="186" stroke="#FFFFFF" stroke-width="1.5" marker-end="url(#arr)" />
+  <rect x="492" y="92" width="206" height="188" rx="8" fill="#0E0E10" stroke="#27272A" stroke-width="1" />
+  <text x="508" y="120" class="mono" font-size="11" font-weight="500" fill="#71717A">STEP 03</text>
+  <rect x="616" y="106" width="66" height="20" rx="4" fill="#FFFFFF" />
+  <text x="649" y="120" text-anchor="middle" class="mono" font-size="9.5" font-weight="500" fill="#000000">REQUIRED</text>
+  <text x="508" y="150" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">Your Devices</text>
+  <text x="508" y="170" class="sans" font-size="12" font-weight="500" fill="#A1A1AA">Connect clients</text>
+  <line x1="508" y1="186" x2="682" y2="186" stroke="#27272A" stroke-width="1" />
+  <text x="508" y="210" class="mono" font-size="10.5" fill="#A1A1AA">- iPhone via Passkey</text>
+  <text x="508" y="232" class="mono" font-size="10.5" fill="#A1A1AA">- MCP via Device Token</text>
+  <text x="508" y="254" class="mono" font-size="10.5" fill="#A1A1AA">- Unlock RAM vault</text>  <line x1="700" y1="186" x2="718" y2="186" stroke="#52525B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-muted)" />
+  <rect x="722" y="92" width="206" height="188" rx="8" fill="#0E0E10" stroke="#27272A" stroke-width="1" stroke-dasharray="4 4" />
+  <text x="738" y="120" class="mono" font-size="11" font-weight="500" fill="#71717A">STEP 04</text>
+  <rect x="846" y="106" width="66" height="20" rx="4" fill="#18181B" />
+  <text x="879" y="120" text-anchor="middle" class="mono" font-size="9.5" font-weight="500" fill="#A1A1AA">OPTIONAL</text>
+  <text x="738" y="150" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">Federation</text>
+  <text x="738" y="170" class="sans" font-size="12" font-weight="500" fill="#A1A1AA">Add OS runners</text>
+  <line x1="738" y1="186" x2="912" y2="186" stroke="#27272A" stroke-width="1" />
+  <text x="738" y="210" class="mono" font-size="10.5" fill="#A1A1AA">- macOS Aqua GUI node</text>
+  <text x="738" y="232" class="mono" font-size="10.5" fill="#A1A1AA">- Windows / WSL2 node</text>
+  <text x="738" y="254" class="mono" font-size="10.5" fill="#A1A1AA">- Delegated agy runs</text>
+  <text x="32" y="302" class="mono" font-size="10.5" fill="#71717A">Typical setup time: 15 minutes for Steps 01 to 03, plus 5 minutes per optional federation runner.</text>
+</svg>
