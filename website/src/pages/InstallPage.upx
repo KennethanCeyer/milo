@@ -55,7 +55,7 @@ const MCP_BRIDGE_CFG = `{
   }
 }`
 
-export func InstallPage({ navigate }) {
+export func InstallPage({ navigate, theme }) {
     const go = (e, path) => {
         e.preventDefault()
         navigate(path)
@@ -68,6 +68,19 @@ export func InstallPage({ navigate }) {
             <p className="section-lead">
                 Operational runbook for offline PKI generation, hardened GCP e2-micro deployment, dedicated Codex server login reauthorization, and local desktop MCP bridge setup. All commands below use placeholder hosts and paths.
             </p>
+
+            <div className="visual-stage" style={{ marginBottom: "28px" }}>
+                <img
+                    src="/assets/demo_dark.webp"
+                    alt="Milo terminal provisioning and QR pairing demo"
+                    className="visual-img theme-img-dark"
+                />
+                <img
+                    src="/assets/demo_light.webp"
+                    alt="Milo terminal provisioning and QR pairing demo"
+                    className="visual-img theme-img-light"
+                />
+            </div>
 
             <div className="ops-notice">
                 <i className="ri-lock-2-line" aria-hidden="true" />

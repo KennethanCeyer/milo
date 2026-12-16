@@ -14,49 +14,107 @@ X-Client-Unlock-Key: <device-bound-unlock-key>
   "params": {
     "name": "agent_enqueue_task",
     "arguments": {
-      "prompt": "Audit tests and open a PR for the queue fix",
+      "prompt": "Run cross-OS federation tests and summarize latency",
       "model": "codex:gpt-6.3-astra",
       "effort": "high"
     }
   }
 }`
 
+const IPHONE_SCREENS = [
+    {
+        id: "demo",
+        label: "Live Walkthrough",
+        caption: "Sessions, SSE trace, editor, and Light mode",
+        src: "/assets/milo_iphone_demo.webp",
+        alt: "Milo iPhone app live animated walkthrough"
+    },
+    {
+        id: "sessions",
+        label: "Project Sessions",
+        caption: "Grouped by workspace with live turn counts",
+        src: "/assets/milo_iphone_sessions.webp",
+        alt: "Milo iPhone project-grouped sessions screen"
+    },
+    {
+        id: "editor",
+        label: "Mobile Editor",
+        caption: "CodeMirror 6 with syntax highlighting and symbol bar",
+        src: "/assets/milo_iphone_editor.webp",
+        alt: "Milo iPhone CodeMirror 6 workspace editor screen"
+    },
+    {
+        id: "light",
+        label: "Light Mode",
+        caption: "Adaptive theme with inline charts and file links",
+        src: "/assets/milo_iphone_light.webp",
+        alt: "Milo iPhone light mode conversation with latency chart"
+    }
+]
+
+const FEDERATION_SPEC = [
+    {
+        key: "Nodes and Roles",
+        val: "iOS controller and alerts, Linux relay hub and CI, macOS Xcode and USB patching, Windows WSL2 and E2E."
+    },
+    {
+        key: "Transport",
+        val: "Outbound TLS 1.3 mTLS and SSE / WebSocket tunnels through Uplift edge (:8443) or Cloudflare Tunnel."
+    },
+    {
+        key: "Auth and Vault",
+        val: "Offline Root CA, SHA-256 cert pinning, AES-256-GCM RAM vault, optional TOTP 2FA, and Passkey device tokens."
+    },
+    {
+        key: "Task Routing",
+        val: "SQLite WAL queue running parallel sessions across projects (sequential within each session) with live steering."
+    },
+    {
+        key: "Media and Push",
+        val: "HTTP 206 streaming, KTEX texture decoding, and final-response push alerts with image, audio, or video."
+    },
+    {
+        key: "Pairing and Failover",
+        val: "One-time QR pairing from any desktop node (npm run pair:iphone) and Blue-Green reload slots (9001 / 9002)."
+    }
+]
+
 const ARCH_LAYERS = [
     {
         icon: "ri-server-line",
         path: "server/",
-        title: "Uplift Edge Web Server",
-        text: "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT upflow + asyncio workers). Handles constant-time mTLS proxy auth, OpenAPI 3.1.0, rate limiting, zero-copy sendfile(2) SPA delivery, and SSE/MCP forwarding."
+        title: "Uplift Edge Server",
+        text: "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT workers). Constant-time mTLS proxy auth, OpenAPI 3.1.0, rate limiting, sendfile(2) SPA delivery, and SSE/MCP forwarding."
     },
     {
         icon: "ri-database-2-line",
         path: "daemon/",
-        title: "Persistent Sequential Daemon",
-        text: "Written in .up and emitted via uptrans on Node.js 24, backed by SQLite WAL. Runs queued tasks strictly one by one even after clients disconnect, streaming thoughts, tool calls, and live steerings over SSE."
+        title: "Multi-Agent SQLite Daemon",
+        text: "Written in .up and emitted via uptrans, backed by SQLite WAL. Runs parallel project sessions (sequential per session) after clients disconnect and streams live traces over SSE."
     },
     {
         icon: "ri-shield-keyhole-line",
         path: "daemon/src/crypto/",
-        title: "Certificate-Bound Key Vault",
-        text: "Encrypts GEMINI_API_KEY and optional Codex logins with AES-256-GCM using per-client HKDF-SHA256 wrapped DEKs tied to SHA-256 cert fingerprints. RAM buffers zeroize with Buffer.fill(0) on drain."
+        title: "Certificate-Bound Vault & 2FA",
+        text: "Encrypts credentials with AES-256-GCM and HKDF-SHA256 DEKs bound to cert fingerprints, zeroizes RAM on drain, and supports optional RFC 6238 TOTP 2FA."
     },
     {
         icon: "ri-folder-shield-2-line",
         path: "daemon/src/files/",
-        title: "Workspace Explorer & KTEX",
-        text: "Sandboxed directory browser with HTTP 206 Partial Content media streaming, on-the-fly Klei .tex (KTEX) to PNG texture decoding, CodeMirror 6 editing, and git_pull / git_create_pr tools."
+        title: "Workspace and Media",
+        text: "Sandboxed directory browser with HTTP 206 Partial Content streaming, on-the-fly Klei .tex (KTEX) to PNG decoding, and mobile CodeMirror 6 editing."
     },
     {
         icon: "ri-smartphone-line",
         path: "mobile/",
         title: "Monochrome iOS Client",
-        text: "Adaptive Light/Dark React + Capacitor app with project-grouped sessions, stepped Thinking Effort slider, collapsible live Think trace, Capacitor & WebKit haptics, and minimal-metadata Web Push."
+        text: "Adaptive Light and OLED Dark Capacitor app with Swift core, General Chat, project sessions, usage pie chart, collapsible Think trace, and rich final-response alerts."
     },
     {
         icon: "ri-terminal-box-line",
         path: "mcp-bridge/",
         title: "Local Stdio MCP Bridge",
-        text: "Translates desktop AI client newline-delimited JSON-RPC over stdin/stdout into authenticated TLS 1.3 mTLS calls against POST /mcp (protocol 2025-03-26) exposing all 10 tools."
+        text: "Forwards desktop JSON-RPC 2.0 stdin/stdout calls over TLS 1.3 mTLS to POST /mcp (protocol 2025-03-26) exposing all 15 queue, project, and workspace tools."
     }
 ]
 
@@ -84,10 +142,10 @@ export func HomePage({ navigate, theme }) {
             <div className="container">
                 <div className="hero-grid">
                     <div>
-                        <p className="section-eyebrow">Uplift mTLS Edge | Multi-Agent Daemon</p>
+                        <p className="section-eyebrow">Cross-OS Federation | Multi-Agent Daemon</p>
                         <h1 className="hero-title">Always-on personal<br />agent daemon.</h1>
                         <p className="hero-desc">
-                            Milo runs Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider workloads in parallel across projects (and sequentially within each session) on a hardened host behind an Uplift mTLS web server, certificate-bound AES-256-GCM key vault, Streamable HTTP MCP bridge, and monochrome iOS client.
+                            Run Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider across iOS, macOS, Windows, and Linux behind mTLS and an encrypted RAM vault, with rich final-response alerts and media previews.
                         </p>
                         <div className="btn-row">
                             <a href="/playground" className="btn-primary" onClick={(e) => go(e, "/playground")}>
@@ -125,6 +183,10 @@ export func HomePage({ navigate, theme }) {
         <section className="container">
             <div className="metric-strip">
                 <div className="metric-item">
+                    <span className="metric-value tnum">4 OS Peers</span>
+                    <span className="metric-label">iOS, macOS, Windows, and Linux</span>
+                </div>
+                <div className="metric-item">
                     <span className="metric-value tnum">TLS 1.3 mTLS</span>
                     <span className="metric-label">Offline Root CA verified on :8443</span>
                 </div>
@@ -133,12 +195,59 @@ export func HomePage({ navigate, theme }) {
                     <span className="metric-label">HKDF-SHA256 DEK wrap, RAM-only</span>
                 </div>
                 <div className="metric-item">
-                    <span className="metric-value tnum">10 MCP Tools</span>
+                    <span className="metric-value tnum">15 MCP Tools</span>
                     <span className="metric-label">Streamable HTTP (2025-03-26) + stdio</span>
                 </div>
-                <div className="metric-item">
-                    <span className="metric-value tnum">9001 / 9002</span>
-                    <span className="metric-label">Zero-downtime Blue-Green slots</span>
+            </div>
+        </section>
+
+        <section className="section">
+            <div className="container">
+                <p className="section-eyebrow">iPhone Client</p>
+                <h2 className="section-title">Dispatch runs, read traces, and edit code from your phone</h2>
+                <p className="section-lead">
+                    Adaptive monochrome UI in Light and OLED Dark with live SSE traces, inline media charts, and a CodeMirror 6 workspace editor.
+                </p>
+                <div className="phone-gallery-grid">
+                    {IPHONE_SCREENS.map((screen) => <figure key={screen.id} className="phone-card">
+                        <div className="phone-frame">
+                            <img src={screen.src} alt={screen.alt} className="phone-img" loading="lazy" />
+                        </div>
+                        <figcaption className="phone-caption">
+                            <span className="phone-label">{screen.label}</span>
+                            <span className="phone-sub">{screen.caption}</span>
+                        </figcaption>
+                    </figure>)}
+                </div>
+            </div>
+        </section>
+
+        <section className="section section-muted">
+            <div className="container">
+                <p className="section-eyebrow">Cross-OS Federation</p>
+                <h2 className="section-title">iOS, macOS, Windows, and Linux collaborating in real time</h2>
+                <p className="section-lead">
+                    Every OS peer connects outbound to one encrypted relay hub so prompts, builds, Xcode patches, E2E checks, and final media alerts sync without opening home firewall ports.
+                </p>
+
+                <div className="visual-stage">
+                    <img
+                        src="/assets/federation_live_dark.svg"
+                        alt="Animated 4 OS federation diagram across iOS, macOS, Windows, and Linux"
+                        className="visual-img theme-img-dark"
+                    />
+                    <img
+                        src="/assets/federation_live_light.svg"
+                        alt="Animated 4 OS federation diagram across iOS, macOS, Windows, and Linux"
+                        className="visual-img theme-img-light"
+                    />
+                </div>
+
+                <div className="fed-spec-grid">
+                    {FEDERATION_SPEC.map((item) => <div key={item.key} className="fed-spec-item">
+                        <span className="kv-key">{item.key}</span>
+                        <span className="kv-val">{item.val}</span>
+                    </div>)}
                 </div>
             </div>
         </section>
@@ -148,7 +257,7 @@ export func HomePage({ navigate, theme }) {
                 <p className="section-eyebrow">Six-Layer Architecture</p>
                 <h2 className="section-title">Isolated workspaces from mTLS edge to iOS</h2>
                 <p className="section-lead">
-                    Each layer owns one strict boundary so edge authentication, persistent SQLite queue execution, vault cryptography, workspace rendering, and mobile ergonomics stay easy to verify.
+                    Each layer owns one strict boundary so edge authentication, persistent SQLite queue execution, vault cryptography, and mobile ergonomics stay simple to audit.
                 </p>
                 <div className="feature-grid">
                     {ARCH_LAYERS.map((layer) => <div key={layer.path} className="feature-item">
@@ -187,8 +296,8 @@ export func HomePage({ navigate, theme }) {
                                 <span className="kv-val">Shares the active project directory and 8 prior completed turns across providers. Accepts up to 6 nonempty attachments (10 MiB total) under milo-uploads.</span>
                             </div>
                             <div className="kv-row">
-                                <span className="kv-key">Ephemeral Codex App-Server Sandbox</span>
-                                <span className="kv-val">Codex CLI 0.177.4 threads get project writes with .git/config and .git/hooks read-only; HTTPS github.com origins allow proxy access to github.com only.</span>
+                                <span className="kv-key">Final-Response Rich Push Alerts</span>
+                                <span className="kv-val">Fires only when a queued task finishes or fails, with a concise title, summary answer, and optional image, video, or audio preview attachments.</span>
                             </div>
                         </div>
                     </div>
@@ -226,12 +335,12 @@ export func HomePage({ navigate, theme }) {
                     <a href="/playground" className="feature-item" onClick={(e) => go(e, "/playground")}>
                         <i className="ri-lock-password-line feature-icon" aria-hidden="true" />
                         <h3 className="feature-title">Vault & MCP Inspector</h3>
-                        <p className="feature-text">Step through the 5 stage mTLS vault lifecycle across 3 scenarios and generate copyable JSON-RPC 2.0 payloads for all 10 MCP tools.</p>
+                        <p className="feature-text">Step through the 5 stage mTLS vault lifecycle across 3 scenarios and generate copyable JSON-RPC 2.0 payloads for MCP tools.</p>
                     </a>
                     <a href="/install" className="feature-item" onClick={(e) => go(e, "/install")}>
                         <i className="ri-rocket-line feature-icon" aria-hidden="true" />
                         <h3 className="feature-title">Setup & Operations</h3>
-                        <p className="feature-text">Provision offline PKI, run Blue-Green GCP e2-micro updates, reauthorize Codex server login with bind-codex.js, and configure mcp-bridge.</p>
+                        <p className="feature-text">Provision offline PKI, pair iPhone from any federated node, run Blue-Green GCP e2-micro reloads, and configure mcp-bridge.</p>
                     </a>
                     <a href="/docs/architecture" className="feature-item" onClick={(e) => go(e, "/docs/architecture")}>
                         <i className="ri-file-list-3-line feature-icon" aria-hidden="true" />

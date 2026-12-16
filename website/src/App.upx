@@ -103,7 +103,7 @@ export func App({ initialPath }) {
     if route === "/playground" {
         page = <PlaygroundPage />
     } else if route === "/install" {
-        page = <InstallPage navigate={navigate} />
+        page = <InstallPage navigate={navigate} theme={theme} />
     } else if route === "/docs" || route.startsWith("/docs/") {
         const slug = route === "/docs" ? "architecture" : route.slice(6)
         page = <DocsPage slug={slug} navigate={navigate} />

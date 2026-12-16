@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 432" width="920" height="432" role="img" aria-label="Milo live cross-OS federation across iOS, macOS, Windows, and Linux">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700&amp;family=Roboto+Mono:wght@400;500;600&amp;display=swap');
+  .sans { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif; }
+  .mono { font-family: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  @keyframes hubRing {
+    0%, 100% { transform: scale(1); opacity: 0.32; }
+    50% { transform: scale(1.18); opacity: 0.04; }
+  }
+  .hub-ring { transform-origin: 460px 194px; animation: hubRing 2s ease-in-out infinite; }
+  @keyframes flowOut { 0% { stroke-dashoffset: 36; } 100% { stroke-dashoffset: 0; } }
+  #path-ios, #path-macos, #path-windows, #path-linux { animation: flowOut 1.8s linear infinite; }
+  @keyframes s0 { 0%, 24% { fill: #FFFFFF; stroke: #FFFFFF; } 25%, 100% { fill: #0C0C0E; stroke: #26262A; } }
+  @keyframes t0 { 0%, 24% { fill: #000000; } 25%, 100% { fill: #A1A1AA; } }
+  @keyframes s1 { 0%, 24% { fill: #0C0C0E; stroke: #26262A; } 25%, 49% { fill: #FFFFFF; stroke: #FFFFFF; } 50%, 100% { fill: #0C0C0E; stroke: #26262A; } }
+  @keyframes t1 { 0%, 24% { fill: #A1A1AA; } 25%, 49% { fill: #000000; } 50%, 100% { fill: #A1A1AA; } }
+  @keyframes s2 { 0%, 49% { fill: #0C0C0E; stroke: #26262A; } 50%, 74% { fill: #FFFFFF; stroke: #FFFFFF; } 75%, 100% { fill: #0C0C0E; stroke: #26262A; } }
+  @keyframes t2 { 0%, 49% { fill: #A1A1AA; } 50%, 74% { fill: #000000; } 75%, 100% { fill: #A1A1AA; } }
+  @keyframes s3 { 0%, 74% { fill: #0C0C0E; stroke: #26262A; } 75%, 100% { fill: #FFFFFF; stroke: #FFFFFF; } }
+  @keyframes t3 { 0%, 74% { fill: #A1A1AA; } 75%, 100% { fill: #000000; } }
+  .step-0 .step-pill { animation: s0 8s linear infinite; } .step-0 .step-txt { animation: t0 8s linear infinite; }
+  .step-1 .step-pill { animation: s1 8s linear infinite; } .step-1 .step-txt { animation: t1 8s linear infinite; }
+  .step-2 .step-pill { animation: s2 8s linear infinite; } .step-2 .step-txt { animation: t2 8s linear infinite; }
+  .step-3 .step-pill { animation: s3 8s linear infinite; } .step-3 .step-txt { animation: t3 8s linear infinite; }
+</style>
+  <rect x="0.5" y="0.5" width="919" height="431" rx="14" fill="#000000" stroke="#26262A" stroke-width="1"/>
+  <text x="56" y="34" class="mono" font-size="11" font-weight="500" letter-spacing="1.4" fill="#52525B">LIVE FEDERATION</text>
+  <text x="864" y="34" text-anchor="end" class="mono" font-size="11" fill="#52525B">mTLS / E2EE / SSE</text>
+
+  <path id="path-ios" d="M 260 101 Q 358 101 412 166" fill="none" stroke="#52525B" stroke-width="1.35" stroke-dasharray="4 5"/>
+  <path id="path-macos" d="M 660 101 Q 562 101 508 166" fill="none" stroke="#52525B" stroke-width="1.35" stroke-dasharray="4 5"/>
+  <path id="path-windows" d="M 260 287 Q 358 287 412 222" fill="none" stroke="#52525B" stroke-width="1.35" stroke-dasharray="4 5"/>
+  <path id="path-linux" d="M 660 287 Q 562 287 508 222" fill="none" stroke="#52525B" stroke-width="1.35" stroke-dasharray="4 5"/>
+  <g class="node-ios">
+      <rect class="node-box" x="56" y="58" width="204" height="86" rx="12" fill="#0C0C0E" stroke="#26262A" stroke-width="1.2"/>
+      <g transform="translate(74,89)" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="1" width="14" height="22" rx="3"/>
+      <line x1="9" y1="4.5" x2="13" y2="4.5"/>
+      <line x1="9.5" y1="19.5" x2="12.5" y2="19.5"/>
+    </g>
+      <text x="110" y="97" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">iOS</text>
+      <text x="110" y="118" class="mono" font-size="11.5" fill="#A1A1AA">Prompt &amp; Push</text>
+      <circle class="node-dot" cx="242" cy="78" r="3.5" fill="#FFFFFF"/>
+    </g>
+  <g class="node-macos">
+      <rect class="node-box" x="660" y="58" width="204" height="86" rx="12" fill="#0C0C0E" stroke="#26262A" stroke-width="1.2"/>
+      <g transform="translate(678,89)" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="3" width="18" height="13" rx="2"/>
+      <line x1="1" y1="19.5" x2="23" y2="19.5"/>
+    </g>
+      <text x="714" y="97" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">macOS</text>
+      <text x="714" y="118" class="mono" font-size="11.5" fill="#A1A1AA">Xcode &amp; Metal</text>
+      <circle class="node-dot" cx="846" cy="78" r="3.5" fill="#FFFFFF"/>
+    </g>
+  <g class="node-windows">
+      <rect class="node-box" x="56" y="244" width="204" height="86" rx="12" fill="#0C0C0E" stroke="#26262A" stroke-width="1.2"/>
+      <g transform="translate(74,275)" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="3" width="8.5" height="8" rx="1"/>
+      <rect x="13.5" y="3" width="8.5" height="8" rx="1"/>
+      <rect x="2" y="13.5" width="8.5" height="8" rx="1"/>
+      <rect x="13.5" y="13.5" width="8.5" height="8" rx="1"/>
+    </g>
+      <text x="110" y="283" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">Windows</text>
+      <text x="110" y="304" class="mono" font-size="11.5" fill="#A1A1AA">WSL2 &amp; Browser</text>
+      <circle class="node-dot" cx="242" cy="264" r="3.5" fill="#FFFFFF"/>
+    </g>
+  <g class="node-linux">
+      <rect class="node-box" x="660" y="244" width="204" height="86" rx="12" fill="#0C0C0E" stroke="#26262A" stroke-width="1.2"/>
+      <g transform="translate(678,275)" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2" y="3" width="20" height="7" rx="1.5"/>
+    <rect x="2" y="13" width="20" height="7" rx="1.5"/>
+    <circle cx="6" cy="6.5" r="0.8" fill="#FFFFFF"/>
+    <circle cx="6" cy="16.5" r="0.8" fill="#FFFFFF"/>
+    <line x1="11" y1="6.5" x2="18" y2="6.5"/>
+    <line x1="11" y1="16.5" x2="18" y2="16.5"/>
+  </g>
+      <text x="714" y="283" class="sans" font-size="16" font-weight="700" fill="#FFFFFF">Linux</text>
+      <text x="714" y="304" class="mono" font-size="11.5" fill="#A1A1AA">Daemon &amp; CI</text>
+      <circle class="node-dot" cx="846" cy="264" r="3.5" fill="#FFFFFF"/>
+    </g>
+
+  <circle class="hub-ring" cx="460" cy="194" r="58" fill="none" stroke="#FFFFFF" stroke-width="1.4"/>
+  <circle cx="460" cy="194" r="54" fill="#FFFFFF"/>
+  <text x="460" y="192" text-anchor="middle" class="sans" font-size="18" font-weight="700" letter-spacing="1.2" fill="#000000">MILO</text>
+  <text x="460" y="210" text-anchor="middle" class="mono" font-size="10" fill="#000000" opacity="0.72">RELAY HUB</text>
+
+  <!-- Animated packets along each OS link -->
+  <circle r="4.5" fill="#FFFFFF">
+    <animateMotion dur="2s" repeatCount="indefinite" path="M 260 101 Q 358 101 412 166" />
+  </circle>
+  <circle r="4.5" fill="#FFFFFF">
+    <animateMotion dur="2s" begin="-0.5s" repeatCount="indefinite" path="M 508 166 Q 562 101 660 101" />
+  </circle>
+  <circle r="4.5" fill="#FFFFFF">
+    <animateMotion dur="2s" begin="-1.0s" repeatCount="indefinite" path="M 508 222 Q 562 287 660 287" />
+  </circle>
+  <circle r="4.5" fill="#FFFFFF">
+    <animateMotion dur="2s" begin="-1.5s" repeatCount="indefinite" path="M 412 222 Q 358 287 260 287" />
+  </circle>
+  <circle r="4.0" fill="#FFFFFF" opacity="0.7">
+    <animateMotion dur="2s" begin="-1.2s" repeatCount="indefinite" path="M 412 166 Q 358 101 260 101" />
+  </circle>
+
+  <g class="step-0">
+      <rect class="step-pill" x="148" y="374" width="128" height="32" rx="16" fill="#0C0C0E" stroke="#26262A" stroke-width="1"/>
+      <text class="step-txt mono" x="212" y="394" text-anchor="middle" font-size="11.5" font-weight="600" fill="#A1A1AA">01 Prompt</text>
+    </g>
+  <g class="step-1">
+      <rect class="step-pill" x="320" y="374" width="128" height="32" rx="16" fill="#0C0C0E" stroke="#26262A" stroke-width="1"/>
+      <text class="step-txt mono" x="384" y="394" text-anchor="middle" font-size="11.5" font-weight="600" fill="#A1A1AA">02 Dispatch</text>
+    </g>
+  <g class="step-2">
+      <rect class="step-pill" x="492" y="374" width="128" height="32" rx="16" fill="#0C0C0E" stroke="#26262A" stroke-width="1"/>
+      <text class="step-txt mono" x="556" y="394" text-anchor="middle" font-size="11.5" font-weight="600" fill="#A1A1AA">03 Sync</text>
+    </g>
+  <g class="step-3">
+      <rect class="step-pill" x="664" y="374" width="128" height="32" rx="16" fill="#0C0C0E" stroke="#26262A" stroke-width="1"/>
+      <text class="step-txt mono" x="728" y="394" text-anchor="middle" font-size="11.5" font-weight="600" fill="#A1A1AA">04 Deliver</text>
+    </g>
+</svg>
