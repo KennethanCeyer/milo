@@ -41,12 +41,16 @@
   --accent-soft: rgba(16, 18, 22, 0.06);
   --accent-contrast: #ffffff;
 
-  --code-kw: #101216;
-  --code-str: #3f3f46;
-  --code-num: #27272a;
-  --code-cmt: #71717a;
-  --code-type: #18181b;
-  --code-fn: #101216;
+  --code-kw: #8250df;
+  --code-str: #15803d;
+  --code-num: #c2410c;
+  --code-cmt: #6e7781;
+  --code-type: #0e7490;
+  --code-fn: #0550ae;
+  --code-ann: #a16207;
+  --code-prop: #be123c;
+  --code-tag: #be123c;
+  --code-op: #52525b;
   --status-danger: #991b1b;
 }
 
@@ -69,12 +73,16 @@ html[data-theme="dark"] {
   --accent-soft: rgba(255, 255, 255, 0.09);
   --accent-contrast: #000000;
 
-  --code-kw: #ffffff;
-  --code-str: #d4d4d8;
-  --code-num: #e4e4e7;
-  --code-cmt: #71717a;
-  --code-type: #f4f4f5;
-  --code-fn: #ffffff;
+  --code-kw: #d2a8ff;
+  --code-str: #7ee787;
+  --code-num: #ffa657;
+  --code-cmt: #8b949e;
+  --code-type: #56d4dd;
+  --code-fn: #79c0ff;
+  --code-ann: #f2cc60;
+  --code-prop: #ff7b72;
+  --code-tag: #ff7b72;
+  --code-op: #a1a1aa;
   --status-danger: #e5a0a0;
 }
 
@@ -658,12 +666,16 @@ pre {
   tab-size: 2;
 }
 
-.tok-kw { font-weight: 700; color: var(--code-kw); }
-.tok-str { color: var(--code-str); opacity: 0.85; }
-.tok-num { font-weight: 600; color: var(--code-num); }
+.tok-kw { font-weight: 600; color: var(--code-kw); }
+.tok-str { color: var(--code-str); }
+.tok-num { font-weight: 500; color: var(--code-num); }
 .tok-cmt { color: var(--code-cmt); font-style: italic; }
-.tok-type { font-weight: 600; color: var(--code-type); }
-.tok-ann { font-weight: 600; color: var(--text-secondary); }
+.tok-type { font-weight: 500; color: var(--code-type); }
+.tok-fn { color: var(--code-fn); }
+.tok-ann { font-weight: 500; color: var(--code-ann); }
+.tok-prop { color: var(--code-prop); }
+.tok-tag { font-weight: 500; color: var(--code-tag); }
+.tok-op { color: var(--code-op); }
 
 /* Tabs and Pills */
 .tab-strip {
