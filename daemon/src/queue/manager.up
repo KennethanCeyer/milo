@@ -42,6 +42,8 @@ export interface QueueManagerOptions {
   retryMaxDelayMs?: number;
   /** Default maximum automatic retries per queued task for transient errors (default 20). */
   defaultMaxTaskRetries?: number;
+  /** Workspace root used to verify that extracted notification media paths exist on disk. */
+  workspaceDir?: string;
   /** Allow different sessions to run Codex concurrently (default true). Turn off to serialize Codex OAuth refresh rotation. */
   allowConcurrentCodex?: boolean;
 }
@@ -69,6 +71,7 @@ export class QueueManager extends EventEmitter {
   private vault: RuntimeKeyVault;
   private runner: AgentRunner;
   private jobs?: BackgroundJobManager;
+  private workspaceDir?: string;
   private defaultModel: string;
   private defaultThinkingBudget: number;
   private autoLockOnDrain: boolean;
@@ -90,6 +93,7 @@ export class QueueManager extends EventEmitter {
     this.vault = opts.vault;
     this.runner = opts.runner;
     this.jobs = opts.jobs;
+    this.workspaceDir = opts.workspaceDir;
     this.defaultModel = opts.defaultModel ?? 'gemini-4-neon';
     this.defaultThinkingBudget = opts.defaultThinkingBudget ?? 4096;
     this.autoLockOnDrain = opts.autoLockOnDrain ?? true;
@@ -207,10 +211,10 @@ export class QueueManager extends EventEmitter {
       const seen = new Set(base.map((t) => t.id));
       const extra = this.db.listRecentTerminalTasks(includeRecentCompleted).filter((t) => !seen.has(t.id));
       if (extra.length > 0) {
-        return enrichTasksWithNotificationPreviews(this.db, [...base, ...extra]);
+        return enrichTasksWithNotificationPreviews(this.db, [...base, ...extra], 30, this.workspaceDir);
       }
     }
-    return enrichTasksWithNotificationPreviews(this.db, base);
+    return enrichTasksWithNotificationPreviews(this.db, base, 30, this.workspaceDir);
   }
 
   notifySessionsChanged(): void {
@@ -431,7 +435,7 @@ export class QueueManager extends EventEmitter {
       await this.executeSingleTask(task, worker.controller);
     } finally {
       this.activeWorkers.delete(task.id);
-      this.broadcast('queue_updated', { tasks: this.listTasks() });
+      this.broadcast('queue_updated', { tasks: this.listTasks(100, undefined, 20) });
       this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
 
       if (!this.draining && this.vault.isUnlocked()) {
@@ -608,7 +612,7 @@ export class QueueManager extends EventEmitter {
     if (type === 'status' && (payload.status === 'completed' || payload.status === 'failed')) {
       const task = this.db.getTask(taskId);
       if (task) {
-        const preview = buildTaskNotificationPreview(this.db, { ...task, status: payload.status });
+        const preview = buildTaskNotificationPreview(this.db, { ...task, status: payload.status }, this.workspaceDir);
         if (preview) {
           broadcastEvent = {
             ...ev,

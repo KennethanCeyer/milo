@@ -1573,7 +1573,7 @@ export class DaemonServer {
         const snapshot = {
           projects: this.opts.db.listProjects(),
           sessions: this.opts.db.listSessions(),
-          tasks: this.opts.queue.listTasks(100),
+          tasks: this.opts.queue.listTasks(100, undefined, 20),
           hostActions: this.opts.db.listHostActions({ limit: 200 }),
           jobWatches: this.opts.queue.listJobWatchSnapshots({ status: 'all', limit: 100 }),
           vault: this.opts.vault.getStatus(),

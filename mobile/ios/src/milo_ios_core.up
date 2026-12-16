@@ -87,7 +87,6 @@ func miloNotifMediaExtension(pathOrUrl: str) -> str {
     if lower.endsWith(".webp") { return "webp" }
     if lower.endsWith(".heic") { return "heic" }
     if lower.endsWith(".bmp") { return "bmp" }
-    if lower.endsWith(".tex") { return "png" }
     if lower.endsWith(".mp4") { return "mp4" }
     if lower.endsWith(".mov") { return "mov" }
     if lower.endsWith(".m4v") { return "m4v" }

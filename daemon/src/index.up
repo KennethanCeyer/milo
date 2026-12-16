@@ -60,6 +60,7 @@ async func main(): Promise<void> {
     vault,
     runner,
     jobs,
+    workspaceDir,
     defaultModel,
     autoLockOnDrain,
     maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7,
@@ -89,7 +90,7 @@ async func main(): Promise<void> {
 
   let push: CompletionPush | undefined;
   try {
-    push = new CompletionPush(db, vault, dataDir, getEnvFirst(['MILO_VAPID_SUBJECT', 'AGY_VAPID_SUBJECT']));
+    push = new CompletionPush(db, vault, dataDir, getEnvFirst(['MILO_VAPID_SUBJECT', 'AGY_VAPID_SUBJECT']), undefined, workspaceDir);
     queue.on('settled', (taskId, status) => push?.notify(taskId, status));
   } catch { console.warn('Web Push unavailable. Check certificate and VAPID configuration.'); }
 

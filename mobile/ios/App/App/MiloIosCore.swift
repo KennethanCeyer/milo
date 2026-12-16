@@ -101,9 +101,6 @@ public func miloNotifMediaExtension(_ pathOrUrl: String) -> String {
     if lower.hasSuffix(".bmp") {
         return "bmp"
     }
-    if lower.hasSuffix(".tex") {
-        return "png"
-    }
     if lower.hasSuffix(".mp4") {
         return "mp4"
     }

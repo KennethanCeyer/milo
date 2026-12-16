@@ -407,15 +407,42 @@ export func App({ apiClient }: AppProps) {
     };
     navigator.serviceWorker?.addEventListener('message', openNotification);
     window.addEventListener('milo-open', openNativeNotification);
+    const lastBundleCheckAt = { current: Date.now() };
+    const checkForNewFrontendBundle = async () => {
+      const now = Date.now();
+      if (now - lastBundleCheckAt.current < 60_000.0) return;
+      lastBundleCheckAt.current = now;
+      try {
+        const currentScript = document.querySelector('script[type="module"][src*="/assets/index-"]');
+        const currentSrc = currentScript?.getAttribute('src') ?? '';
+        if (!currentSrc) return;
+        const resp = await fetch('/', { cache: 'no-store', credentials: 'same-origin' });
+        if (!resp.ok) return;
+        const html = await resp.text();
+        const match = /src="(\/assets\/index-[^"]+\.js)"/.exec(html);
+        if (match && match[1] !== currentSrc) {
+          const activeEl = document.activeElement;
+          const tag = activeEl?.tagName ?? '';
+          const isEditing = tag === 'TEXTAREA' || tag === 'INPUT';
+          if (!isEditing) {
+            window.location.reload();
+          }
+        }
+      } catch {
+        # ignore transient offline check
+      }
+    };
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         void refreshAll();
         void flushOutbox();
+        void checkForNewFrontendBundle();
       }
     };
     const handleFocus = () => {
       void refreshAll();
       void flushOutbox();
+      void checkForNewFrontendBundle();
     };
     const handleOnline = () => {
       void refreshAll();

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { DaemonDatabase, TaskEventRecord, TaskRecord } from './db/database.js';
 
@@ -12,7 +13,7 @@ export interface NotificationPreview {
   imageUrl?: string;
 }
 
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'bmp', 'tex']);
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'bmp']);
 const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'webm']);
 const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac']);
 
@@ -55,7 +56,7 @@ export func stripMarkdownForNotification(raw: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-func normalizeMediaCandidate(rawPath: string, projectDirectory?: string | null): string | null {
+func cleanMediaCandidate(rawPath: string): string | null {
   let p = rawPath.trim().replace(/^["'<]+|["'>]+$/g, '');
   if (!p) return null;
   if (/^https?:\/\//i.test(p)) return null;
@@ -68,7 +69,13 @@ func normalizeMediaCandidate(rawPath: string, projectDirectory?: string | null):
   if (!p || p.includes('..')) return null;
   p = p.replace(/^\/+/, '');
   if (!classifyNotificationMedia(p)) return null;
-  if (projectDirectory && projectDirectory.trim() && !p.startsWith(projectDirectory.trim() + '/')) {
+  return p;
+}
+
+func normalizeMediaCandidate(rawPath: string, projectDirectory?: string | null): string | null {
+  const p = cleanMediaCandidate(rawPath) ?? '';
+  if (!p) return null;
+  if (projectDirectory && projectDirectory.trim()) {
     const dir = projectDirectory.trim().replace(/^\/+|\/+$/g, '');
     if (dir && dir !== '.' && !p.startsWith(dir + '/')) {
       return path.posix.join(dir, p);
@@ -77,10 +84,48 @@ func normalizeMediaCandidate(rawPath: string, projectDirectory?: string | null):
   return p;
 }
 
+func resolveExistingWorkspaceMedia(
+  rawPath: string,
+  workspaceDir: string,
+  projectDirectory?: string | null
+): string | null {
+  const clean = cleanMediaCandidate(rawPath) ?? '';
+  if (!clean) return null;
+  const root = path.resolve(workspaceDir);
+  const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
+  const dir = projectDirectory && projectDirectory.trim()
+    ? projectDirectory.trim().replace(/^\/+|\/+$/g, '')
+    : '';
+  const attempts: string[] = [];
+  if (dir && dir !== '.') {
+    if (!clean.startsWith(dir + '/')) {
+      attempts.push(path.posix.join(dir, clean));
+      attempts.push(path.posix.join(dir, 'website', clean));
+      attempts.push(path.posix.join(dir, 'docs', 'assets', clean));
+      attempts.push(path.posix.join(dir, 'public', clean));
+      attempts.push(path.posix.join(dir, 'assets', clean));
+    }
+  }
+  attempts.push(clean);
+  for (const rel of attempts) {
+    const full = path.resolve(root, rel);
+    if (!full.startsWith(rootPrefix)) continue;
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        return rel;
+      }
+    } catch {
+      # ignore inaccessible candidate
+    }
+  }
+  return null;
+}
+
 export func extractFirstMediaFromAnswer(
   answerText: string,
   events: TaskEventRecord[] = [],
-  projectDirectory?: string | null
+  projectDirectory?: string | null,
+  workspaceDir?: string | null
 ): { mediaPath: string; mediaKind: NotificationMediaKind } | null {
   const candidates: string[] = [];
 
@@ -97,25 +142,28 @@ export func extractFirstMediaFromAnswer(
     candidates.push(m[1]);
   }
 
-  # 3. Inline backtick media paths
-  const codeRe = /`([^`\n]+\.(?:png|jpe?g|gif|webp|heic|bmp|tex|mp4|mov|m4v|webm|mp3|m4a|wav|aac|ogg|flac))`/gi;
-  while ((m = codeRe.exec(answerText)) !== null) {
-    candidates.push(m[1]);
-  }
-
-  # 4. Tool file_ref events
+  # 3. Tool file_ref events (real workspace paths produced by tools)
   for (const ev of events) {
     if (ev.type === 'file_ref' && typeof ev.payload?.path === 'string') {
       candidates.push(ev.payload.path);
     }
   }
 
+  # 4. Inline backtick media paths
+  const codeRe = /`([^`\n]+\.(?:png|jpe?g|gif|webp|heic|bmp|mp4|mov|m4v|webm|mp3|m4a|wav|aac|ogg|flac))`/gi;
+  while ((m = codeRe.exec(answerText)) !== null) {
+    candidates.push(m[1]);
+  }
+
+  const wsRoot = workspaceDir ?? '';
   for (const raw of candidates) {
-    const normalized = normalizeMediaCandidate(raw, projectDirectory) ?? '';
-    if (!normalized) continue;
-    const kind = classifyNotificationMedia(normalized);
+    const resolved = (wsRoot
+      ? resolveExistingWorkspaceMedia(raw, wsRoot, projectDirectory)
+      : normalizeMediaCandidate(raw, projectDirectory)) ?? '';
+    if (!resolved) continue;
+    const kind = classifyNotificationMedia(resolved);
     if (kind) {
-      return { mediaPath: normalized, mediaKind: kind };
+      return { mediaPath: resolved, mediaKind: kind };
     }
   }
   return null;
@@ -128,6 +176,7 @@ export func buildNotificationPreview(opts: {
   error?: string | null;
   sessionTitle?: string | null;
   projectDirectory?: string | null;
+  workspaceDir?: string | null;
   events?: TaskEventRecord[];
 }): NotificationPreview {
   const rawPrompt = (opts.prompt ?? '').trim();
@@ -143,7 +192,8 @@ export func buildNotificationPreview(opts: {
       : truncateClean(`Job check-in: ${reason}`, 56);
     subtitle = opts.status === 'failed' ? 'Job check failed' : `Job check-in (${reason})`;
   } else {
-    const firstPromptLine = stripMarkdownForNotification(rawPrompt.split('\n').find((l) => l.trim()) ?? rawPrompt);
+    const firstPromptRaw = (rawPrompt.split('\n').find((l) => l.trim()) ?? rawPrompt).replace(/^\/goal\s+/i, '');
+    const firstPromptLine = stripMarkdownForNotification(firstPromptRaw);
     if (firstPromptLine) {
       title = truncateClean(firstPromptLine, 56);
     } else if (opts.sessionTitle?.trim()) {
@@ -175,7 +225,7 @@ export func buildNotificationPreview(opts: {
       : 'Task finished.';
   }
 
-  const media = extractFirstMediaFromAnswer(answerText, opts.events ?? [], opts.projectDirectory);
+  const media = extractFirstMediaFromAnswer(answerText, opts.events ?? [], opts.projectDirectory, opts.workspaceDir);
   const preview: NotificationPreview = { title, body };
   if (subtitle) preview.subtitle = subtitle;
   if (media) {
@@ -214,7 +264,11 @@ export func extractFinalAnswerText(events: TaskEventRecord[]): string {
   return allText;
 }
 
-export func buildTaskNotificationPreview(db: DaemonDatabase, task: TaskRecord): NotificationPreview | null {
+export func buildTaskNotificationPreview(
+  db: DaemonDatabase,
+  task: TaskRecord,
+  workspaceDir?: string | null
+): NotificationPreview | null {
   if (task.status !== 'completed' && task.status !== 'failed') return null;
   const events = db.getTaskEvents(task.id);
   const answerText = extractFinalAnswerText(events);
@@ -226,6 +280,7 @@ export func buildTaskNotificationPreview(db: DaemonDatabase, task: TaskRecord): 
     error: task.error,
     sessionTitle: session?.title ?? null,
     projectDirectory: session?.projectDirectory ?? null,
+    workspaceDir,
     events
   });
 }
@@ -233,13 +288,14 @@ export func buildTaskNotificationPreview(db: DaemonDatabase, task: TaskRecord): 
 export func enrichTasksWithNotificationPreviews(
   db: DaemonDatabase,
   tasks: TaskRecord[],
-  maxPreviews = 30
+  maxPreviews = 30,
+  workspaceDir?: string | null
 ): TaskRecord[] {
   let budget = maxPreviews;
   return tasks.map((t) => {
     if (budget > 0 && (t.status === 'completed' || t.status === 'failed')) {
       budget -= 1;
-      const notificationPreview = buildTaskNotificationPreview(db, t);
+      const notificationPreview = buildTaskNotificationPreview(db, t, workspaceDir);
       if (notificationPreview) {
         return { ...t, notificationPreview } as TaskRecord;
       }

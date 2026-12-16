@@ -54,7 +54,7 @@ export class CompletionPush {
   private alertCooldowns = new Map<string, number>();
 
   constructor(private db: DaemonDatabase, private vault: RuntimeKeyVault, dataDir: string,
-    subject?: string, private send = webpush.sendNotification) {
+    subject?: string, private send = webpush.sendNotification, private workspaceDir?: string) {
     if (!subject) {
       const cert = new crypto.X509Certificate(fs.readFileSync(path.join(dataDir, 'certs/server.crt')));
       const host = cert.subjectAltName?.match(/(?:IP Address|DNS):([\w.-]+)/)?.[1];
@@ -164,7 +164,7 @@ export class CompletionPush {
       payloadObj.wakeReason = checkInMatch[1];
     }
     if (task) {
-      const preview = buildTaskNotificationPreview(this.db, { ...task, status });
+      const preview = buildTaskNotificationPreview(this.db, { ...task, status }, this.workspaceDir);
       if (preview) {
         payloadObj.title = preview.title;
         if (preview.subtitle) payloadObj.subtitle = preview.subtitle;

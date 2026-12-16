@@ -239,3 +239,37 @@ it('includes recent completed previews past queued backlog and attaches notifica
     db.close();
   }
 });
+
+it('resolves only existing workspace media files and strips /goal prefix from titles', () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-media-ws-'));
+  try {
+    const realImg = path.join(wsDir, 'repos', 'demo', 'website', 'dist', 'og-image.png');
+    fs.mkdirSync(path.dirname(realImg), { recursive: true });
+    fs.writeFileSync(realImg, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const preview = buildNotificationPreview({
+      prompt: '/goal Audit visual assets for demo repo',
+      status: 'completed',
+      answerText: 'Checked `missing.png` and verified `dist/og-image.png` rendered cleanly.',
+      projectDirectory: 'repos/demo',
+      workspaceDir: wsDir
+    });
+    expect(preview.title).toBe('Audit visual assets for demo repo');
+    expect(preview.mediaPath).toBe('repos/demo/website/dist/og-image.png');
+    expect(preview.mediaKind).toBe('image');
+    expect(preview.imageUrl).toContain(encodeURIComponent('repos/demo/website/dist/og-image.png'));
+
+    const missingOnly = buildNotificationPreview({
+      prompt: '/goal Check missing image reference',
+      status: 'completed',
+      answerText: 'Mentioned `nonexistent.png` and `doc.tex` in prose.',
+      projectDirectory: 'repos/demo',
+      workspaceDir: wsDir
+    });
+    expect(missingOnly.mediaPath).toBeUndefined();
+    expect(missingOnly.mediaKind).toBeUndefined();
+    expect(missingOnly.imageUrl).toBeUndefined();
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});

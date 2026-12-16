@@ -10,7 +10,7 @@ export interface NotificationSummaryPayload {
   mediaKind?: NotificationMediaKind;
 }
 
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'bmp', 'tex']);
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'bmp']);
 const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'webm']);
 const AUDIO_EXTS = new Set(['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac']);
 
@@ -77,7 +77,7 @@ func extractMedia(answerText: string, events: TaskEventRecord[], projectDir?: st
   while ((m = imgRe.exec(answerText)) !== null) candidates.push(m[1]);
   const linkRe = /\[[^\]]+\]\(([^)\s]+)\)/g;
   while ((m = linkRe.exec(answerText)) !== null) candidates.push(m[1]);
-  const codeRe = /`([^`\n]+\.(?:png|jpe?g|gif|webp|heic|bmp|tex|mp4|mov|m4v|webm|mp3|m4a|wav|aac|ogg|flac))`/gi;
+  const codeRe = /`([^`\n]+\.(?:png|jpe?g|gif|webp|heic|bmp|mp4|mov|m4v|webm|mp3|m4a|wav|aac|ogg|flac))`/gi;
   while ((m = codeRe.exec(answerText)) !== null) candidates.push(m[1]);
   for (const ev of events) {
     if (ev.type === 'file_ref' && typeof ev.payload?.path === 'string') {
@@ -131,7 +131,8 @@ export func buildClientNotificationSummary(
   }
 
   const rawPrompt = (task.prompt ?? '').trim();
-  const firstPromptLine = stripMarkdown(rawPrompt.split('\n').find((l) => l.trim()) ?? rawPrompt);
+  const firstPromptRaw = (rawPrompt.split('\n').find((l) => l.trim()) ?? rawPrompt).replace(/^\/goal\s+/i, '');
+  const firstPromptLine = stripMarkdown(firstPromptRaw);
   const title = firstPromptLine
     ? truncateText(firstPromptLine, 56)
     : (session?.title?.trim() ? truncateText(session.title.trim(), 56) : 'Milo');
