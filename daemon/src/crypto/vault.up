@@ -685,7 +685,7 @@ export class RuntimeKeyVault {
   }
 
   isUnlocked(): boolean {
-    return this.unlockedByFingerprint !== null && this.activeKeyBuf !== null;
+    return this.activeKeyBuf !== null && this.unlockedAt !== null;
   }
 
   hasPrimaryApiKey(): boolean {
