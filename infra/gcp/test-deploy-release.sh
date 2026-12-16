@@ -233,4 +233,54 @@ echo "$DRY_OUT" | grep -q "MILO_GCP_WIF_PROVIDER"
 echo "$DRY_OUT" | grep -q "MILO_CD_ENABLED"
 echo "  PASS setup-wif-cd.sh dry-run"
 
+echo "=== 8. Checkpoint-resume + RAM Vault handoff promotes immediately even with active tasks ==="
+node -e '
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(process.argv[1]);
+  db.prepare("UPDATE tasks SET status=? WHERE id=?").run("running", "tsk_live_1");
+  db.close();
+' "$TEST_DB"
+
+# Start a quick mock health server in background and capture its port cleanly
+HEALTH_PORT_FILE="${TMP_ROOT}/health_port.txt"
+node -e '
+  const fs = require("node:fs");
+  const http = require("node:http");
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", supportsVaultHandoff: true, vaultUnlocked: true }));
+  });
+  srv.listen(0, "127.0.0.1", () => {
+    fs.writeFileSync(process.argv[1], String(srv.address().port));
+  });
+  setTimeout(() => process.exit(0), 15000);
+' "$HEALTH_PORT_FILE" &
+HEALTH_PID=$!
+for _ in $(seq 1 30); do
+  [ -s "$HEALTH_PORT_FILE" ] && break
+  sleep 0.1
+done
+HPORT="$(cat "$HEALTH_PORT_FILE")"
+rm -f "$RELOAD_CALLED"
+make_release_bundle "v4.0.0" "${TMP_ROOT}/v4.tar.gz"
+
+MILO_OPT_DIR="$OPT_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_RELOAD_CMD="$RELOAD_TRACK" \
+MILO_DB_PATH="$TEST_DB" \
+MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_PROXY_SECRET="test-handoff-secret-1234567890" \
+MILO_HEALTH_URL="http://127.0.0.1:${HPORT}/internal/health" \
+MILO_IDLE_SETTLE_SEC=0 \
+MILO_SKIP_CHOWN=1 \
+  bash "${SCRIPT_DIR}/deploy-release.sh" "${TMP_ROOT}/v4.tar.gz" "${TMP_ROOT}/v4.tar.gz.sha256" "v4handoff"
+
+kill "$HEALTH_PID" 2>/dev/null || true
+test -f "$RELOAD_CALLED"
+assert_contains "${OPT_DIR}/daemon/dist/index.js" "v4.0.0"
+assert_contains "${STATIC_DIR}/index.html" "milo v4.0.0"
+assert_contains "${OPT_DIR}/.last-release" "commit=v4handoff"
+echo "  PASS immediate checkpoint-handoff promotion while tasks are active"
+
 echo "All infra/gcp deploy & rollback tests passed!"

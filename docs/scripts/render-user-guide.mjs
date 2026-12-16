@@ -75,18 +75,42 @@ async function auditDesign(page, label) {
     const text = document.body.innerText || '';
     const emojiMatch = text.match(/\p{Extended_Pictographic}/u);
     const hangulMatch = text.match(/[\uAC00-\uD7A3]/);
-    return {
-      overflow,
-      shadows,
-      emoji: emojiMatch ? emojiMatch[0] : null,
-      hangul: hangulMatch ? hangulMatch[0] : null
-    };
-  });
-  assert.equal(report.overflow, false, `[${label}] Horizontal overflow detected`);
-  assert.equal(report.shadows.length, 0, `[${label}] Drop shadow violation: ${report.shadows.join(', ')}`);
-  assert.equal(report.emoji, null, `[${label}] Emoji violation: ${report.emoji}`);
-  assert.equal(report.hangul, null, `[${label}] Non-English Hangul violation: ${report.hangul}`);
-}
+    const literalEntity = /&(amp|lt|gt|quot);/.exec(text);
+      const wrappedBadges = [];
+      const badgeSel = '.wu-status-tag, .status-tag, .action-pill, .nav-badge, .twofa-chip, .usage-filter-chip, .concurrency-status-pill, .empty-projects-count';
+      for (const el of document.querySelectorAll(badgeSel)) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        const st = getComputedStyle(el);
+        if (rect.height > 36 || st.whiteSpace !== 'nowrap') {
+          wrappedBadges.push(`${el.className}(${Math.round(rect.height)}px,${st.whiteSpace})`);
+        }
+      }
+      const stretchedToasts = [];
+      for (const el of document.querySelectorAll('.toast-bar, .wu-toast')) {
+        const rect = el.getBoundingClientRect();
+        if (rect.height > 52) {
+          stretchedToasts.push(`${el.className}(${Math.round(rect.height)}px)`);
+        }
+      }
+      return {
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+        shadows,
+        emoji: emojiMatch ? emojiMatch[0] : null,
+        hangul: hangulMatch ? hangulMatch[0] : null,
+        literalEntity: literalEntity ? literalEntity[0] : null,
+        wrappedBadges,
+        stretchedToasts
+      };
+    });
+    assert.equal(report.overflow, false, `[${label}] Horizontal overflow detected`);
+    assert.equal(report.shadows.length, 0, `[${label}] Drop shadow violation: ${report.shadows.join(', ')}`);
+    assert.equal(report.emoji, null, `[${label}] Emoji violation: ${report.emoji}`);
+    assert.equal(report.hangul, null, `[${label}] Non-English Hangul violation: ${report.hangul}`);
+    assert.equal(report.literalEntity, null, `[${label}] Unescaped HTML entity violation: ${report.literalEntity}`);
+    assert.equal(report.wrappedBadges.length, 0, `[${label}] Badge wrapping violation: ${report.wrappedBadges.join(', ')}`);
+    assert.equal(report.stretchedToasts.length, 0, `[${label}] Stretched toast violation: ${report.stretchedToasts.join(', ')}`);
+  }
 
 async function boxOf(page, selector, nth = 0) {
   const loc = page.locator(selector).nth(nth);

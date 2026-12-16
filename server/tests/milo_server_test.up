@@ -694,6 +694,18 @@ test "milo uplift server 2fa repo and project auto-sync routes" {
         ["PATCH", "/api/2fa/config"],
         ["GET", "/api/settings/concurrency"],
         ["PATCH", "/api/settings/concurrency"],
+        ["GET", "/api/providers"],
+        ["GET", "/api/usage"],
+        ["POST", "/api/queue/t1/retry-now"],
+        ["POST", "/api/tasks/reorder"],
+        ["POST", "/api/vault/passphrase"],
+        ["GET", "/api/jobs"],
+        ["GET", "/api/jobs/j1"],
+        ["POST", "/api/jobs/j1/stop"],
+        ["GET", "/api/job-watches"],
+        ["POST", "/api/job-watches/w1/check-now"],
+        ["PATCH", "/api/job-watches/w1"],
+        ["DELETE", "/api/job-watches/w1"],
         ["POST", "/api/projects/auto-sync"],
         ["POST", "/api/repos/add"]
     ]
@@ -711,5 +723,95 @@ test "milo uplift server 2fa repo and project auto-sync routes" {
     }
 
     app.release()
+    mock.resetAll()
+}
+
+func runHealthUpstreamOnce(lfd: int, reply: str) -> int {
+    cfd = net.accept(lfd)
+    if cfd >= 0 {
+        _ = net.readFd(cfd, 2048)
+        if reply != "" {
+            _ = net.writeAllFd(cfd, reply)
+        }
+        net.closeFd(cfd)
+    }
+    net.closeFd(lfd)
+    return 1
+}
+
+test "milo uplift proxy real health probe, 502 error paths, and in-process upstream edge cases" {
+    mock.resetAll()
+
+    # 1. probeMiloUpstreamHealth: invalid port & unreachable port -> false
+    assertFalse(probeMiloUpstreamHealth("127.0.0.1", 0))
+    assertFalse(probeMiloUpstreamHealth("127.0.0.1", 1))
+
+    # 2. probeMiloUpstreamHealth: real live TCP listener returning 200 -> true
+    hlfd = net.listenBlocking("127.0.0.1", 0, 16)
+    assertTrue(hlfd >= 0)
+    hport = net.port(hlfd)
+    ht = up runHealthUpstreamOnce(hlfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    time.sleepMs(10)
+    assertTrue(probeMiloUpstreamHealth("127.0.0.1", hport))
+    assertEq(down ht, 1)
+
+    # 3. forwardToMiloDaemon with stub returning plain JSON without '|' separator
+    mock.stub("milo.upstream", "{\"plain\":true}")
+    cfgPlain = MiloServerConfig("127.0.0.1", 0, 1)
+    cfgPlain.trustedProxySecret = "s-plain"
+    appPlain = buildMiloApp(cfgPlain)
+    rPlain = appPlain.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s-plain", "aa:11", "cli").toHttpRequest())
+    assertEq(rPlain.statusCode, 200)
+    assertTrue(rPlain.body.contains("plain"))
+    appPlain.release()
+    mock.resetAll()
+
+    # 4. forwardToMiloDaemon unreachable upstream -> 502
+    cfgDown = MiloServerConfig("127.0.0.1", 0, 1)
+    cfgDown.trustedProxySecret = "s-down"
+    cfgDown.upstreamHost = "127.0.0.1"
+    cfgDown.upstreamPort = 1
+    appDown = buildMiloApp(cfgDown)
+    rDown = appDown.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s-down", "aa:11", "cli").toHttpRequest())
+    assertEq(rDown.statusCode, 502)
+    appDown.release()
+
+    # 5. forwardToMiloDaemon in-process (clientFd < 0) with live upstream returning response
+    ulfd = net.listenBlocking("127.0.0.1", 0, 16)
+    assertTrue(ulfd >= 0)
+    uport = net.port(ulfd)
+    ut = up runHealthUpstreamOnce(ulfd, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+    time.sleepMs(10)
+    cfgLive = MiloServerConfig("127.0.0.1", 0, 1)
+    cfgLive.trustedProxySecret = "s-live"
+    cfgLive.upstreamHost = "127.0.0.1"
+    cfgLive.upstreamPort = uport
+    appLive = buildMiloApp(cfgLive)
+    reqLive = withMiloAuth(TestRequest("GET", "/api/status?x=1"), "s-live", "aa:11", "cli")
+        .header("X-Milo-2FA-Token", "tok1")
+        .header("X-Milo-2FA-Code", "123456")
+        .header("Cookie", "c=1")
+        .header("X-Idempotency-Key", "idem-1")
+        .toHttpRequest()
+    rLive = appLive.handle(reqLive)
+    assertTrue(rLive.statusCode >= 0)
+    assertEq(down ut, 1)
+    appLive.release()
+
+    # 6. forwardToMiloDaemon in-process with upstream closing immediately (0 bytes -> 502)
+    elfd = net.listenBlocking("127.0.0.1", 0, 16)
+    assertTrue(elfd >= 0)
+    eport = net.port(elfd)
+    et = up runHealthUpstreamOnce(elfd, "")
+    time.sleepMs(10)
+    cfgEmpty = MiloServerConfig("127.0.0.1", 0, 1)
+    cfgEmpty.trustedProxySecret = "s-empty"
+    cfgEmpty.upstreamHost = "127.0.0.1"
+    cfgEmpty.upstreamPort = eport
+    appEmpty = buildMiloApp(cfgEmpty)
+    rEmpty = appEmpty.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s-empty", "aa:11", "cli").toHttpRequest())
+    assertEq(rEmpty.statusCode, 502)
+    assertEq(down et, 1)
+    appEmpty.release()
     mock.resetAll()
 }

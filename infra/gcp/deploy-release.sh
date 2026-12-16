@@ -14,9 +14,10 @@ set -euo pipefail
 #   MILO_RELOAD_CMD      (default: /opt/antigravity-remote/infra/blue-green-reload.sh)
 #   MILO_DB_PATH         (default: /var/lib/agy-daemon/daemon.sqlite)
 #   MILO_STAGED_DIR      (default: /opt/antigravity-remote/.staged-release)
-#   MILO_FORCE_RELOAD    (default: 0; set to 1 to bypass active-task deferral)
-#   MILO_IDLE_SETTLE_SEC (default: 3; settle wait when running=0 & queued>0)
-#   MILO_SKIP_CHOWN      (default: 0; set to 1 in non-root unit tests)
+#   MILO_FORCE_RELOAD             (default: 0; set to 1 to bypass active-task deferral)
+#   MILO_GRACEFUL_CHECKPOINT_SWAP (default: 1; use checkpoint-resume + RAM vault handoff when live slot supports it)
+#   MILO_IDLE_SETTLE_SEC          (default: 3; settle wait when running=0 & queued>0)
+#   MILO_SKIP_CHOWN               (default: 0; set to 1 in non-root unit tests)
 
 if [ "$#" -lt 1 ]; then
   echo "Usage: $0 <archive.tar.gz> [checksum.sha256] [commit-sha]" >&2
@@ -34,6 +35,7 @@ RELOAD_CMD="${MILO_RELOAD_CMD:-${OPT_DIR}/infra/blue-green-reload.sh}"
 DB_PATH="${MILO_DB_PATH:-/var/lib/agy-daemon/daemon.sqlite}"
 STAGED_DIR="${MILO_STAGED_DIR:-${OPT_DIR}/.staged-release}"
 FORCE_RELOAD="${MILO_FORCE_RELOAD:-0}"
+GRACEFUL_CHECKPOINT_SWAP="${MILO_GRACEFUL_CHECKPOINT_SWAP:-1}"
 IDLE_SETTLE_SEC="${MILO_IDLE_SETTLE_SEC:-3}"
 SKIP_CHOWN="${MILO_SKIP_CHOWN:-0}"
 
@@ -129,7 +131,32 @@ for helper in blue-green-reload.sh deploy-release.sh promote-staged-release.sh; 
   fi
 done
 
-# 3b. Zero-kill active-task guard: defer slot swap while prompts are running
+live_slot_supports_handoff() {
+  if [ "$GRACEFUL_CHECKPOINT_SWAP" != "1" ]; then
+    return 1
+  fi
+  local secret="${MILO_PROXY_SECRET:-}"
+  if [ -z "$secret" ]; then
+    secret="$(grep -hoE 'AGY_TRUSTED_PROXY_SECRET=[^[:space:]"'\'']+' \
+      /etc/systemd/system/agy-daemon@.service \
+      /etc/systemd/system/agy-daemon@.service.d/*.conf 2>/dev/null \
+      | tail -n1 | cut -d= -f2- || true)"
+  fi
+  if [ -z "$secret" ]; then
+    return 1
+  fi
+  local health_url="${MILO_HEALTH_URL:-}"
+  if [ -z "$health_url" ]; then
+    local port
+    port="${MILO_CURRENT_PORT:-$(grep -oE '900[12]' /etc/nginx/conf.d/agy-upstream.inc 2>/dev/null | head -n1 || echo "9001")}"
+    health_url="http://127.0.0.1:${port}/internal/health"
+  fi
+  curl -sf --max-time 2 "$health_url" 2>/dev/null | grep -q '"supportsVaultHandoff":true'
+}
+
+# 3b. Zero-kill active-task guard:
+#     - If live slot supports checkpoint-resume + RAM Vault handoff, promote immediately without losing work.
+#     - Otherwise defer slot swap into .staged-release for automatic idle cutover.
 if [ "$FORCE_RELOAD" != "1" ]; then
   read -r RUNNING_COUNT QUEUED_COUNT <<< "$(query_task_counts)"
   if [ "$RUNNING_COUNT" -eq 0 ] && [ "$QUEUED_COUNT" -gt 0 ] && [ "$IDLE_SETTLE_SEC" -gt 0 ]; then
@@ -137,19 +164,23 @@ if [ "$FORCE_RELOAD" != "1" ]; then
     read -r RUNNING_COUNT QUEUED_COUNT <<< "$(query_task_counts)"
   fi
   if [ "$RUNNING_COUNT" -gt 0 ]; then
-    TMP_STAGED="${STAGED_DIR}.next.$$"
-    rm -rf "$TMP_STAGED"
-    mkdir -p "$TMP_STAGED"
-    cp -a "$ARCHIVE_PATH" "${TMP_STAGED}/milo-update.tar.gz"
-    printf "%s  milo-update.tar.gz\n" "$ACTUAL_SHA" > "${TMP_STAGED}/milo-update.tar.gz.sha256"
-    printf "%s\n" "$COMMIT_SHA" > "${TMP_STAGED}/commit.txt"
-    date -u +%Y-%m-%dT%H:%M:%SZ > "${TMP_STAGED}/staged_at.txt"
-    rm -rf "${STAGED_DIR}.prev"
-    [ -e "$STAGED_DIR" ] && mv "$STAGED_DIR" "${STAGED_DIR}.prev" || true
-    mv "$TMP_STAGED" "$STAGED_DIR"
-    rm -rf "${STAGED_DIR}.prev"
-    log "Deferred Blue-Green promotion: ${RUNNING_COUNT} active task(s) running (${QUEUED_COUNT} queued). Staged release (commit=${COMMIT_SHA}) at ${STAGED_DIR} for automatic zero-kill cutover when idle."
-    exit 0
+    if live_slot_supports_handoff; then
+      log "Live slot supports checkpoint-resume + RAM Vault handoff; promoting release (commit=${COMMIT_SHA}) cleanly while ${RUNNING_COUNT} task(s) are running (${QUEUED_COUNT} queued)."
+    else
+      TMP_STAGED="${STAGED_DIR}.next.$$"
+      rm -rf "$TMP_STAGED"
+      mkdir -p "$TMP_STAGED"
+      cp -a "$ARCHIVE_PATH" "${TMP_STAGED}/milo-update.tar.gz"
+      printf "%s  milo-update.tar.gz\n" "$ACTUAL_SHA" > "${TMP_STAGED}/milo-update.tar.gz.sha256"
+      printf "%s\n" "$COMMIT_SHA" > "${TMP_STAGED}/commit.txt"
+      date -u +%Y-%m-%dT%H:%M:%SZ > "${TMP_STAGED}/staged_at.txt"
+      rm -rf "${STAGED_DIR}.prev"
+      [ -e "$STAGED_DIR" ] && mv "$STAGED_DIR" "${STAGED_DIR}.prev" || true
+      mv "$TMP_STAGED" "$STAGED_DIR"
+      rm -rf "${STAGED_DIR}.prev"
+      log "Deferred Blue-Green promotion: ${RUNNING_COUNT} active task(s) running (${QUEUED_COUNT} queued). Staged release (commit=${COMMIT_SHA}) at ${STAGED_DIR} for automatic zero-kill cutover when idle."
+      exit 0
+    fi
   fi
 fi
 
@@ -224,7 +255,7 @@ rm -rf "${STATIC_DIR}.prev"
 
 # 6. Trigger zero-downtime Blue-Green reload; roll back artifacts on failure
 log "Running Blue-Green reload command: ${RELOAD_CMD}"
-if ! MILO_DB_PATH="$DB_PATH" MILO_FORCE_RELOAD="$FORCE_RELOAD" MILO_IDLE_SETTLE_SEC="$IDLE_SETTLE_SEC" bash "$RELOAD_CMD"; then
+if ! MILO_DB_PATH="$DB_PATH" MILO_FORCE_RELOAD="$FORCE_RELOAD" MILO_GRACEFUL_CHECKPOINT_SWAP="$GRACEFUL_CHECKPOINT_SWAP" MILO_IDLE_SETTLE_SEC="$IDLE_SETTLE_SEC" bash "$RELOAD_CMD"; then
   echo "ERROR: Blue-Green reload failed; rolling back artifacts." >&2
   restore_rollback
   exit 1

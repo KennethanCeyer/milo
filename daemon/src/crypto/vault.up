@@ -52,8 +52,26 @@ const API_KEY_AAD = 'agy-vault:gemini-api-key:v1';
 const CODEX_AAD = 'milo:codex-access:v1';
 const SESSION_AAD = 'milo:codex-session:v1';
 const PROVIDER_KEYS_AAD = 'milo:provider-keys:v1';
+const HANDOFF_AAD = 'milo-vault:blue-green-handoff:v1';
 const HKDF_INFO = Buffer.from('agy-vault:dek-wrap:v1', 'utf8');
 const HKDF_INFO_V2 = Buffer.from('milo-vault:dek-wrap:v2', 'utf8');
+const HKDF_INFO_HANDOFF = Buffer.from('milo-vault:handoff-key:v1', 'utf8');
+
+export interface VaultHandoffEnvelope {
+  version: 1;
+  salt: string;
+  encrypted: EncryptedBlob;
+  issuedAt: string;
+}
+
+func deriveHandoffKey(secret: string, salt: Buffer): Buffer {
+  const secretBuf = Buffer.from(secret, 'utf8');
+  try {
+    return Buffer.from(crypto.hkdfSync('sha256', secretBuf, salt, HKDF_INFO_HANDOFF, 32));
+  } finally {
+    secretBuf.fill(0);
+  }
+}
 
 # scrypt N=131072, r=8, p=1 (~128 MB) in production; overridable in unit tests via MILO_VAULT_SCRYPT_N
 func getScryptCost(): number {
@@ -739,6 +757,92 @@ export class RuntimeKeyVault {
       v2Principals: activeV2,
       hasPassphrase: this.hasPassphrase()
     };
+  }
+
+  /**
+   * Exports the currently unlocked in-memory RAM DEK sealed under an ephemeral HKDF+AES-256-GCM key
+   * derived from the loopback proxy secret for zero-lock Blue-Green slot handoff.
+   * Never touches disk and returns null when the vault is locked.
+   */
+  exportHandoffEnvelope(secret: string): VaultHandoffEnvelope | null {
+    const liveDek = this.activeDekBuf;
+    if (!liveDek || !this.isUnlocked()) {
+      return null;
+    }
+    if (!secret || secret.length < 16) {
+      throw new Error('Handoff secret must be at least 16 characters');
+    }
+    const salt = crypto.randomBytes(32);
+    const key = deriveHandoffKey(secret, salt);
+    const payloadBuf = Buffer.from(JSON.stringify({
+      dek: liveDek.toString('base64url'),
+      fingerprint: this.unlockedByFingerprint,
+      principalId: this.unlockedByPrincipalId ?? 'handoff',
+      label: this.unlockedByLabel ?? 'blue-green-handoff',
+      unlockedAt: this.unlockedAt ?? new Date().toISOString()
+    }), 'utf8');
+    try {
+      const encrypted = aesGcmEncrypt(key, payloadBuf, HANDOFF_AAD);
+      return {
+        version: 1,
+        salt: salt.toString('base64url'),
+        encrypted,
+        issuedAt: new Date().toISOString()
+      };
+    } finally {
+      key.fill(0);
+      payloadBuf.fill(0);
+    }
+  }
+
+  /**
+   * Imports an AEAD-sealed RAM Vault handoff envelope from the outgoing Blue-Green slot
+   * and re-activates all encrypted vault credentials strictly in volatile RAM.
+   */
+  importHandoffEnvelope(secret: string, envelope: VaultHandoffEnvelope): boolean {
+    if (!secret || secret.length < 16) {
+      throw new Error('Handoff secret must be at least 16 characters');
+    }
+    if (!envelope || envelope.version !== 1 || !envelope.salt || !envelope.encrypted) {
+      throw new Error('Invalid vault handoff envelope');
+    }
+    const salt = Buffer.from(envelope.salt, 'base64url');
+    if (salt.length < 16) {
+      throw new Error('Invalid vault handoff salt');
+    }
+    const key = deriveHandoffKey(secret, salt);
+    let plain: Buffer | null = null;
+    let dekBuf: Buffer | null = null;
+    try {
+      plain = aesGcmDecrypt(key, envelope.encrypted, HANDOFF_AAD);
+      const parsed = JSON.parse(plain.toString('utf8')) as {
+        dek?: string;
+        fingerprint?: string | null;
+        principalId?: string;
+        label?: string;
+        unlockedAt?: string;
+      };
+      if (typeof parsed.dek !== 'string' || !parsed.dek) {
+        throw new Error('Missing DEK in handoff payload');
+      }
+      dekBuf = Buffer.from(parsed.dek, 'base64url');
+      if (dekBuf.length !== 32) {
+        throw new Error('Invalid DEK length in handoff payload');
+      }
+      this.activateDek(dekBuf, {
+        fingerprint: typeof parsed.fingerprint === 'string' ? parsed.fingerprint : null,
+        principalId: typeof parsed.principalId === 'string' && parsed.principalId ? parsed.principalId : 'handoff',
+        label: typeof parsed.label === 'string' && parsed.label ? parsed.label : 'blue-green-handoff'
+      });
+      if (typeof parsed.unlockedAt === 'string' && parsed.unlockedAt) {
+        this.unlockedAt = parsed.unlockedAt;
+      }
+      return true;
+    } finally {
+      key.fill(0);
+      if (plain) plain.fill(0);
+      if (dekBuf) dekBuf.fill(0);
+    }
   }
 
   lock(): void {

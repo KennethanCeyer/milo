@@ -7,7 +7,7 @@ import type { TLSSocket } from 'node:tls';
 import { saveAttachments } from './files/attachments.js';
 import { ModelCatalog } from './agent/catalog.js';
 import { inspectProviders } from './agent/providers.js';
-import { normalizeFingerprint, type RuntimeKeyVault } from './crypto/vault.js';
+import { normalizeFingerprint, type RuntimeKeyVault, type VaultHandoffEnvelope } from './crypto/vault.js';
 import { TwoFactorManager } from './crypto/totp.js';
 import {
   ALL_AUTH_SCOPES,
@@ -544,12 +544,48 @@ export class DaemonServer {
           staticOk,
           usingFallbackStatic: staticConfigured && !primaryStaticOk && fallbackStaticOk,
           activeTasks: this.opts.queue.getActiveTaskIds().length,
+          vaultUnlocked: this.opts.vault.isUnlocked(),
+          supportsVaultHandoff: Boolean(this.opts.trustedProxySecret),
           rssMb: Math.round(mem.rss / (1024 * 1024)),
           heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024))
         });
         return;
       }
       sendJson(res, 403, { error: 'Forbidden' });
+      return;
+    }
+
+    # Internal loopback-only RAM Vault handoff for zero-lock Blue-Green slot cutovers
+    if ((pathname === '/internal/handoff/export' || pathname === '/internal/handoff/import') && method === 'POST') {
+      const remoteAddr = req.socket.remoteAddress ?? '';
+      const isLoopback = remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+      const secretHeader = req.headers['x-proxy-secret'];
+      const proxySecret = this.opts.trustedProxySecret ?? '';
+      if (!isLoopback || !proxySecret || typeof secretHeader !== 'string' || !safeEqual(secretHeader, proxySecret)) {
+        sendJson(res, 403, { error: 'Forbidden' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (pathname === '/internal/handoff/export') {
+        const envelope = this.opts.vault.exportHandoffEnvelope(proxySecret);
+        sendJson(res, 200, { unlocked: Boolean(envelope), envelope });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req, 16384);
+        const envelope = body.envelope as VaultHandoffEnvelope | null | undefined;
+        if (!envelope) {
+          sendJson(res, 200, { imported: false, vault: this.opts.vault.getStatus() });
+          return;
+        }
+        this.opts.vault.importHandoffEnvelope(proxySecret, envelope);
+        this.opts.db.logAudit('blue-green-handoff', 'system', 'vault_handoff_import', 'loopback');
+        this.opts.queue.triggerWorker();
+        void this.opts.supervisor?.tick();
+        sendJson(res, 200, { imported: true, vault: this.opts.vault.getStatus() });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : 'Vault handoff import failed' });
+      }
       return;
     }
 

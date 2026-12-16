@@ -46,7 +46,12 @@ if [ "$RUNNING_COUNT" -eq 0 ] && [ "$QUEUED_COUNT" -gt 0 ] && [ "$IDLE_SETTLE_SE
 fi
 
 if [ "$RUNNING_COUNT" -gt 0 ]; then
-  exit 0
+  # Also allow immediate zero-loss promotion if the live slot supports checkpoint-resume + RAM Vault handoff
+  SECRET="${MILO_PROXY_SECRET:-$(grep -hoE 'AGY_TRUSTED_PROXY_SECRET=[^[:space:]"'\'']+' /etc/systemd/system/agy-daemon@.service /etc/systemd/system/agy-daemon@.service.d/*.conf 2>/dev/null | tail -n1 | cut -d= -f2- || true)}"
+  CUR_PORT="${MILO_CURRENT_PORT:-$(grep -oE '900[12]' /etc/nginx/conf.d/agy-upstream.inc 2>/dev/null | head -n1 || echo "9001")}"
+  if [ "${MILO_GRACEFUL_CHECKPOINT_SWAP:-1}" != "1" ] || [ -z "$SECRET" ] || ! curl -sf --max-time 2 "http://127.0.0.1:${CUR_PORT}/internal/health" 2>/dev/null | grep -q '"supportsVaultHandoff":true'; then
+    exit 0
+  fi
 fi
 
 COMMIT_SHA="unknown"
