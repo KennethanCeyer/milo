@@ -1,0 +1,424 @@
+import { useState } from 'react';
+import { StatusBadge } from 'wrapup';
+import type {
+  DaemonApiClient,
+  TwoFactorSetupPayload,
+  TwoFactorStatus
+} from '../api/client';
+
+interface TwoFactorSettingsProps {
+  api: DaemonApiClient;
+  twoFactor?: TwoFactorStatus;
+  onStatusChange: (next: TwoFactorStatus) => void;
+  onToast?: (msg: string) => void;
+}
+
+export func TwoFactorSettings({
+  api,
+  twoFactor,
+  onStatusChange,
+  onToast
+}: TwoFactorSettingsProps) {
+  const [label, setLabel] = useState('Google Authenticator / KeePass');
+  const [setup, setSetup] = useState<TwoFactorSetupPayload | null>(null);
+  const [verifyCode, setVerifyCode] = useState('');
+  const [enforceOnMcp, setEnforceOnMcp] = useState(twoFactor?.enforceOnMcp ?? true);
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [manageMode, setManageMode] = useState<'none' | 'regen' | 'disable'>('none');
+  const [manageCode, setManageCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const enabled = Boolean(twoFactor?.enabled);
+
+  const copyText = (text: string, msg: string) => {
+    void navigator.clipboard?.writeText(text);
+    onToast?.(msg);
+  };
+
+  const downloadRecoveryCodes = (codes: string[]) => {
+    const content = [
+      'Milo Two-Factor Authentication Recovery Codes',
+      `Generated: ${new Date().toISOString()}`,
+      'Store these codes safely (e.g. KeePassXC). Each code works once.',
+      '',
+      ...codes
+    ].join('\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'milo-2fa-recovery-codes.txt';
+    if (!/jsdom/i.test(navigator.userAgent)) {
+      a.click();
+    }
+    URL.revokeObjectURL(url);
+    onToast?.('Recovery codes downloaded');
+  };
+
+  const handleStartSetup = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.beginTwoFactorSetup({ label: label.trim() || 'Authenticator App' });
+      setSetup(res.setup);
+      setVerifyCode('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start 2FA setup');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmSetup = async () => {
+    if (!verifyCode.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.confirmTwoFactorSetup(verifyCode.trim(), enforceOnMcp);
+      setSetup(null);
+      setVerifyCode('');
+      setRecoveryCodes(res.recoveryCodes);
+      onStatusChange(res.twoFactor);
+      onToast?.('Two-factor authentication enabled');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Verification failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRegenerateCodes = async () => {
+    if (!manageCode.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.regenerateRecoveryCodes(manageCode.trim());
+      setRecoveryCodes(res.recoveryCodes);
+      setManageMode('none');
+      setManageCode('');
+      onStatusChange(res.twoFactor);
+      onToast?.('New recovery codes generated');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to regenerate recovery codes');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisable = async () => {
+    if (!manageCode.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.disableTwoFactor(manageCode.trim());
+      setManageMode('none');
+      setManageCode('');
+      setRecoveryCodes(null);
+      onStatusChange(res.twoFactor);
+      onToast?.('Two-factor authentication disabled');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to disable 2FA');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleMcp = async (next: boolean) => {
+    setEnforceOnMcp(next);
+    if (!enabled) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.updateTwoFactorConfig(next);
+      onStatusChange(res.twoFactor);
+      onToast?.(next ? '2FA required on MCP bridge' : '2FA optional on MCP bridge');
+    } catch (err) {
+      setEnforceOnMcp(!next);
+      setError(err instanceof Error ? err.message : 'Could not update 2FA setting');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="field-group" data-testid="twofa-settings-section">
+      <div className="model-settings-head">
+        <span className="field-label">Two-Factor Auth (Optional)</span>
+        <StatusBadge
+          tone={enabled ? 'completed' : 'neutral'}
+          label={enabled ? 'Enabled' : 'Off'}
+        />
+      </div>
+
+      <div className="twofa-card">
+        <span className="agent-note">
+          Add an optional TOTP authenticator (Google Authenticator, KeePassXC, KeePassDX) with one-time offline recovery codes.
+        </span>
+
+        {error && (
+          <div className="send-error" role="alert" data-testid="twofa-error">
+            <i className="ri-error-warning-line" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {recoveryCodes && (
+          <div className="twofa-recovery-panel" data-testid="twofa-recovery-panel">
+            <div className="twofa-panel-head">
+              <i className="ri-shield-keyhole-line" aria-hidden="true" />
+              <span>Save Your One-Time Recovery Codes</span>
+            </div>
+            <p className="agent-note">
+              Shown once only. Store them in KeePassXC or an offline backup. Each code can recover access once if you lose your authenticator.
+            </p>
+            <div className="twofa-code-grid" data-testid="twofa-recovery-codes">
+              {recoveryCodes.map((rc) => (
+                <code key={rc} className="mono twofa-code-cell">{rc}</code>
+              ))}
+            </div>
+            <div className="twofa-btn-row">
+              <button
+                type="button"
+                className="secondary-btn"
+                data-testid="twofa-copy-codes-btn"
+                onClick={() => copyText(recoveryCodes.join('\n'), 'Recovery codes copied')}
+              >
+                <i className="ri-file-copy-line" aria-hidden="true" />
+                <span>Copy All</span>
+              </button>
+              <button
+                type="button"
+                className="secondary-btn"
+                data-testid="twofa-download-codes-btn"
+                onClick={() => downloadRecoveryCodes(recoveryCodes)}
+              >
+                <i className="ri-download-line" aria-hidden="true" />
+                <span>Download .txt</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              className="primary-btn"
+              data-testid="twofa-ack-codes-btn"
+              onClick={() => setRecoveryCodes(null)}
+            >
+              I Have Saved My Recovery Codes
+            </button>
+          </div>
+        )}
+
+        {!enabled && !setup && !recoveryCodes && (
+          <div className="twofa-setup-intro">
+            <div className="twofa-preset-row">
+              <button
+                type="button"
+                className={`twofa-chip ${label === 'Google Authenticator' ? 'active' : ''}`}
+                onClick={() => setLabel('Google Authenticator')}
+              >
+                Google Authenticator
+              </button>
+              <button
+                type="button"
+                className={`twofa-chip ${label === 'KeePassXC' ? 'active' : ''}`}
+                onClick={() => setLabel('KeePassXC')}
+              >
+                KeePassXC / KeePass
+              </button>
+            </div>
+            <button
+              type="button"
+              className="primary-btn"
+              data-testid="twofa-start-setup-btn"
+              disabled={busy}
+              onClick={() => void handleStartSetup()}
+            >
+              <i className="ri-shield-check-line" aria-hidden="true" />
+              <span>Set Up Two-Factor Auth</span>
+            </button>
+          </div>
+        )}
+
+        {!enabled && setup && (
+          <div className="twofa-enrollment" data-testid="twofa-enrollment">
+            <div className="twofa-qr-wrap">
+              <img
+                className="twofa-qr-img"
+                alt="Scan with Google Authenticator or KeePass"
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(setup.qrSvg)}`}
+              />
+              <div className="twofa-qr-meta">
+                <span className="twofa-meta-title">Scan QR or Paste Key</span>
+                <span className="mono twofa-secret-text" data-testid="twofa-manual-secret">
+                  {setup.formattedSecret}
+                </span>
+                <span className="mono twofa-meta-sub">
+                  {setup.algorithm} · {setup.digits} digits · {setup.period}s
+                </span>
+              </div>
+            </div>
+
+            <div className="twofa-btn-row">
+              <button
+                type="button"
+                className="secondary-btn"
+                data-testid="twofa-copy-secret-btn"
+                onClick={() => copyText(setup.secret, 'Secret key copied')}
+              >
+                <i className="ri-file-copy-line" aria-hidden="true" />
+                <span>Copy Secret</span>
+              </button>
+              <button
+                type="button"
+                className="secondary-btn"
+                data-testid="twofa-copy-uri-btn"
+                onClick={() => copyText(setup.otpauthUri, 'otpauth:// URI copied for KeePass')}
+              >
+                <i className="ri-key-2-line" aria-hidden="true" />
+                <span>Copy KeePass URI</span>
+              </button>
+            </div>
+
+            <label className="model-settings-head">
+              <span className="field-label">Require 2FA for MCP bridge</span>
+              <input
+                type="checkbox"
+                checked={enforceOnMcp}
+                onChange={(e) => setEnforceOnMcp(e.target.checked)}
+              />
+            </label>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="twofa-confirm-input">
+                Enter 6-digit code to activate
+              </label>
+              <input
+                id="twofa-confirm-input"
+                className="field-input mono"
+                data-testid="twofa-confirm-input"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={verifyCode}
+                onChange={(e) => setVerifyCode(e.target.value)}
+                placeholder="123456"
+              />
+            </div>
+
+            <div className="twofa-btn-row">
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => {
+                  setSetup(null);
+                  setError(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                data-testid="twofa-confirm-btn"
+                disabled={busy || verifyCode.replace(/\s+/g, '').length < 6}
+                onClick={() => void handleConfirmSetup()}
+              >
+                Verify & Enable
+              </button>
+            </div>
+          </div>
+        )}
+
+        {enabled && !recoveryCodes && (
+          <div className="twofa-active-panel" data-testid="twofa-active-panel">
+            <div className="twofa-summary-row">
+              <span className="mono">{twoFactor?.label || 'Authenticator App'}</span>
+              <span className="mono" data-testid="twofa-remaining-codes">
+                {twoFactor?.remainingRecoveryCodes ?? 0}/{twoFactor?.totalRecoveryCodes ?? 10} recovery codes left
+              </span>
+            </div>
+
+            <label className="model-settings-head">
+              <span className="field-label">Require 2FA on MCP bridge</span>
+              <input
+                type="checkbox"
+                data-testid="twofa-mcp-toggle"
+                checked={enforceOnMcp}
+                disabled={busy}
+                onChange={(e) => void handleToggleMcp(e.target.checked)}
+              />
+            </label>
+
+            {manageMode === 'none' ? (
+              <div className="twofa-btn-row">
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  data-testid="twofa-open-regen-btn"
+                  onClick={() => {
+                    setManageMode('regen');
+                    setManageCode('');
+                    setError(null);
+                  }}
+                >
+                  <i className="ri-refresh-line" aria-hidden="true" />
+                  <span>New Recovery Codes</span>
+                </button>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  data-testid="twofa-open-disable-btn"
+                  onClick={() => {
+                    setManageMode('disable');
+                    setManageCode('');
+                    setError(null);
+                  }}
+                >
+                  <i className="ri-shield-cross-line" aria-hidden="true" />
+                  <span>Disable 2FA</span>
+                </button>
+              </div>
+            ) : (
+              <div className="twofa-confirm-action" data-testid="twofa-manage-form">
+                <label className="field-label" htmlFor="twofa-manage-input">
+                  {manageMode === 'regen'
+                    ? 'Enter current 6-digit TOTP code to rotate recovery codes'
+                    : 'Enter current 6-digit TOTP code or recovery code to disable 2FA'}
+                </label>
+                <input
+                  id="twofa-manage-input"
+                  className="field-input mono"
+                  data-testid="twofa-manage-input"
+                  value={manageCode}
+                  onChange={(e) => setManageCode(e.target.value)}
+                  placeholder={manageMode === 'regen' ? '123456' : '123456 or XXXX-XXXX-XXXX-XXXX'}
+                />
+                <div className="twofa-btn-row">
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => {
+                      setManageMode('none');
+                      setManageCode('');
+                      setError(null);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    data-testid="twofa-manage-submit-btn"
+                    disabled={busy || !manageCode.trim()}
+                    onClick={() => void (manageMode === 'regen' ? handleRegenerateCodes() : handleDisable())}
+                  >
+                    {manageMode === 'regen' ? 'Rotate Codes' : 'Confirm Disable'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

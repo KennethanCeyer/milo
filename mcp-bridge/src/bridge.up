@@ -8,6 +8,8 @@ export interface BridgeConfig {
   clientCertPath: string;
   clientKeyPath: string;
   unlockKeyPath: string;
+  twoFactorToken?: string;
+  twoFactorCode?: string;
 }
 
 export class MtlsMcpBridge {
@@ -16,6 +18,8 @@ export class MtlsMcpBridge {
   private cert: Buffer;
   private key: Buffer;
   private unlockKey: string;
+  private twoFactorToken?: string;
+  private twoFactorCode?: string;
 
   constructor(config: BridgeConfig) {
     this.serverUrl = new URL(config.serverUrl);
@@ -23,11 +27,24 @@ export class MtlsMcpBridge {
     this.cert = fs.readFileSync(config.clientCertPath);
     this.key = fs.readFileSync(config.clientKeyPath);
     this.unlockKey = fs.readFileSync(config.unlockKeyPath, 'utf8').trim();
+    this.twoFactorToken = config.twoFactorToken?.trim() || undefined;
+    this.twoFactorCode = config.twoFactorCode?.trim() || undefined;
   }
 
   forward(rpcPayload: Record<string, unknown>): Promise<Record<string, unknown> | null> {
     const body = JSON.stringify(rpcPayload);
     const endpoint = new URL('/mcp', this.serverUrl);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(body)),
+      'X-Client-Unlock-Key': this.unlockKey
+    };
+    if (this.twoFactorToken) {
+      headers['X-Milo-2FA-Token'] = this.twoFactorToken;
+    }
+    if (this.twoFactorCode) {
+      headers['X-Milo-2FA-Code'] = this.twoFactorCode;
+    }
 
     return new Promise((resolve, reject) => {
       const req = https.request(
@@ -40,11 +57,7 @@ export class MtlsMcpBridge {
           cert: this.cert,
           key: this.key,
           minVersion: 'TLSv1.3',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': String(Buffer.byteLength(body)),
-            'X-Client-Unlock-Key': this.unlockKey
-          }
+          headers
         },
         (res) => {
           const chunks: Buffer[] = [];

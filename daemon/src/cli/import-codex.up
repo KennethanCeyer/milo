@@ -6,7 +6,10 @@ import { randomUUID } from 'node:crypto';
 import { codexExpiry, getCertFingerprintFromPem, loadVaultFile, RuntimeKeyVault, saveVaultFile } from '../crypto/vault.js';
 
 const { values } = parseArgs({ options: { out: { type: 'string' }, auth: { type: 'string' } } });
-const root = path.resolve(values.out ?? path.join(os.homedir(), '.agy-remote'));
+const defaultRoot = fs.existsSync(path.join(os.homedir(), '.milo'))
+  ? path.join(os.homedir(), '.milo')
+  : path.join(os.homedir(), '.agy-remote');
+const root = path.resolve(values.out ?? defaultRoot);
 const source = values.auth ?? path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'), 'auth.json');
 const target = path.join(root, 'server', 'vault.json');
 const fp = getCertFingerprintFromPem(fs.readFileSync(path.join(root, 'clients', 'pc-mcp.crt')));

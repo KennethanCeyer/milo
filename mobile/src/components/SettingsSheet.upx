@@ -3,12 +3,16 @@ import { BottomSheet, SegmentedControl, StatusBadge } from 'wrapup';
 import { hapticSupport, pulse, setHaptics, setSwitch, useHaptics } from '../utils/haptics';
 import { isMiloNative, nativeOpenProfileImporter } from '../utils/nativeBridge';
 import { PushSettings } from './PushSettings';
-import type { DaemonApiClient, DaemonStatusResponse } from '../api/client';
+import { TwoFactorSettings } from './TwoFactorSettings';
+import type { ConcurrencySettings, DaemonApiClient, DaemonStatusResponse, TwoFactorStatus } from '../api/client';
 import type { useModels } from '../useModels';
+import { providerLabel } from '../utils/formatError';
 import { AgentPicker } from './AgentPicker';
 import { EffortSlider } from './EffortSlider';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
+
+const CONCURRENCY_PRESETS = [1, 3, 6, 10, 16];
 
 interface SettingsSheetProps {
   open: boolean;
@@ -24,6 +28,10 @@ interface SettingsSheetProps {
   onLockVault: () => Promise<void>;
   onChangeModel: (model: string) => void;
   onChangeTheme: (pref: ThemePreference) => void;
+  onTwoFactorChange?: (next: TwoFactorStatus) => void;
+  onConcurrencyChange?: (next: ConcurrencySettings) => void;
+  onOpenUsage?: () => void;
+  onToast?: (msg: string) => void;
 }
 
 export func SettingsSheet({
@@ -39,14 +47,46 @@ export func SettingsSheet({
   onSaveUnlockKey,
   onLockVault,
   onChangeModel,
-  onChangeTheme
+  onChangeTheme,
+  onTwoFactorChange,
+  onConcurrencyChange,
+  onOpenUsage,
+  onToast
 }: SettingsSheetProps) {
   const haptics = useHaptics();
   const [draftKey, setDraftKey] = useState(unlockKey);
+  const [savingConcurrency, setSavingConcurrency] = useState(false);
 
   if (!open) return null;
   const feedback = hapticSupport();
-  const { model, models, efforts, effort, loading, stale, changeEffort, refresh } = selection;
+  const { model, models, efforts, effort, loading, stale, providers: catalogProviders, changeEffort, refresh } = selection;
+  const providers = status?.providers ?? catalogProviders;
+
+  const concurrency: ConcurrencySettings = status?.concurrency ?? {
+    maxConcurrentSessions: 6,
+    allowConcurrentCodex: true,
+    activeSessions: status?.activeTaskIds?.length ?? (status?.activeTaskId ? 1 : 0),
+    min: 1,
+    max: 16
+  };
+
+  const updateConcurrency = async (patch: { maxConcurrentSessions?: number; allowConcurrentCodex?: boolean }) => {
+    setSavingConcurrency(true);
+    try {
+      const res = await api.updateConcurrencySettings(patch);
+      onConcurrencyChange?.(res.concurrency);
+      pulse('step');
+      if (patch.maxConcurrentSessions !== undefined) {
+        onToast?.(`Max parallel sessions: ${res.concurrency.maxConcurrentSessions}`);
+      } else if (patch.allowConcurrentCodex !== undefined) {
+        onToast?.(res.concurrency.allowConcurrentCodex ? 'Codex parallel sessions enabled' : 'Codex serialized to 1 session');
+      }
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to update concurrency');
+    } finally {
+      setSavingConcurrency(false);
+    }
+  };
 
   return (
     <BottomSheet
@@ -65,11 +105,37 @@ export func SettingsSheet({
             {loading ? 'Updating…' : 'Refresh'}
           </button>
         </div>
-        <AgentPicker models={models} model={model} onChange={onChangeModel} connected={!!status?.vault.codexConfigured} />
+        <AgentPicker
+          models={models}
+          model={model}
+          onChange={onChangeModel}
+          connected={!!status?.vault.codexConfigured}
+          providers={providers}
+        />
         <span className="agent-note" role="status">{stale.length
-          ? 'Could not refresh ' + stale.map(s => s === 'codex' ? 'Codex' : 'Antigravity').join(' and ') + '. Retry when idle.'
-          : 'Milo remembers thinking effort for each model.'}</span>
+          ? 'Could not refresh ' + stale.map((s) => providerLabel(s)).join(', ') + '. Retry when idle.'
+          : 'Milo remembers thinking effort per model across all agents.'}</span>
       </div>
+
+      {providers && providers.length > 0 && (
+        <div className="field-group" data-testid="agent-providers-panel">
+          <span className="field-label">Supported Agents</span>
+          <div className="provider-status-list">
+            {providers.map((p) => (
+              <div key={p.id} className="provider-status-row" data-testid={`provider-row-${p.id}`}>
+                <div className="provider-status-meta">
+                  <i className={p.icon} aria-hidden="true" />
+                  <span className="provider-status-name">{p.name}</span>
+                </div>
+                <StatusBadge
+                  tone={p.available ? 'completed' : 'neutral'}
+                  label={p.available ? 'Ready' : p.statusDetail}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="field-group">
         <EffortSlider value={effort} onChange={changeEffort} efforts={efforts} />
@@ -85,9 +151,101 @@ export func SettingsSheet({
               onLiveSearch(e.target.checked);
             }} />
         </label>
-        <span className="agent-note">Allow Codex and Gemini to search public sources when needed. Search queries go to the provider.</span>
+        <span className="agent-note">Allow supported agents to search public sources when needed. Search queries are sent to the active provider.</span>
+      </div>
+
+      <div className="field-group" data-testid="concurrency-settings">
+        <div className="model-settings-head">
+          <span className="field-label">Parallel Sessions</span>
+          <span className="mono concurrency-status-pill" data-testid="concurrency-active-pill">
+            {concurrency.activeSessions} / {concurrency.maxConcurrentSessions} active
+          </span>
+        </div>
+        <div className="concurrency-card">
+          <div className="concurrency-stepper-row">
+            <span className="concurrency-row-label">Max concurrent sessions</span>
+            <div className="concurrency-stepper">
+              <button
+                type="button"
+                className="concurrency-step-btn"
+                aria-label="Decrease max concurrent sessions"
+                data-testid="concurrency-dec-btn"
+                disabled={savingConcurrency || concurrency.maxConcurrentSessions <= concurrency.min}
+                onClick={() => void updateConcurrency({ maxConcurrentSessions: concurrency.maxConcurrentSessions - 1 })}
+              >
+                <i className="ri-subtract-line" aria-hidden="true" />
+              </button>
+              <span className="mono concurrency-value" data-testid="concurrency-value">
+                {concurrency.maxConcurrentSessions}
+              </span>
+              <button
+                type="button"
+                className="concurrency-step-btn"
+                aria-label="Increase max concurrent sessions"
+                data-testid="concurrency-inc-btn"
+                disabled={savingConcurrency || concurrency.maxConcurrentSessions >= concurrency.max}
+                onClick={() => void updateConcurrency({ maxConcurrentSessions: concurrency.maxConcurrentSessions + 1 })}
+              >
+                <i className="ri-add-line" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div className="concurrency-presets" role="group" aria-label="Max concurrent session presets">
+            {CONCURRENCY_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                className={`concurrency-preset-btn mono ${concurrency.maxConcurrentSessions === preset ? 'active' : ''}`}
+                data-testid={`concurrency-preset-${preset}`}
+                disabled={savingConcurrency}
+                aria-pressed={concurrency.maxConcurrentSessions === preset}
+                onClick={() => void updateConcurrency({ maxConcurrentSessions: preset })}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+
+          <label className="model-settings-head concurrency-codex-row">
+            <span className="concurrency-row-label">Parallel Codex sessions</span>
+            <input
+              type="checkbox"
+              data-testid="concurrency-codex-toggle"
+              ref={feedback === 'switch' && haptics ? setSwitch : undefined}
+              key={feedback === 'switch' && haptics ? 'codex-switch' : 'codex-checkbox'}
+              disabled={savingConcurrency}
+              checked={concurrency.allowConcurrentCodex}
+              onChange={(e) => void updateConcurrency({ allowConcurrentCodex: e.target.checked })}
+            />
+          </label>
+        </div>
+        <span className="agent-note">
+          Different projects and sessions run in parallel up to this limit (1–{concurrency.max}). Tasks inside the same session always run sequentially. Changes apply immediately to waiting tasks.
+        </span>
       </div>
       <PushSettings api={api} />
+      {onOpenUsage && (
+        <div className="field-group">
+          <span className="field-label">Usage & Cost</span>
+          <button
+            type="button"
+            className="secondary-btn settings-usage-btn"
+            data-testid="settings-open-usage-btn"
+            onClick={onOpenUsage}
+          >
+            <i className="ri-pie-chart-2-line" aria-hidden="true" />
+            <span>View Token Usage & Estimated Cost</span>
+            <i className="ri-arrow-right-s-line" aria-hidden="true" style={{ marginLeft: 'auto' }} />
+          </button>
+        </div>
+      )}
+      <TwoFactorSettings
+        api={api}
+        twoFactor={status?.twoFactor}
+        onStatusChange={(next) => onTwoFactorChange?.(next)}
+        onToast={onToast}
+      />
       <div className="field-group">
         <span className="field-label">Client Certificate</span>
         <div className="queue-item">

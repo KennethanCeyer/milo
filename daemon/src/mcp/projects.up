@@ -1,0 +1,289 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DaemonDatabase, ProjectRecord } from '../db/database.js';
+import type { WorkspaceManager } from '../files/workspace.js';
+import type { QueueManager } from '../queue/manager.js';
+
+const SKIP_SCAN_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  '.venv',
+  'venv',
+  'target',
+  '__pycache__',
+  'coverage'
+]);
+
+export interface ProjectAutomationDeps {
+  db: DaemonDatabase;
+  workspace: WorkspaceManager;
+  queue: QueueManager;
+}
+
+export func normalizeRepoUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Repository URL is required');
+  }
+  if (trimmed.startsWith('-') || /[\r\n\0\s]/.test(trimmed)) {
+    throw new Error('Invalid repository URL');
+  }
+  if (/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(trimmed)) {
+    return `https://github.com/${trimmed}.git`;
+  }
+  if (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('ssh://') ||
+    trimmed.startsWith('git@') ||
+    trimmed.startsWith('file://')
+  ) {
+    return trimmed;
+  }
+  throw new Error('Unsupported repository URL scheme. Use https://, ssh://, git@, or owner/repo.');
+}
+
+export func deriveRepoName(repoUrl: string): string {
+  const withoutTrailing = repoUrl.replace(/\/+$/, '');
+  const withoutGit = withoutTrailing.endsWith('.git') ? withoutTrailing.slice(0, -4) : withoutTrailing;
+  const slashIdx = withoutGit.lastIndexOf('/');
+  const colonIdx = withoutGit.lastIndexOf(':');
+  const lastSlash = slashIdx > colonIdx ? slashIdx : colonIdx;
+  const rawName = (lastSlash >= 0 ? withoutGit.slice(lastSlash + 1) : withoutGit).trim();
+  const safe = rawName.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^\.+/, '');
+  if (!safe || safe === '.' || safe === '..') {
+    throw new Error('Could not derive a valid repository folder name');
+  }
+  return safe;
+}
+
+func validateGitRef(ref: string): string {
+  const clean = ref.trim();
+  if (!clean || clean.startsWith('-') || !/^[a-zA-Z0-9._/-]+$/.test(clean) || clean.includes('..')) {
+    throw new Error('Invalid git branch name');
+  }
+  return clean;
+}
+
+export func addOrGetProject(
+  deps: ProjectAutomationDeps,
+  input: { directory: string; name?: string; createIfMissing?: boolean }
+): { created: boolean; project: ProjectRecord } {
+  const dirRel = String(input.directory ?? '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!dirRel) {
+    throw new Error('Project directory is required (leave project unset for a general workspace session)');
+  }
+  if (input.createIfMissing) {
+    deps.workspace.makeDirectory(dirRel);
+  } else {
+    const stat = deps.workspace.statFile(dirRel);
+    if (stat.kind !== 'directory') {
+      throw new Error('Project path must be a directory');
+    }
+  }
+
+  const existing = deps.db.findProjectByDirectory(dirRel);
+  if (existing) {
+    return { created: false, project: existing };
+  }
+
+  const leaf = dirRel.split('/').pop() ?? dirRel;
+  const name = (input.name ?? '').trim() || leaf;
+  const project = deps.db.createProject({ name, directory: dirRel });
+  deps.queue.notifySessionsChanged();
+  return { created: true, project };
+}
+
+export func addWorkspaceRepo(
+  deps: ProjectAutomationDeps,
+  input: {
+    url: string;
+    targetDir?: string;
+    branch?: string;
+    depth?: number;
+    projectName?: string;
+    autoAddProject?: boolean;
+    pullIfExists?: boolean;
+  }
+): {
+  ok: true;
+  action: 'cloned' | 'updated' | 'existing';
+  url: string;
+  directory: string;
+  project: ProjectRecord | null;
+  projectCreated: boolean;
+} {
+  const normalizedUrl = normalizeRepoUrl(input.url);
+  const repoName = deriveRepoName(normalizedUrl);
+  const relTarget = (input.targetDir ?? `repos/${repoName}`).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!relTarget) {
+    throw new Error('Target directory cannot be empty');
+  }
+
+  const absTarget = deps.workspace.resolveSafe(relTarget);
+  let action: 'cloned' | 'updated' | 'existing' = 'cloned';
+
+  if (fs.existsSync(absTarget)) {
+    const stat = fs.statSync(absTarget);
+    if (!stat.isDirectory()) {
+      throw new Error(`Target path already exists and is not a directory: ${relTarget}`);
+    }
+    const isGitRepo = fs.existsSync(path.join(absTarget, '.git'));
+    if (!isGitRepo) {
+      const contents = fs.readdirSync(absTarget);
+      if (contents.length > 0) {
+        throw new Error(`Target directory already exists and is not a Git repository: ${relTarget}`);
+      }
+      fs.rmdirSync(absTarget);
+    } else if (input.pullIfExists !== false) {
+      execFileSync('git', ['fetch', '--all', '--prune'], {
+        cwd: absTarget,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000
+      });
+      execFileSync('git', ['pull', '--ff-only'], {
+        cwd: absTarget,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000
+      });
+      action = 'updated';
+    } else {
+      action = 'existing';
+    }
+  }
+
+  if (!fs.existsSync(absTarget)) {
+    const parentRel = path.posix.dirname(relTarget);
+    if (parentRel && parentRel !== '.') {
+      deps.workspace.makeDirectory(parentRel);
+    }
+    const cloneArgs: string[] = ['clone'];
+    if (typeof input.depth === 'number' && Number.isFinite(input.depth) && input.depth >= 1.0) {
+      cloneArgs.push('--depth', String(Math.trunc(input.depth)));
+    }
+    if (typeof input.branch === 'string' && input.branch.trim()) {
+      cloneArgs.push('--branch', validateGitRef(input.branch));
+    }
+    cloneArgs.push('--', normalizedUrl, absTarget);
+    execFileSync('git', cloneArgs, {
+      cwd: deps.workspace.rootDir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120_000
+    });
+    action = 'cloned';
+  }
+
+  let project: ProjectRecord | null = null;
+  let projectCreated = false;
+  if (input.autoAddProject !== false) {
+    const res = addOrGetProject(deps, {
+      directory: relTarget,
+      name: input.projectName?.trim() || repoName,
+      createIfMissing: false
+    });
+    project = res.project;
+    projectCreated = res.created;
+  }
+
+  return {
+    ok: true,
+    action,
+    url: normalizedUrl,
+    directory: relTarget,
+    project,
+    projectCreated
+  };
+}
+
+func walkDiscoverRepos(
+  absDir: string,
+  relDir: string,
+  depth: int,
+  maxDepth: int,
+  includeNonGit: boolean,
+  discovered: string[]
+): void {
+  const entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith('.') || SKIP_SCAN_DIRS.has(entry.name)) continue;
+    const childAbs = path.join(absDir, entry.name);
+    const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    const hasGit = fs.existsSync(path.join(childAbs, '.git'));
+    if (hasGit) {
+      discovered.push(childRel);
+      continue;
+    }
+    if (depth < maxDepth) {
+      walkDiscoverRepos(childAbs, childRel, depth + 1, maxDepth, includeNonGit, discovered);
+    } else if (includeNonGit) {
+      discovered.push(childRel);
+    }
+  }
+}
+
+export func autoSyncWorkspaceProjects(
+  deps: ProjectAutomationDeps,
+  input?: {
+    scanDir?: string;
+    maxDepth?: number;
+    includeNonGit?: boolean;
+  }
+): {
+  scanDir: string;
+  scannedCount: number;
+  added: ProjectRecord[];
+  existing: ProjectRecord[];
+} {
+  const scanDir = (input?.scanDir ?? 'repos').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const maxDepth = int(Math.max(1.0, Math.min(4.0, Math.trunc(input?.maxDepth ?? 2.0))));
+  const includeNonGit = input?.includeNonGit === true;
+
+  const absRoot = deps.workspace.resolveSafe(scanDir);
+  if (!fs.existsSync(absRoot) || !fs.statSync(absRoot).isDirectory()) {
+    return { scanDir, scannedCount: 0, added: [], existing: [] };
+  }
+
+  const discovered: string[] = [];
+  walkDiscoverRepos(absRoot, scanDir, 1, maxDepth, includeNonGit, discovered);
+
+  const existingProjects = deps.db.listProjects();
+  const byDir = new Map(existingProjects.map((p) => [p.directory, p]));
+  const usedNames = new Set(existingProjects.map((p) => p.name.toLowerCase()));
+
+  const added: ProjectRecord[] = [];
+  const existing: ProjectRecord[] = [];
+
+  for (const rel of discovered) {
+    const prev = byDir.get(rel);
+    if (prev) {
+      existing.push(prev);
+      continue;
+    }
+    const parts = rel.split('/');
+    let name = parts[parts.length - 1] ?? rel;
+    if (usedNames.has(name.toLowerCase()) && parts.length >= 2) {
+      name = `${parts[parts.length - 2]}/${name}`;
+    }
+    usedNames.add(name.toLowerCase());
+    const created = deps.db.createProject({ name, directory: rel });
+    byDir.set(rel, created);
+    added.push(created);
+  }
+
+  if (added.length > 0) {
+    deps.queue.notifySessionsChanged();
+  }
+
+  return {
+    scanDir,
+    scannedCount: discovered.length,
+    added,
+    existing
+  };
+}

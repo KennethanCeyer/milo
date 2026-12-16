@@ -43,12 +43,12 @@ export func getRouteMeta(route) {
         }
         return {
             title: "Reference Docs | milo",
-            description: "Architecture, certificate-bound key vault, Codex and Antigravity model routing, workspace KTEX viewer, mobile iOS client, and MCP bridge specification."
+            description: "Architecture, certificate-bound key vault, multi-agent routing (Gemini, Codex, Claude Code, OpenCode, Gemini CLI, Aider), workspace KTEX viewer, mobile iOS client, and MCP bridge specification."
         }
     }
     return {
         title: "milo | Always-On Personal Agent Daemon",
-        description: "Always-on personal Antigravity and Codex agent daemon with an Uplift mTLS edge server, certificate-bound AES-256-GCM key vault, 10 tool MCP bridge, and monochrome iOS client."
+        description: "Always-on personal multi-agent daemon (Gemini, Codex, Claude Code, OpenCode, Gemini CLI, Aider) with an Uplift mTLS edge server, certificate-bound AES-256-GCM key vault, Streamable HTTP MCP bridge, and monochrome iOS client."
     }
 }
 

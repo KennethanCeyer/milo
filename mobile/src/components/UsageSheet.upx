@@ -1,0 +1,445 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { BottomSheet, SegmentedControl, StatusBadge } from 'wrapup';
+import type {
+  DaemonApiClient,
+  UsageBreakdownItem,
+  UsageRange,
+  UsageSourceFilter,
+  UsageSummaryResponse
+} from '../api/client';
+import { TapButton } from './TapButton';
+
+type UsageDimension = 'model' | 'project' | 'session';
+type UsageMetric = 'tokens' | 'cost';
+
+interface UsageSheetProps {
+  open: boolean;
+  onClose: () => void;
+  api: DaemonApiClient;
+}
+
+interface PieSlice {
+  key: string;
+  label: string;
+  value: number;
+  pct: number;
+  colorIndex: number;
+  dashArray: string;
+  dashOffset: number;
+}
+
+export func formatTokenCompact(n: number): string {
+  if (!Number.isFinite(n) || n <= 0.0) return '0';
+  if (n >= 1_000_000.0) return `${(n / 1_000_000.0).toFixed(2)}M`;
+  if (n >= 1_000.0) return `${(n / 1_000.0).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+export func formatUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0.0) return '$0.00';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+const RING_RADIUS = 44.0;
+const RING_CIRCUMFERENCE = 2.0 * Math.PI * RING_RADIUS;
+const SOURCE_OPTIONS: Array<{ id: UsageSourceFilter; label: string }> = [
+  { id: 'all', label: 'All Sources' },
+  { id: 'api_key', label: 'API Key' },
+  { id: 'oauth', label: 'OAuth' }
+];
+
+export func buildPieSlices(items: UsageBreakdownItem[], metric: UsageMetric): PieSlice[] {
+  const positive = items
+    .map((item) => ({
+      key: item.key,
+      label: item.label,
+      value: metric === 'cost' ? item.estimatedCostUsd : item.totalTokens
+    }))
+    .filter((x) => x.value > 0.0);
+
+  const total = positive.reduce((acc, x) => acc + x.value, 0.0);
+  if (total <= 0.0) return [];
+
+  const grouped = positive.length <= 6
+    ? positive
+    : [
+        ...positive.slice(0, 5),
+        {
+          key: '__other__',
+          label: `Other (${positive.length - 5})`,
+          value: positive.slice(5).reduce((acc, x) => acc + x.value, 0.0)
+        }
+      ];
+
+  let consumed = 0.0;
+  return grouped.map((entry, idx) => {
+    const ratio = entry.value / total;
+    const arcLen = ratio * RING_CIRCUMFERENCE;
+    const gap = grouped.length > 1 ? Math.min(1.6, arcLen * 0.25) : 0.0;
+    const drawLen = Math.max(0.5, arcLen - gap);
+    const dashOffset = -consumed;
+    consumed += arcLen;
+    return {
+      key: entry.key,
+      label: entry.label,
+      value: entry.value,
+      pct: Number((ratio * 100.0).toFixed(1)),
+      colorIndex: idx % 6,
+      dashArray: `${drawLen.toFixed(2)} ${(RING_CIRCUMFERENCE - drawLen).toFixed(2)}`,
+      dashOffset: Number(dashOffset.toFixed(2))
+    };
+  });
+}
+
+export func UsageSheet({ open, onClose, api }: UsageSheetProps) {
+  const [range, setRange] = useState<UsageRange>('30d');
+  const [source, setSource] = useState<UsageSourceFilter>('all');
+  const [dimension, setDimension] = useState<UsageDimension>('model');
+  const [metric, setMetric] = useState<UsageMetric>('tokens');
+  const [summary, setSummary] = useState<UsageSummaryResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+
+  const loadUsage = useCallback(async (nextRange: UsageRange, nextSource: UsageSourceFilter) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.getUsage(nextRange, nextSource);
+      setSummary(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load usage analytics');
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadUsage(range, source);
+  }, [open, range, source, loadUsage]);
+
+  const activeItems = useMemo<UsageBreakdownItem[]>(() => {
+    if (!summary) return [];
+    if (dimension === 'project') return summary.byProject;
+    if (dimension === 'session') return summary.bySession;
+    return summary.byModel;
+  }, [summary, dimension]);
+
+  const slices = useMemo(() => buildPieSlices(activeItems, metric), [activeItems, metric]);
+
+  const allExpanded = activeItems.length > 0 && activeItems.every((item) => Boolean(expandedKeys[item.key]));
+
+  const toggleItem = (key: string) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const toggleAll = () => {
+    if (allExpanded) {
+      setExpandedKeys({});
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    for (const item of activeItems) {
+      next[item.key] = true;
+    }
+    setExpandedKeys(next);
+  };
+
+  if (!open) return null;
+
+  const totals = summary?.totals;
+  const hasUsage = Boolean(totals && totals.requests > 0);
+  const centerPrimary = totals
+    ? (metric === 'cost' ? formatUsd(totals.estimatedCostUsd) : formatTokenCompact(totals.totalTokens))
+    : '0';
+  const centerSub = metric === 'cost' ? 'Est. Cost' : 'Total Tokens';
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title="Token Usage & Cost"
+      ariaLabel="Token usage and estimated cost analytics"
+      closeLabel="Close"
+      testId="usage-sheet"
+    >
+      <div className="usage-controls">
+        <div className="usage-control-head">
+          <SegmentedControl
+            ariaLabel="Usage time range"
+            value={range}
+            onChange={(next) => setRange(next as UsageRange)}
+            options={[
+              { value: '24h', label: '24h' },
+              { value: '7d', label: '7d' },
+              { value: '30d', label: '30d' },
+              { value: 'all', label: 'All' }
+            ]}
+          />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Refresh usage"
+            data-testid="usage-refresh-btn"
+            disabled={loading}
+            onClick={() => void loadUsage(range, source)}
+          >
+            <i className={'ri-refresh-line' + (loading ? ' spin' : '')} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="usage-source-row" role="group" aria-label="Credential source filter">
+          {SOURCE_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`usage-filter-chip ${source === opt.id ? 'active' : ''}`}
+              data-testid={`usage-source-${opt.id}`}
+              aria-pressed={source === opt.id}
+              onClick={() => setSource(opt.id)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {error && (
+        <div className="send-error" role="alert" data-testid="usage-error">
+          <i className="ri-error-warning-line" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {totals && (
+        <div className="usage-kpi-grid" data-testid="usage-totals">
+          <div className="usage-kpi-card">
+            <span className="usage-kpi-label">Total Tokens</span>
+            <strong className="mono usage-kpi-value" data-testid="usage-total-tokens">
+              {formatTokenCompact(totals.totalTokens)}
+            </strong>
+            <span className="mono usage-kpi-sub">
+              In {formatTokenCompact(totals.inputTokens)} · Out {formatTokenCompact(totals.outputTokens)}
+            </span>
+          </div>
+          <div className="usage-kpi-card">
+            <span className="usage-kpi-label">Estimated Cost</span>
+            <strong className="mono usage-kpi-value" data-testid="usage-total-cost">
+              {formatUsd(totals.estimatedCostUsd)}
+            </strong>
+            <span className="mono usage-kpi-sub">
+              API Key {formatUsd(totals.apiKeyCostUsd)} · {totals.requests} {totals.requests === 1 ? 'turn' : 'turns'}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {!loading && !hasUsage ? (
+        <div className="usage-empty-card" data-testid="usage-empty">
+          <i className="ri-pie-chart-2-line usage-empty-icon" aria-hidden="true" />
+          <p className="usage-empty-title">No token usage recorded yet</p>
+          <p className="usage-empty-sub">
+            {summary?.billingNote ?? 'Token counts and estimated API costs are recorded automatically from live API responses on every agent turn.'}
+          </p>
+        </div>
+      ) : null}
+
+      {hasUsage && (
+        <>
+          <div className="usage-dimension-bar">
+            <SegmentedControl
+              ariaLabel="Breakdown dimension"
+              value={dimension}
+              onChange={(next) => {
+                setDimension(next as UsageDimension);
+                setExpandedKeys({});
+              }}
+              options={[
+                { value: 'model', label: 'Model' },
+                { value: 'project', label: 'Project' },
+                { value: 'session', label: 'Session' }
+              ]}
+            />
+            <SegmentedControl
+              ariaLabel="Chart share metric"
+              value={metric}
+              onChange={(next) => setMetric(next as UsageMetric)}
+              options={[
+                { value: 'tokens', label: 'Tokens' },
+                { value: 'cost', label: 'Cost' }
+              ]}
+            />
+          </div>
+
+          <section className="usage-chart-card" data-testid="usage-pie-chart">
+            <div className="usage-pie-layout">
+              <div className="usage-pie-wrap">
+                <svg
+                  className="usage-pie-svg"
+                  viewBox="0 0 120 120"
+                  role="img"
+                  aria-label={`Usage share pie chart by ${dimension} (${metric})`}
+                >
+                  <circle
+                    className="usage-pie-track"
+                    cx="60"
+                    cy="60"
+                    r={RING_RADIUS}
+                    fill="none"
+                    strokeWidth="16"
+                  />
+                  {slices.map((sl) => (
+                    <circle
+                      key={sl.key}
+                      className={`usage-pie-slice usage-slice-${sl.colorIndex}`}
+                      data-testid={`pie-slice-${sl.key}`}
+                      cx="60"
+                      cy="60"
+                      r={RING_RADIUS}
+                      fill="none"
+                      strokeWidth="16"
+                      strokeDasharray={sl.dashArray}
+                      strokeDashoffset={sl.dashOffset}
+                      transform="rotate(-90 60 60)"
+                    />
+                  ))}
+                </svg>
+                <div className="usage-pie-center">
+                  <span className="mono usage-pie-center-val">{centerPrimary}</span>
+                  <span className="usage-pie-center-sub">{centerSub}</span>
+                </div>
+              </div>
+
+              <div className="usage-legend" data-testid="usage-pie-legend">
+                {slices.map((sl) => (
+                  <button
+                    key={sl.key}
+                    type="button"
+                    className={`usage-legend-row ${expandedKeys[sl.key] ? 'active' : ''}`}
+                    onClick={() => {
+                      if (sl.key !== '__other__') toggleItem(sl.key);
+                    }}
+                  >
+                    <span className={`usage-swatch usage-slice-bg-${sl.colorIndex}`} aria-hidden="true" />
+                    <span className="usage-legend-label">{sl.label}</span>
+                    <span className="mono usage-legend-pct">{sl.pct.toFixed(1)}%</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          <section className="usage-breakdown-section" data-testid="usage-breakdown-list">
+            <div className="usage-breakdown-head">
+              <span className="field-label">
+                Individual Breakdown ({activeItems.length})
+              </span>
+              <button
+                type="button"
+                className="usage-toggle-all-btn"
+                data-testid="usage-toggle-all-btn"
+                onClick={toggleAll}
+              >
+                <i className={allExpanded ? 'ri-contract-up-down-line' : 'ri-expand-up-down-line'} aria-hidden="true" />
+                <span>{allExpanded ? 'Collapse all' : 'Expand all'}</span>
+              </button>
+            </div>
+
+            <div className="usage-item-stack">
+              {activeItems.map((item, idx) => {
+                const isExpanded = Boolean(expandedKeys[item.key]);
+                const sharePct = metric === 'cost' ? item.costSharePct : item.tokenSharePct;
+                const colorIdx = idx % 6;
+                return (
+                  <div key={item.key} className="usage-item-card" data-testid={`usage-item-${item.key}`}>
+                    <TapButton
+                      type="button"
+                      className="usage-item-header"
+                      data-testid={`usage-item-toggle-${item.key}`}
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleItem(item.key)}
+                    >
+                      <div className="usage-item-title-col">
+                        <span className={`usage-swatch usage-slice-bg-${colorIdx}`} aria-hidden="true" />
+                        <div className="usage-item-meta">
+                          <span className="usage-item-name">{item.label}</span>
+                          {item.subtitle ? (
+                            <span className="mono usage-item-sub">{item.subtitle}</span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <div className="usage-item-stats">
+                        <span className="mono usage-item-share">{sharePct.toFixed(1)}%</span>
+                        <div className="usage-item-nums">
+                          <span className="mono usage-item-tok">{formatTokenCompact(item.totalTokens)}</span>
+                          <span className="mono usage-item-cost">{formatUsd(item.estimatedCostUsd)}</span>
+                        </div>
+                        <i
+                          className={isExpanded ? 'ri-arrow-down-s-line' : 'ri-arrow-right-s-line'}
+                          aria-hidden="true"
+                        />
+                      </div>
+                    </TapButton>
+
+                    {isExpanded && (
+                      <div className="usage-item-detail" data-testid={`usage-item-detail-${item.key}`}>
+                        <div className="usage-bar-track" aria-hidden="true">
+                          <div
+                            className={`usage-bar-fill usage-slice-bg-${colorIdx}`}
+                            style={{ width: `${Math.max(2.0, Math.min(100.0, sharePct))}%` }}
+                          />
+                        </div>
+                        <div className="usage-detail-grid">
+                          <div className="usage-detail-cell">
+                            <span className="usage-detail-label">Input</span>
+                            <span className="mono usage-detail-val">{item.inputTokens.toLocaleString()}</span>
+                          </div>
+                          <div className="usage-detail-cell">
+                            <span className="usage-detail-label">Output</span>
+                            <span className="mono usage-detail-val">{item.outputTokens.toLocaleString()}</span>
+                          </div>
+                          <div className="usage-detail-cell">
+                            <span className="usage-detail-label">Thinking</span>
+                            <span className="mono usage-detail-val">{item.thoughtTokens.toLocaleString()}</span>
+                          </div>
+                          <div className="usage-detail-cell">
+                            <span className="usage-detail-label">Cached</span>
+                            <span className="mono usage-detail-val">{item.cachedTokens.toLocaleString()}</span>
+                          </div>
+                        </div>
+                        <div className="usage-detail-footer">
+                          <span className="mono">
+                            {item.requests} {item.requests === 1 ? 'turn' : 'turns'} · {item.tokenSharePct.toFixed(1)}% tok · {item.costSharePct.toFixed(1)}% cost
+                          </span>
+                          {item.pricingPer1M ? (
+                            <span className="mono">
+                              ${item.pricingPer1M.inputPer1M}/${item.pricingPer1M.outputPer1M} per 1M
+                            </span>
+                          ) : item.authSource ? (
+                            <StatusBadge
+                              tone="neutral"
+                              label={item.authSource === 'api_key' ? 'API Key' : 'OAuth'}
+                              mono={true}
+                            />
+                          ) : null}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </>
+      )}
+
+      {summary?.billingNote && hasUsage && (
+        <p className="agent-note usage-billing-note" data-testid="usage-billing-note">
+          {summary.billingNote}
+        </p>
+      )}
+    </BottomSheet>
+  );
+}

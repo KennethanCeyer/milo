@@ -47,31 +47,41 @@ class MiloServerConfig {
     }
 }
 
-## Loads a `MiloServerConfig` from `AGY_*` environment variables with defaults matching GCP Blue/Green slots.
+## Reads the primary `MILO_*` environment variable with backwards-compatible `AGY_*` fallback.
+## @param primary Preferred neutral `MILO_*` variable name.
+## @param legacy Legacy `AGY_*` fallback variable name.
+## @returns Non-empty environment value or empty string.
+func readEnvWithFallback(primary: str, legacy: str) -> str {
+    v = os.env(primary)
+    if v != "" { return v }
+    return os.env(legacy)
+}
+
+## Loads a `MiloServerConfig` from `MILO_*` (or legacy `AGY_*`) environment variables with defaults matching GCP Blue/Green slots.
 ## @returns Populated `MiloServerConfig`.
 func loadMiloConfigFromEnv() -> MiloServerConfig {
-    host = os.env("AGY_HOST")
+    host = readEnvWithFallback("MILO_HOST", "AGY_HOST")
     if host == "" { host = "127.0.0.1" }
-    portStr = os.env("AGY_PORT")
+    portStr = readEnvWithFallback("MILO_PORT", "AGY_PORT")
     port = 9001
     if portStr != "" { port = portStr.toInt() }
-    wStr = os.env("AGY_WORKERS")
+    wStr = readEnvWithFallback("MILO_WORKERS", "AGY_WORKERS")
     workers = 2
     if wStr != "" { workers = wStr.toInt() }
 
     cfg = MiloServerConfig(host, port, workers)
-    uHost = os.env("AGY_UPSTREAM_HOST")
+    uHost = readEnvWithFallback("MILO_UPSTREAM_HOST", "AGY_UPSTREAM_HOST")
     if uHost != "" { cfg.upstreamHost = uHost }
-    uPort = os.env("AGY_UPSTREAM_PORT")
+    uPort = readEnvWithFallback("MILO_UPSTREAM_PORT", "AGY_UPSTREAM_PORT")
     if uPort != "" { cfg.upstreamPort = uPort.toInt() }
-    cfg.trustedProxySecret = os.env("AGY_TRUSTED_PROXY_SECRET")
-    cfg.staticDir = os.env("AGY_STATIC_DIR")
-    cfg.fallbackStaticDir = os.env("AGY_FALLBACK_STATIC_DIR")
-    rlStr = os.env("AGY_RATE_LIMIT_PER_MIN")
+    cfg.trustedProxySecret = readEnvWithFallback("MILO_TRUSTED_PROXY_SECRET", "AGY_TRUSTED_PROXY_SECRET")
+    cfg.staticDir = readEnvWithFallback("MILO_STATIC_DIR", "AGY_STATIC_DIR")
+    cfg.fallbackStaticDir = readEnvWithFallback("MILO_FALLBACK_STATIC_DIR", "AGY_FALLBACK_STATIC_DIR")
+    rlStr = readEnvWithFallback("MILO_RATE_LIMIT_PER_MIN", "AGY_RATE_LIMIT_PER_MIN")
     if rlStr != "" {
         rl = rlStr.toInt()
         if rl > 0 { cfg.rateLimitPerMinute = rl }
     }
-    cfg.allowedFingerprints = os.env("AGY_ALLOWED_FINGERPRINTS")
+    cfg.allowedFingerprints = readEnvWithFallback("MILO_ALLOWED_FINGERPRINTS", "AGY_ALLOWED_FINGERPRINTS")
     return cfg
 }

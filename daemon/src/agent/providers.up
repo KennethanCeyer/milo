@@ -1,0 +1,338 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'gemini-cli' | 'aider';
+
+export type ProviderAuthSource = 'api_key' | 'oauth' | 'cli';
+
+export interface AgentProviderDefinition {
+  id: AgentProviderId;
+  name: string;
+  shortName: string;
+  description: string;
+  icon: string;
+  kind: 'api' | 'cli';
+  modelPrefix: string;
+  defaultModel: string;
+  binaryName?: string;
+  envBinKeys: string[];
+  supportsLiveSearch: boolean;
+  supportsAttachments: boolean;
+  supportsSteering: boolean;
+  installHint: string;
+}
+
+export interface AgentProviderInfo extends AgentProviderDefinition {
+  available: boolean;
+  configured: boolean;
+  binaryPath: string | null;
+  binaryFound: boolean;
+  authSource: ProviderAuthSource;
+  statusDetail: string;
+}
+
+export const AGENT_PROVIDER_ORDER: AgentProviderId[] = [
+  'codex',
+  'gemini',
+  'claude',
+  'opencode',
+  'gemini-cli',
+  'aider'
+];
+
+export const AGENT_PROVIDER_DEFINITIONS: Record<AgentProviderId, AgentProviderDefinition> = {
+  gemini: {
+    id: 'gemini',
+    name: 'Gemini',
+    shortName: 'Gemini',
+    description: 'Google Gemini API with Milo workspace, Git, background jobs, and host-action tools.',
+    icon: 'ri-gemini-fill',
+    kind: 'api',
+    modelPrefix: '',
+    defaultModel: 'gemini-4-neon',
+    envBinKeys: [],
+    supportsLiveSearch: true,
+    supportsAttachments: true,
+    supportsSteering: true,
+    installHint: 'Provision a Gemini API key in vault.json.'
+  },
+  codex: {
+    id: 'codex',
+    name: 'Codex',
+    shortName: 'Codex',
+    description: 'OpenAI Codex CLI app-server with isolated per-project permissions and live steering.',
+    icon: 'ri-openai-fill',
+    kind: 'cli',
+    modelPrefix: 'codex:',
+    defaultModel: 'codex:gpt-6.3-astra',
+    binaryName: 'codex',
+    envBinKeys: ['MILO_CODEX_BIN', 'AGY_CODEX_BIN'],
+    supportsLiveSearch: true,
+    supportsAttachments: true,
+    supportsSteering: true,
+    installHint: 'Install @openai/codex and bind Codex login to Milo vault.'
+  },
+  claude: {
+    id: 'claude',
+    name: 'Claude Code',
+    shortName: 'Claude',
+    description: 'Anthropic Claude Code CLI with stream-json thoughts, tool traces, and session resume.',
+    icon: 'ri-claude-fill',
+    kind: 'cli',
+    modelPrefix: 'claude:',
+    defaultModel: 'claude:claude-sonnet-4-6',
+    binaryName: 'claude',
+    envBinKeys: ['MILO_CLAUDE_BIN'],
+    supportsLiveSearch: true,
+    supportsAttachments: true,
+    supportsSteering: true,
+    installHint: 'Install @anthropic-ai/claude-code and sign in (`claude login`) or configure ANTHROPIC_API_KEY.'
+  },
+  opencode: {
+    id: 'opencode',
+    name: 'OpenCode',
+    shortName: 'OpenCode',
+    description: 'OpenCode multi-provider CLI agent supporting Anthropic, OpenAI, Google, DeepSeek, and local models.',
+    icon: 'ri-code-box-line',
+    kind: 'cli',
+    modelPrefix: 'opencode:',
+    defaultModel: 'opencode:anthropic/claude-sonnet-4-5',
+    binaryName: 'opencode',
+    envBinKeys: ['MILO_OPENCODE_BIN'],
+    supportsLiveSearch: false,
+    supportsAttachments: true,
+    supportsSteering: true,
+    installHint: 'Install OpenCode (`curl -fsSL https://opencode.ai/install | bash`) and run `opencode auth login`.'
+  },
+  'gemini-cli': {
+    id: 'gemini-cli',
+    name: 'Gemini CLI',
+    shortName: 'Gemini CLI',
+    description: 'Google Gemini CLI agent running natively in the active project directory.',
+    icon: 'ri-terminal-box-line',
+    kind: 'cli',
+    modelPrefix: 'gemini-cli:',
+    defaultModel: 'gemini-cli:gemini-2.5-pro',
+    binaryName: 'gemini',
+    envBinKeys: ['MILO_GEMINI_CLI_BIN'],
+    supportsLiveSearch: true,
+    supportsAttachments: true,
+    supportsSteering: true,
+    installHint: 'Install @google/gemini-cli (`npm i -g @google/gemini-cli`).'
+  },
+  aider: {
+    id: 'aider',
+    name: 'Aider',
+    shortName: 'Aider',
+    description: 'Git-native AI pair programmer supporting any major LLM provider.',
+    icon: 'ri-git-branch-line',
+    kind: 'cli',
+    modelPrefix: 'aider:',
+    defaultModel: 'aider:claude-sonnet-4-5',
+    binaryName: 'aider',
+    envBinKeys: ['MILO_AIDER_BIN'],
+    supportsLiveSearch: false,
+    supportsAttachments: true,
+    supportsSteering: true,
+    installHint: 'Install Aider (`pip install aider-chat`) and configure provider API keys.'
+  }
+};
+
+const MODEL_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/;
+
+export func getEnvFirst(keys: string[], fallback?: string): string | undefined {
+  for (const key of keys) {
+    const val = process.env[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return fallback;
+}
+
+export func detectModelProvider(model: string): AgentProviderId {
+  const m = model.trim();
+  if (m === 'codex' || m.startsWith('codex:')) return 'codex';
+  if (m === 'claude' || m.startsWith('claude:')) return 'claude';
+  if (m === 'opencode' || m.startsWith('opencode:')) return 'opencode';
+  if (m === 'gemini-cli' || m.startsWith('gemini-cli:')) return 'gemini-cli';
+  if (m === 'aider' || m.startsWith('aider:')) return 'aider';
+  return 'gemini';
+}
+
+export func stripProviderPrefix(model: string): string {
+  const m = model.trim();
+  if (m === 'codex' || m === 'claude' || m === 'opencode' || m === 'gemini-cli' || m === 'aider' || m === 'gemini') {
+    return '';
+  }
+  for (const prefix of ['codex:', 'claude:', 'opencode:', 'gemini-cli:', 'aider:', 'gemini:']) {
+    if (m.startsWith(prefix)) return m.slice(prefix.length);
+  }
+  return m;
+}
+
+export func isSafeModelSlug(raw: string): boolean {
+  if (!MODEL_SLUG_RE.test(raw)) return false;
+  if (raw.includes('..') || raw.includes('//') || raw.endsWith('/')) return false;
+  return true;
+}
+
+export func validateModelId(model: string): void {
+  const m = model.trim();
+  if (!m) throw new Error('Model identifier cannot be empty');
+  const provider = detectModelProvider(m);
+  if (m === provider) return;
+  const inner = stripProviderPrefix(m);
+  if (!inner || !isSafeModelSlug(inner)) {
+    throw new Error(`Invalid ${AGENT_PROVIDER_DEFINITIONS[provider].name} model`);
+  }
+}
+
+export func providerDisplayName(id: AgentProviderId): string {
+  return AGENT_PROVIDER_DEFINITIONS[id].name;
+}
+
+func isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export func detectBinaryPath(binaryName: string, envOverrides: string[] = []): string | null {
+  for (const key of envOverrides) {
+    const raw = process.env[key]?.trim();
+    if (!raw) continue;
+    if (raw.includes(path.sep) || raw.startsWith('.')) {
+      return isExecutableFile(raw) ? raw : null;
+    }
+    const found = findInPath(raw);
+    if (found) return found;
+    return null;
+  }
+  return findInPath(binaryName);
+}
+
+func findInPath(binaryName: string): string | null {
+  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+  const homeDir = dataDir ?? os.homedir();
+  const extraDirs = [
+    path.join(homeDir, '.local', 'bin'),
+    path.join(homeDir, '.opencode', 'bin'),
+    path.join(homeDir, '.npm-global', 'bin')
+  ];
+  const rawPath = process.env.PATH ?? '';
+  const dirs = [...extraDirs, ...rawPath.split(path.delimiter).filter(Boolean)];
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    const candidate = path.join(dir, binaryName);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+export interface ProviderVaultStatus {
+  apiKeyConfigured?: boolean;
+  codexConfigured?: boolean;
+  providerKeyNames?: string[];
+}
+
+export func inspectProviders(vaultStatus: ProviderVaultStatus = {}): AgentProviderInfo[] {
+  const keyNames = new Set((vaultStatus.providerKeyNames ?? []).map((k) => k.toLowerCase()));
+  const hasAnthropicKey = keyNames.has('anthropic') || Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+  const hasOpenAiKey = keyNames.has('openai') || Boolean(process.env.OPENAI_API_KEY?.trim());
+  const hasOpenRouterKey = keyNames.has('openrouter') || Boolean(process.env.OPENROUTER_API_KEY?.trim());
+  const geminiReady = vaultStatus.apiKeyConfigured !== false;
+
+  return AGENT_PROVIDER_ORDER.map((id) => {
+    const def = AGENT_PROVIDER_DEFINITIONS[id];
+    if (id === 'gemini') {
+      return {
+        ...def,
+        available: geminiReady,
+        configured: geminiReady,
+        binaryPath: null,
+        binaryFound: true,
+        authSource: 'api_key',
+        statusDetail: geminiReady ? 'Ready (Vault API key)' : 'Not configured'
+      };
+    }
+
+    const binaryPath = def.binaryName ? detectBinaryPath(def.binaryName, def.envBinKeys) : null;
+    const binaryFound = Boolean(binaryPath);
+
+    if (id === 'codex') {
+      const configured = Boolean(vaultStatus.codexConfigured);
+      return {
+        ...def,
+        available: configured,
+        configured,
+        binaryPath,
+        binaryFound,
+        authSource: 'oauth',
+        statusDetail: configured
+          ? (binaryFound ? 'Ready (Vault login)' : 'Vault login configured (install Codex CLI)')
+          : 'Not connected'
+      };
+    }
+
+    if (id === 'claude') {
+      const authSource: ProviderAuthSource = hasAnthropicKey ? 'api_key' : 'oauth';
+      return {
+        ...def,
+        available: binaryFound,
+        configured: binaryFound,
+        binaryPath,
+        binaryFound,
+        authSource,
+        statusDetail: binaryFound
+          ? (hasAnthropicKey ? 'Ready (CLI + API key)' : 'Ready (CLI login)')
+          : 'CLI not installed'
+      };
+    }
+
+    if (id === 'opencode') {
+      const hasAnyKey = hasAnthropicKey || hasOpenAiKey || hasOpenRouterKey;
+      return {
+        ...def,
+        available: binaryFound,
+        configured: binaryFound,
+        binaryPath,
+        binaryFound,
+        authSource: hasAnyKey ? 'api_key' : 'cli',
+        statusDetail: binaryFound ? 'Ready (OpenCode CLI)' : 'CLI not installed'
+      };
+    }
+
+    if (id === 'gemini-cli') {
+      return {
+        ...def,
+        available: binaryFound,
+        configured: binaryFound,
+        binaryPath,
+        binaryFound,
+        authSource: geminiReady ? 'api_key' : 'oauth',
+        statusDetail: binaryFound ? 'Ready (Gemini CLI)' : 'CLI not installed'
+      };
+    }
+
+    # aider
+    const hasAiderKey = hasAnthropicKey || hasOpenAiKey || hasOpenRouterKey || geminiReady;
+    return {
+      ...def,
+      available: binaryFound,
+      configured: binaryFound && hasAiderKey,
+      binaryPath,
+      binaryFound,
+      authSource: 'api_key',
+      statusDetail: binaryFound ? 'Ready (Aider CLI)' : 'CLI not installed'
+    };
+  });
+}

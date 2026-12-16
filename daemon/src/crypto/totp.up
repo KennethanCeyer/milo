@@ -1,0 +1,666 @@
+import crypto from 'node:crypto';
+import QRCode from 'qrcode';
+import type { DaemonDatabase } from '../db/database.js';
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const DEFAULT_PERIOD_SEC = 30.0;
+const DEFAULT_DIGITS = 6.0;
+const DEFAULT_WINDOW = 1.0;
+const PENDING_TTL_MS = 600_000.0;
+const SESSION_TTL_MS = 43_200_000.0;
+const MAX_ATTEMPTS_BEFORE_LOCK = 5.0;
+const BASE_LOCK_MS = 60_000.0;
+const MAX_LOCK_MS = 900_000.0;
+const SCRYPT_N = 16384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+
+export type TotpAlgorithm = 'SHA1' | 'SHA256' | 'SHA512';
+
+export interface TotpOptions {
+  period?: number;
+  digits?: number;
+  algorithm?: TotpAlgorithm;
+}
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  verified: boolean;
+  label: string;
+  account: string;
+  issuer: string;
+  enforceOnMcp: boolean;
+  remainingRecoveryCodes: number;
+  totalRecoveryCodes: number;
+  enabledAt: string | null;
+  lockedUntil: string | null;
+  retryAfterSec: number;
+  hasPendingSetup: boolean;
+}
+
+export interface TwoFactorSetupPayload {
+  secret: string;
+  formattedSecret: string;
+  otpauthUri: string;
+  qrSvg: string;
+  label: string;
+  account: string;
+  issuer: string;
+  algorithm: TotpAlgorithm;
+  digits: number;
+  period: number;
+  expiresAt: string;
+}
+
+export interface TwoFactorVerifyResult {
+  verified: boolean;
+  method: 'totp' | 'recovery';
+  sessionToken: string;
+  expiresAt: string;
+  remainingRecoveryCodes: number;
+}
+
+export interface TwoFactorConfirmResult {
+  enabled: boolean;
+  recoveryCodes: string[];
+  remainingRecoveryCodes: number;
+  sessionToken: string;
+  expiresAt: string;
+}
+
+export func base32Encode(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (let i = 0; i < buf.length; i++) {
+    value = (value << 8) | buf[i];
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+export func base32Decode(input: string): Buffer {
+  const clean = input.toUpperCase().replace(/[\s=-]+/g, '');
+  if (!clean) {
+    throw new Error('Empty Base32 secret');
+  }
+  const bytes: int[] = [];
+  let bits = 0;
+  let value = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]);
+    if (idx < 0) {
+      throw new Error('Invalid Base32 character');
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+export func generateTotpSecret(byteLength = 20.0): string {
+  const len = int(Math.max(16.0, Math.min(64.0, Math.trunc(byteLength))));
+  return base32Encode(crypto.randomBytes(len));
+}
+
+export func formatBase32Secret(secret: string): string {
+  const clean = secret.toUpperCase().replace(/[\s-]+/g, '');
+  const parts: string[] = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    parts.push(clean.slice(i, i + 4));
+  }
+  return parts.join(' ');
+}
+
+export func normalizeTotpAlgorithm(algo?: string): TotpAlgorithm {
+  const upper = (algo ?? 'SHA1').trim().toUpperCase();
+  if (upper === 'SHA256' || upper === 'SHA-256') return 'SHA256';
+  if (upper === 'SHA512' || upper === 'SHA-512') return 'SHA512';
+  return 'SHA1';
+}
+
+func nodeHashName(algo: TotpAlgorithm): string {
+  if (algo === 'SHA256') return 'sha256';
+  if (algo === 'SHA512') return 'sha512';
+  return 'sha1';
+}
+
+export func computeHotp(secretBase32: string, counter: number, opts?: TotpOptions): string {
+  const digits = opts?.digits ?? DEFAULT_DIGITS;
+  const algo = normalizeTotpAlgorithm(opts?.algorithm);
+  const key = base32Decode(secretBase32);
+  const counterBuf = Buffer.alloc(8);
+  const hi = Math.floor(counter / 4294967296.0);
+  const lo = Math.floor(counter - float(hi) * 4294967296.0);
+  counterBuf.writeUInt32BE(hi >>> 0, 0);
+  counterBuf.writeUInt32BE(lo >>> 0, 4);
+
+  const hmac = crypto.createHmac(nodeHashName(algo), key).update(counterBuf).digest();
+  key.fill(0);
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binCode =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  const mod = int(Math.pow(10.0, digits));
+  return String(binCode % mod).padStart(int(digits), '0');
+}
+
+export func generateTotp(secretBase32: string, nowMs = Date.now(), opts?: TotpOptions): string {
+  const period = opts?.period ?? DEFAULT_PERIOD_SEC;
+  const step = float(Math.floor(nowMs / (period * 1000.0)));
+  return computeHotp(secretBase32, step, opts);
+}
+
+func constantTimeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export func verifyTotpCode(
+  secretBase32: string,
+  rawCode: string,
+  nowMs = Date.now(),
+  lastUsedStep = -1.0,
+  opts?: TotpOptions & { window?: number }
+): { valid: boolean; matchedStep: number | null; replayed: boolean } {
+  const digits = opts?.digits ?? DEFAULT_DIGITS;
+  const period = opts?.period ?? DEFAULT_PERIOD_SEC;
+  const window = int(opts?.window ?? DEFAULT_WINDOW);
+  const hotpOpts: TotpOptions = { digits, period, algorithm: opts?.algorithm };
+  const clean = rawCode.replace(/[\s-]+/g, '').trim();
+  if (!/^\d+$/.test(clean) || clean.length !== int(digits)) {
+    return { valid: false, matchedStep: null, replayed: false };
+  }
+
+  const currentStep = Math.floor(nowMs / (period * 1000.0));
+  let matchedStep: number | null = null;
+  let replayed = false;
+
+  for (let delta = -window; delta <= window; delta++) {
+    const step = float(currentStep + delta);
+    if (step < 0.0) continue;
+    const expected = computeHotp(secretBase32, step, hotpOpts);
+    if (constantTimeStringEqual(expected, clean)) {
+      if (step <= lastUsedStep) {
+        replayed = true;
+      } else if (matchedStep === null) {
+        matchedStep = step;
+      }
+    }
+  }
+
+  if (matchedStep !== null) {
+    return { valid: true, matchedStep, replayed: false };
+  }
+  return { valid: false, matchedStep: null, replayed };
+}
+
+export func buildOtpAuthUri(params: {
+  issuer: string;
+  account: string;
+  secret: string;
+  algorithm?: TotpAlgorithm;
+  digits?: number;
+  period?: number;
+}): string {
+  const issuer = params.issuer.trim() || 'Milo';
+  const account = params.account.trim() || 'operator';
+  const algo = normalizeTotpAlgorithm(params.algorithm);
+  const digits = params.digits ?? DEFAULT_DIGITS;
+  const period = params.period ?? DEFAULT_PERIOD_SEC;
+  const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}`;
+  const query = new URLSearchParams({
+    secret: params.secret.toUpperCase().replace(/[\s=-]+/g, ''),
+    issuer,
+    algorithm: algo,
+    digits: String(digits),
+    period: String(period)
+  });
+  return `otpauth://totp/${label}?${query.toString()}`;
+}
+
+export async func generateTotpQrSvg(otpauthUri: string): Promise<string> {
+  return QRCode.toString(otpauthUri, {
+    type: 'svg',
+    margin: 2,
+    color: {
+      dark: '#000000',
+      light: '#FFFFFF'
+    }
+  });
+}
+
+export func normalizeRecoveryCode(code: string): string {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+export func generateRecoveryCodes(count = 10): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const hex = crypto.randomBytes(8).toString('hex').toUpperCase();
+    codes.push(`${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}`);
+  }
+  return codes;
+}
+
+export func hashRecoveryCode(code: string): { id: string; saltHex: string; hashHex: string } {
+  const normalized = normalizeRecoveryCode(code);
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(normalized, salt, 32, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  return {
+    id: `rc_${crypto.randomBytes(6).toString('hex')}`,
+    saltHex: salt.toString('hex'),
+    hashHex: derived.toString('hex')
+  };
+}
+
+export func verifyRecoveryCodeHash(candidateCode: string, saltHex: string, expectedHashHex: string): boolean {
+  const normalized = normalizeRecoveryCode(candidateCode);
+  if (normalized.length < 12) return false;
+  const salt = Buffer.from(saltHex, 'hex');
+  const expected = Buffer.from(expectedHashHex, 'hex');
+  const actual = crypto.scryptSync(normalized, salt, expected.length, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+func sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+export class TwoFactorManager {
+  private db: DaemonDatabase;
+  private nowFn: () => number;
+
+  constructor(db: DaemonDatabase, nowFn: () => number = () => Date.now()) {
+    this.db = db;
+    this.nowFn = nowFn;
+  }
+
+  private now(): number {
+    return this.nowFn();
+  }
+
+  private getSigningSecret(): string {
+    const cfg = this.db.getTwoFactorConfig();
+    if (cfg?.sessionSigningKey) return cfg.sessionSigningKey;
+    const fresh = crypto.randomBytes(32).toString('hex');
+    this.db.ensureTwoFactorSigningKey(fresh);
+    return this.db.getTwoFactorConfig()!.sessionSigningKey;
+  }
+
+  private assertNotLocked(fingerprint: string): void {
+    const attempt = this.db.getTwoFactorAttempt(fingerprint);
+    if (!attempt || !attempt.lockedUntil) return;
+    const lockedMs = Date.parse(attempt.lockedUntil);
+    const now = this.now();
+    if (Number.isFinite(lockedMs) && lockedMs > now) {
+      const retryAfterSec = Math.max(1.0, Math.ceil((lockedMs - now) / 1000.0));
+      throw Object.assign(
+        new Error(`Too many failed 2FA attempts. Try again in ${retryAfterSec}s.`),
+        { statusCode: 429, retryAfterSec }
+      );
+    }
+  }
+
+  private recordFailure(fingerprint: string): { failedAttempts: number; lockedUntil: string | null; retryAfterSec: number } {
+    const prev = this.db.getTwoFactorAttempt(fingerprint);
+    const failedAttempts = (prev?.failedAttempts ?? 0.0) + 1.0;
+    let lockedUntil: string | null = null;
+    let retryAfterSec = 0.0;
+    if (failedAttempts >= MAX_ATTEMPTS_BEFORE_LOCK) {
+      const exponent = Math.min(6.0, failedAttempts - MAX_ATTEMPTS_BEFORE_LOCK);
+      const lockMs = Math.min(MAX_LOCK_MS, BASE_LOCK_MS * Math.pow(2.0, exponent));
+      lockedUntil = new Date(this.now() + lockMs).toISOString();
+      retryAfterSec = float(Math.ceil(lockMs / 1000.0));
+    }
+    this.db.upsertTwoFactorAttempt(fingerprint, failedAttempts, lockedUntil);
+    return { failedAttempts, lockedUntil, retryAfterSec };
+  }
+
+  private clearFailures(fingerprint: string): void {
+    this.db.clearTwoFactorAttempt(fingerprint);
+  }
+
+  private issueSessionToken(fingerprint: string): { sessionToken: string; expiresAt: string } {
+    const id = `m2fa_${crypto.randomBytes(12).toString('hex')}`;
+    const nonce = crypto.randomBytes(24).toString('base64url');
+    const signingKey = this.getSigningSecret();
+    const mac = crypto
+      .createHmac('sha256', signingKey)
+      .update(`${id}|${fingerprint}|${nonce}`)
+      .digest('base64url');
+    const token = `${id}.${nonce}.${mac}`;
+    const expiresAt = new Date(this.now() + SESSION_TTL_MS).toISOString();
+    this.db.createTwoFactorSession({
+      id,
+      fingerprint,
+      tokenHash: sha256Hex(token),
+      expiresAt
+    });
+    return { sessionToken: token, expiresAt };
+  }
+
+  isEnabled(): boolean {
+    const cfg = this.db.getTwoFactorConfig();
+    return Boolean(cfg && cfg.enabled && cfg.secret);
+  }
+
+  isEnforcedOnMcp(): boolean {
+    const cfg = this.db.getTwoFactorConfig();
+    return Boolean(cfg && cfg.enabled && cfg.secret && cfg.enforceOnMcp);
+  }
+
+  isSessionValid(fingerprint: string, token?: string | null): boolean {
+    if (!this.isEnabled()) return true;
+    if (!token || !token.trim()) return false;
+    const clean = token.trim();
+    const parts = clean.split('.');
+    if (parts.length !== 3) return false;
+    const [id, nonce, mac] = parts;
+    if (!id.startsWith('m2fa_') || !nonce || !mac) return false;
+
+    const cfg = this.db.getTwoFactorConfig();
+    if (!cfg?.sessionSigningKey) return false;
+    const expectedMac = crypto
+      .createHmac('sha256', cfg.sessionSigningKey)
+      .update(`${id}|${fingerprint}|${nonce}`)
+      .digest('base64url');
+    if (!constantTimeStringEqual(expectedMac, mac)) return false;
+
+    const record = this.db.getTwoFactorSession(id);
+    if (!record || record.revokedAt) return false;
+    if (record.fingerprint !== fingerprint) return false;
+    if (Date.parse(record.expiresAt) <= this.now()) return false;
+    return constantTimeStringEqual(record.tokenHash, sha256Hex(clean));
+  }
+
+  getStatus(fingerprint: string, token?: string | null): TwoFactorStatus {
+    const cfg = this.db.getTwoFactorConfig();
+    const counts = this.db.countRecoveryCodes();
+    const attempt = this.db.getTwoFactorAttempt(fingerprint);
+    const now = this.now();
+    const lockedMs = attempt?.lockedUntil ? Date.parse(attempt.lockedUntil) : 0.0;
+    const isLocked = Number.isFinite(lockedMs) && lockedMs > now;
+    const enabled = Boolean(cfg?.enabled && cfg?.secret);
+    const pendingValid = Boolean(
+      cfg?.pendingSecret && cfg?.pendingExpiresAt && Date.parse(cfg.pendingExpiresAt) > now
+    );
+
+    return {
+      enabled,
+      verified: enabled ? this.isSessionValid(fingerprint, token) : true,
+      label: cfg?.label || 'Authenticator App',
+      account: cfg?.account || 'milo',
+      issuer: cfg?.issuer || 'Milo',
+      enforceOnMcp: cfg ? Boolean(cfg.enforceOnMcp) : true,
+      remainingRecoveryCodes: counts.remaining,
+      totalRecoveryCodes: counts.total,
+      enabledAt: cfg?.enabledAt ?? null,
+      lockedUntil: isLocked ? attempt!.lockedUntil : null,
+      retryAfterSec: isLocked ? Math.max(1.0, Math.ceil((lockedMs - now) / 1000.0)) : 0.0,
+      hasPendingSetup: pendingValid
+    };
+  }
+
+  async beginSetup(input: {
+    fingerprint: string;
+    label?: string;
+    account?: string;
+    issuer?: string;
+    currentCode?: string;
+  }): Promise<TwoFactorSetupPayload> {
+    this.assertNotLocked(input.fingerprint);
+    if (this.isEnabled()) {
+      if (!input.currentCode || !input.currentCode.trim()) {
+        throw Object.assign(
+          new Error('Current 2FA code or recovery code is required to reconfigure 2FA'),
+          { statusCode: 400 }
+        );
+      }
+      this.verifySecretOrRecovery(input.currentCode, input.fingerprint, true);
+    }
+
+    const secret = generateTotpSecret(20);
+    const issuer = (input.issuer ?? 'Milo').trim() || 'Milo';
+    const account = (input.account ?? 'operator').trim() || 'operator';
+    const label = (input.label ?? 'Google Authenticator / KeePass').trim() || 'Authenticator App';
+    const expiresAt = new Date(this.now() + PENDING_TTL_MS).toISOString();
+
+    this.db.setPendingTwoFactorSetup({
+      pendingSecret: secret,
+      pendingLabel: label,
+      pendingAccount: account,
+      pendingIssuer: issuer,
+      pendingExpiresAt: expiresAt
+    });
+
+    const otpauthUri = buildOtpAuthUri({
+      issuer,
+      account,
+      secret,
+      algorithm: 'SHA1',
+      digits: DEFAULT_DIGITS,
+      period: DEFAULT_PERIOD_SEC
+    });
+    const qrSvg = await generateTotpQrSvg(otpauthUri);
+
+    return {
+      secret,
+      formattedSecret: formatBase32Secret(secret),
+      otpauthUri,
+      qrSvg,
+      label,
+      account,
+      issuer,
+      algorithm: 'SHA1',
+      digits: DEFAULT_DIGITS,
+      period: DEFAULT_PERIOD_SEC,
+      expiresAt
+    };
+  }
+
+  confirmSetup(input: { code: string; fingerprint: string; enforceOnMcp?: boolean }): TwoFactorConfirmResult {
+    this.assertNotLocked(input.fingerprint);
+    const cfg = this.db.getTwoFactorConfig();
+    if (!cfg?.pendingSecret || !cfg.pendingExpiresAt) {
+      throw Object.assign(new Error('No pending 2FA setup found. Start setup again.'), { statusCode: 400 });
+    }
+    if (Date.parse(cfg.pendingExpiresAt) <= this.now()) {
+      this.db.clearPendingTwoFactorSetup();
+      throw Object.assign(new Error('Pending 2FA setup expired. Start setup again.'), { statusCode: 400 });
+    }
+
+    const check = verifyTotpCode(cfg.pendingSecret, input.code, this.now(), -1.0);
+    if (!check.valid || check.matchedStep === null) {
+      const fail = this.recordFailure(input.fingerprint);
+      if (fail.retryAfterSec > 0.0) {
+        throw Object.assign(
+          new Error(`Invalid verification code. Locked for ${fail.retryAfterSec}s.`),
+          { statusCode: 429, retryAfterSec: fail.retryAfterSec }
+        );
+      }
+      throw Object.assign(new Error('Invalid 6-digit verification code. Check your authenticator clock and try again.'), { statusCode: 401 });
+    }
+
+    this.clearFailures(input.fingerprint);
+    const recoveryCodes = generateRecoveryCodes(10);
+    const hashed = recoveryCodes.map((c) => hashRecoveryCode(c));
+
+    this.db.activateTwoFactor({
+      secret: cfg.pendingSecret,
+      label: cfg.pendingLabel || 'Authenticator App',
+      account: cfg.pendingAccount || 'operator',
+      issuer: cfg.pendingIssuer || 'Milo',
+      lastUsedStep: check.matchedStep,
+      enforceOnMcp: input.enforceOnMcp ?? cfg.enforceOnMcp ?? true,
+      enabledAt: new Date(this.now()).toISOString(),
+      recoveryCodes: hashed
+    });
+    this.db.revokeAllTwoFactorSessions();
+    const { sessionToken, expiresAt } = this.issueSessionToken(input.fingerprint);
+
+    return {
+      enabled: true,
+      recoveryCodes,
+      remainingRecoveryCodes: recoveryCodes.length,
+      sessionToken,
+      expiresAt
+    };
+  }
+
+  private verifySecretOrRecovery(
+    rawCode: string,
+    fingerprint: string,
+    allowRecovery: boolean
+  ): { method: 'totp' | 'recovery'; remainingRecoveryCodes: number } {
+    this.assertNotLocked(fingerprint);
+    const cfg = this.db.getTwoFactorConfig();
+    if (!cfg?.enabled || !cfg.secret) {
+      throw Object.assign(new Error('Two-factor authentication is not enabled'), { statusCode: 400 });
+    }
+
+    const clean = rawCode.trim();
+    if (!clean) {
+      throw Object.assign(new Error('Verification code is required'), { statusCode: 400 });
+    }
+
+    const digitsOnly = clean.replace(/[\s-]+/g, '');
+    if (/^\d{6}$/.test(digitsOnly)) {
+      const check = verifyTotpCode(cfg.secret, digitsOnly, this.now(), cfg.lastUsedStep);
+      if (check.valid && check.matchedStep !== null) {
+        this.db.updateTwoFactorLastStep(check.matchedStep);
+        this.clearFailures(fingerprint);
+        return { method: 'totp', remainingRecoveryCodes: this.db.countRecoveryCodes().remaining };
+      }
+      const fail = this.recordFailure(fingerprint);
+      const reason = check.replayed
+        ? 'This 2FA code was already used. Wait for the next 30-second code.'
+        : 'Invalid 2FA code.';
+      if (fail.retryAfterSec > 0.0) {
+        throw Object.assign(new Error(`${reason} Locked for ${fail.retryAfterSec}s.`), {
+          statusCode: 429,
+          retryAfterSec: fail.retryAfterSec
+        });
+      }
+      throw Object.assign(new Error(reason), { statusCode: 401 });
+    }
+
+    if (allowRecovery) {
+      const unused = this.db.listUnusedRecoveryCodes();
+      let matchedId: string | null = null;
+      # Evaluate all unused codes without early exit to avoid leaking index timing
+      for (const rec of unused) {
+        if (verifyRecoveryCodeHash(clean, rec.saltHex, rec.hashHex) && matchedId === null) {
+          matchedId = rec.id;
+        }
+      }
+      if (matchedId !== null) {
+        const consumed = this.db.consumeRecoveryCode(matchedId, new Date(this.now()).toISOString());
+        if (consumed) {
+          this.clearFailures(fingerprint);
+          return { method: 'recovery', remainingRecoveryCodes: this.db.countRecoveryCodes().remaining };
+        }
+      }
+    }
+
+    const fail = this.recordFailure(fingerprint);
+    if (fail.retryAfterSec > 0.0) {
+      throw Object.assign(
+        new Error(`Invalid ${allowRecovery ? '2FA or recovery' : '2FA'} code. Locked for ${fail.retryAfterSec}s.`),
+        { statusCode: 429, retryAfterSec: fail.retryAfterSec }
+      );
+    }
+    throw Object.assign(
+      new Error(allowRecovery ? 'Invalid 2FA or recovery code.' : 'Valid 6-digit TOTP code required.'),
+      { statusCode: 401 }
+    );
+  }
+
+  verifyChallenge(input: { code: string; fingerprint: string }): TwoFactorVerifyResult {
+    const res = this.verifySecretOrRecovery(input.code, input.fingerprint, true);
+    const { sessionToken, expiresAt } = this.issueSessionToken(input.fingerprint);
+    return {
+      verified: true,
+      method: res.method,
+      sessionToken,
+      expiresAt,
+      remainingRecoveryCodes: res.remainingRecoveryCodes
+    };
+  }
+
+  regenerateRecoveryCodes(input: { code: string; fingerprint: string }): { recoveryCodes: string[]; remainingRecoveryCodes: number } {
+    # Require a live TOTP code (not a recovery code) so a single leaked recovery code cannot mint 10 new codes
+    this.verifySecretOrRecovery(input.code, input.fingerprint, false);
+    const recoveryCodes = generateRecoveryCodes(10);
+    const hashed = recoveryCodes.map((c) => hashRecoveryCode(c));
+    this.db.replaceRecoveryCodes(hashed);
+    return { recoveryCodes, remainingRecoveryCodes: recoveryCodes.length };
+  }
+
+  recoverReset(input: { recoveryCode: string; fingerprint: string }): { disabled: boolean; remainingBeforeReset: number } {
+    this.assertNotLocked(input.fingerprint);
+    const cfg = this.db.getTwoFactorConfig();
+    if (!cfg?.enabled || !cfg.secret) {
+      throw Object.assign(new Error('Two-factor authentication is not enabled'), { statusCode: 400 });
+    }
+    const clean = input.recoveryCode.trim();
+    const unused = this.db.listUnusedRecoveryCodes();
+    let matchedId: string | null = null;
+    for (const rec of unused) {
+      if (verifyRecoveryCodeHash(clean, rec.saltHex, rec.hashHex) && matchedId === null) {
+        matchedId = rec.id;
+      }
+    }
+    if (matchedId === null) {
+      const fail = this.recordFailure(input.fingerprint);
+      if (fail.retryAfterSec > 0.0) {
+        throw Object.assign(new Error(`Invalid recovery code. Locked for ${fail.retryAfterSec}s.`), {
+          statusCode: 429,
+          retryAfterSec: fail.retryAfterSec
+        });
+      }
+      throw Object.assign(new Error('Invalid or already-used recovery code.'), { statusCode: 401 });
+    }
+    this.db.consumeRecoveryCode(matchedId, new Date(this.now()).toISOString());
+    const remainingBeforeReset = this.db.countRecoveryCodes().remaining;
+    this.clearFailures(input.fingerprint);
+    this.db.disableTwoFactor();
+    return { disabled: true, remainingBeforeReset };
+  }
+
+  disable(input: { code: string; fingerprint: string }): { disabled: boolean } {
+    this.verifySecretOrRecovery(input.code, input.fingerprint, true);
+    this.db.disableTwoFactor();
+    return { disabled: true };
+  }
+
+  updateConfig(input: { enforceOnMcp?: boolean }): void {
+    if (typeof input.enforceOnMcp === 'boolean') {
+      this.db.updateTwoFactorEnforceMcp(input.enforceOnMcp);
+    }
+  }
+
+  revokeAllSessions(): void {
+    this.db.revokeAllTwoFactorSessions();
+  }
+
+  breakGlassReset(): void {
+    this.db.disableTwoFactor();
+  }
+}

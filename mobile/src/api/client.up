@@ -9,7 +9,7 @@ export interface ProjectRecord {
 
 export interface SessionRecord {
   id: string;
-  projectId: string;
+  projectId: string | null;
   projectName: string;
   projectDirectory: string;
   title: string;
@@ -18,6 +18,53 @@ export interface SessionRecord {
   taskCount: number;
   runningCount: number;
   queuedCount: number;
+}
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  verified: boolean;
+  label: string;
+  account: string;
+  issuer: string;
+  enforceOnMcp: boolean;
+  remainingRecoveryCodes: number;
+  totalRecoveryCodes: number;
+  enabledAt: string | null;
+  lockedUntil: string | null;
+  retryAfterSec: number;
+  hasPendingSetup: boolean;
+}
+
+export interface TwoFactorSetupPayload {
+  secret: string;
+  formattedSecret: string;
+  otpauthUri: string;
+  qrSvg: string;
+  label: string;
+  account: string;
+  issuer: string;
+  algorithm: string;
+  digits: number;
+  period: number;
+  expiresAt: string;
+}
+
+export interface TwoFactorVerifyResponse {
+  verified: boolean;
+  method: 'totp' | 'recovery';
+  sessionToken: string;
+  expiresAt: string;
+  remainingRecoveryCodes: number;
+  twoFactor: TwoFactorStatus;
+}
+
+export interface TwoFactorConfirmResponse {
+  enabled: boolean;
+  recoveryCodes: string[];
+  remainingRecoveryCodes: number;
+  sessionToken: string;
+  expiresAt: string;
+  twoFactor: TwoFactorStatus;
 }
 
 export interface TaskRecord {
@@ -76,10 +123,20 @@ export interface TaskDetail extends TaskRecord {
 
 export interface VaultStatus {
   codexConfigured?: boolean;
+  providerKeysConfigured?: boolean;
+  providerKeyNames?: string[];
   unlocked: boolean;
   unlockedBy: string | null;
   unlockedAt: string | null;
   authorizedClients: number;
+}
+
+export interface ConcurrencySettings {
+  maxConcurrentSessions: number;
+  allowConcurrentCodex: boolean;
+  activeSessions: number;
+  min: number;
+  max: number;
 }
 
 export interface DaemonStatusResponse {
@@ -87,6 +144,9 @@ export interface DaemonStatusResponse {
   startedAt: string;
   client: { cn: string; fingerprint: string };
   vault: VaultStatus;
+  providers?: import('../utils/formatError').AgentProviderInfo[];
+  twoFactor?: TwoFactorStatus;
+  concurrency?: ConcurrencySettings;
   activeTaskId: string | null;
   activeTaskIds?: string[];
   pendingHostActions?: number;
@@ -171,6 +231,80 @@ export interface HostActionRecord {
   resolvedAt: string | null;
 }
 
+export type UsageRange = '24h' | '7d' | '30d' | 'all';
+export type UsageSourceFilter = 'all' | 'api_key' | 'oauth';
+
+export interface UsageBreakdownItem {
+  key: string;
+  label: string;
+  subtitle?: string;
+  provider?: string;
+  authSource?: 'api_key' | 'oauth';
+  projectId?: string | null;
+  projectName?: string;
+  sessionId?: string | null;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  apiKeyCostUsd: number;
+  tokenSharePct: number;
+  costSharePct: number;
+  pricingPer1M?: {
+    inputPer1M: number;
+    outputPer1M: number;
+    cachedInputPer1M: number;
+    tier: string;
+  };
+  lastUsedAt: string;
+}
+
+export interface UsageTotals {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  apiKeyCostUsd: number;
+  apiKeyTokens: number;
+  oauthTokens: number;
+}
+
+export interface UsageSummaryResponse {
+  range: UsageRange;
+  source: UsageSourceFilter;
+  apiKeyConfigured: boolean;
+  codexConfigured: boolean;
+  billingNote: string;
+  totals: UsageTotals;
+  byModel: UsageBreakdownItem[];
+  byProject: UsageBreakdownItem[];
+  bySession: UsageBreakdownItem[];
+  recent: Array<{
+    id: number;
+    taskId: string | null;
+    sessionId: string | null;
+    projectId: string | null;
+    projectName: string;
+    sessionTitle: string;
+    provider: string;
+    authSource: 'api_key' | 'oauth';
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    thoughtTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    createdAt: string;
+  }>;
+}
+
 export type FileKind = 'directory' | 'code' | 'image' | 'audio' | 'video' | 'text' | 'binary';
 
 export interface WorkspaceEntry {
@@ -185,6 +319,30 @@ export interface WorkspaceEntry {
 
 const STORAGE_UNLOCK_KEY = 'agy_unlock_key_v1';
 const STORAGE_SERVER_URL = 'agy_server_url_v1';
+const STORAGE_2FA_TOKEN = 'milo_2fa_token_v1';
+
+export func getStoredTwoFactorToken(): string {
+  try {
+    return sessionStorage.getItem(STORAGE_2FA_TOKEN) ?? localStorage.getItem(STORAGE_2FA_TOKEN) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export func setStoredTwoFactorToken(token: string): void {
+  const clean = token.trim();
+  try {
+    if (clean) {
+      sessionStorage.setItem(STORAGE_2FA_TOKEN, clean);
+      localStorage.setItem(STORAGE_2FA_TOKEN, clean);
+    } else {
+      sessionStorage.removeItem(STORAGE_2FA_TOKEN);
+      localStorage.removeItem(STORAGE_2FA_TOKEN);
+    }
+  } catch {
+    # Ignore storage errors in restricted environments
+  }
+}
 
 export func bootstrapPairFromHash(loc: Location = window.location): string | null {
   if (!loc.hash) return null;
@@ -265,10 +423,12 @@ export func isRetryableClientError(err: unknown): boolean {
 export class DaemonApiClient {
   private baseUrl: string;
   private unlockKey: string;
+  private twoFactorToken: string;
 
-  constructor(opts?: { baseUrl?: string; unlockKey?: string }) {
+  constructor(opts?: { baseUrl?: string; unlockKey?: string; twoFactorToken?: string }) {
     this.baseUrl = (opts?.baseUrl ?? getStoredServerUrl()).replace(/\/+$/, '');
     this.unlockKey = opts?.unlockKey ?? getStoredUnlockKey();
+    this.twoFactorToken = opts?.twoFactorToken ?? getStoredTwoFactorToken();
   }
 
   setUnlockKey(key: string): void {
@@ -278,6 +438,15 @@ export class DaemonApiClient {
 
   getUnlockKey(): string {
     return this.unlockKey;
+  }
+
+  setTwoFactorToken(token: string): void {
+    this.twoFactorToken = token.trim();
+    setStoredTwoFactorToken(this.twoFactorToken);
+  }
+
+  getTwoFactorToken(): string {
+    return this.twoFactorToken;
   }
 
   setBaseUrl(url: string): void {
@@ -298,6 +467,7 @@ export class DaemonApiClient {
     const headers: Record<string, string> = {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
       ...(this.unlockKey ? { 'X-Client-Unlock-Key': this.unlockKey } : {}),
+      ...(this.twoFactorToken ? { 'X-Milo-2FA-Token': this.twoFactorToken } : {}),
       ...((init?.headers as Record<string, string>) ?? {})
     };
     let res: Response;
@@ -322,10 +492,14 @@ export class DaemonApiClient {
     }
     if (!res.ok) {
       const retryable = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
-      throw new ApiRequestError(
+      const err = new ApiRequestError(
         typeof parsed.error === 'string' && parsed.error ? parsed.error : `HTTP ${res.status}`,
         { status: res.status, retryable }
       );
+      throw Object.assign(err, {
+        statusCode: res.status,
+        twoFactorRequired: Boolean(parsed.twoFactorRequired)
+      });
     }
     return parsed as unknown as T;
   }
@@ -342,6 +516,10 @@ export class DaemonApiClient {
 
   getModels(refresh = false): Promise<import('../utils/formatError').ModelCatalog> {
     return this.request('/api/models' + (refresh ? '?refresh=1' : ''));
+  }
+
+  getProviders(): Promise<{ providers: import('../utils/formatError').AgentProviderInfo[] }> {
+    return this.request('/api/providers');
   }
 
   getStatus(): Promise<DaemonStatusResponse> {
@@ -375,10 +553,106 @@ export class DaemonApiClient {
     return this.request('/api/sessions');
   }
 
-  createSession(projectId: string, title?: string): Promise<{ session: SessionRecord }> {
+  createSession(projectId?: string | null, title?: string): Promise<{ session: SessionRecord }> {
     return this.request('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ projectId, title })
+      body: JSON.stringify({ projectId: projectId ?? null, title })
+    });
+  }
+
+  autoSyncProjects(scanDir?: string): Promise<{ scanDir: string; scannedCount: number; added: ProjectRecord[]; existing: ProjectRecord[] }> {
+    return this.request('/api/projects/auto-sync', {
+      method: 'POST',
+      body: JSON.stringify({ scanDir })
+    });
+  }
+
+  addWorkspaceRepo(input: { url: string; targetDir?: string; branch?: string; projectName?: string; autoAddProject?: boolean }): Promise<{
+    ok: true;
+    action: string;
+    url: string;
+    directory: string;
+    project: ProjectRecord | null;
+    projectCreated: boolean;
+  }> {
+    return this.request('/api/repos/add', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+  }
+
+  getTwoFactorStatus(): Promise<{ twoFactor: TwoFactorStatus }> {
+    return this.request('/api/2fa/status');
+  }
+
+  beginTwoFactorSetup(input?: { label?: string; account?: string; currentCode?: string }): Promise<{ setup: TwoFactorSetupPayload }> {
+    return this.request('/api/2fa/setup', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {})
+    });
+  }
+
+  async confirmTwoFactorSetup(code: string, enforceOnMcp = true): Promise<TwoFactorConfirmResponse> {
+    const res = await this.request<TwoFactorConfirmResponse>('/api/2fa/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ code, enforceOnMcp })
+    });
+    if (res.sessionToken) this.setTwoFactorToken(res.sessionToken);
+    return res;
+  }
+
+  async verifyTwoFactor(code: string): Promise<TwoFactorVerifyResponse> {
+    const res = await this.request<TwoFactorVerifyResponse>('/api/2fa/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code })
+    });
+    if (res.sessionToken) this.setTwoFactorToken(res.sessionToken);
+    return res;
+  }
+
+  async recoverTwoFactor(recoveryCode: string): Promise<{ disabled: boolean; twoFactor: TwoFactorStatus }> {
+    const res = await this.request<{ disabled: boolean; twoFactor: TwoFactorStatus }>('/api/2fa/recover', {
+      method: 'POST',
+      body: JSON.stringify({ recoveryCode })
+    });
+    this.setTwoFactorToken('');
+    return res;
+  }
+
+  regenerateRecoveryCodes(code: string): Promise<{ recoveryCodes: string[]; remainingRecoveryCodes: number; twoFactor: TwoFactorStatus }> {
+    return this.request('/api/2fa/recovery-codes/regenerate', {
+      method: 'POST',
+      body: JSON.stringify({ code })
+    });
+  }
+
+  async disableTwoFactor(code: string): Promise<{ disabled: boolean; twoFactor: TwoFactorStatus }> {
+    const res = await this.request<{ disabled: boolean; twoFactor: TwoFactorStatus }>('/api/2fa/disable', {
+      method: 'POST',
+      body: JSON.stringify({ code })
+    });
+    this.setTwoFactorToken('');
+    return res;
+  }
+
+  updateTwoFactorConfig(enforceOnMcp: boolean): Promise<{ twoFactor: TwoFactorStatus }> {
+    return this.request('/api/2fa/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ enforceOnMcp })
+    });
+  }
+
+  getConcurrencySettings(): Promise<{ concurrency: ConcurrencySettings }> {
+    return this.request('/api/settings/concurrency');
+  }
+
+  updateConcurrencySettings(patch: {
+    maxConcurrentSessions?: number;
+    allowConcurrentCodex?: boolean;
+  }): Promise<{ concurrency: ConcurrencySettings }> {
+    return this.request('/api/settings/concurrency', {
+      method: 'PATCH',
+      body: JSON.stringify(patch)
     });
   }
 
@@ -557,6 +831,13 @@ export class DaemonApiClient {
     });
   }
 
+  getUsage(range: UsageRange = '30d', source: UsageSourceFilter = 'all'): Promise<UsageSummaryResponse> {
+    const params = new URLSearchParams();
+    params.set('range', range);
+    params.set('source', source);
+    return this.request(`/api/usage?${params.toString()}`);
+  }
+
   subscribeEvents(handlers: {
     onSnapshot?: (data: {
       projects?: ProjectRecord[];
@@ -565,6 +846,7 @@ export class DaemonApiClient {
       hostActions?: HostActionRecord[];
       jobWatches?: JobWatchSnapshot[];
       vault: VaultStatus;
+      concurrency?: ConcurrencySettings;
       activeTaskId: string | null;
       activeTaskIds?: string[];
     }) => void;
@@ -572,6 +854,7 @@ export class DaemonApiClient {
     onSessionsUpdated?: (data: { projects: ProjectRecord[]; sessions: SessionRecord[] }) => void;
     onHostActionsUpdated?: (data: { actions: HostActionRecord[]; pendingCount: number }) => void;
     onJobWatchesUpdated?: (data: { watches: JobWatchSnapshot[]; activeCount: number }) => void;
+    onSettingsUpdated?: (data: { concurrency?: ConcurrencySettings }) => void;
     onTaskEvent?: (data: { taskId: string; event: TaskEventRecord }) => void;
     onVaultStatus?: (data: VaultStatus) => void;
     onConnectionChange?: (connected: boolean) => void;
@@ -648,6 +931,10 @@ export class DaemonApiClient {
       es.addEventListener('job_watches_updated', (e) => {
         if (disposed || currentEs !== es) return;
         handlers.onJobWatchesUpdated?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('settings_updated', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onSettingsUpdated?.(JSON.parse((e as MessageEvent).data));
       });
       es.addEventListener('task_event', (e) => {
         if (disposed || currentEs !== es) return;

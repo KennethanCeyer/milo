@@ -9,16 +9,20 @@ import type { DaemonDatabase, TaskCheckpoint } from '../db/database.js';
 import { geminiThinking, isCodex } from './models.js';
 import { loadAttachments, saveGeneratedImage, type Attachment } from '../files/attachments.js';
 import { runCodex } from './codex.js';
+import { runAider, runClaudeCode, runGeminiCli, runOpenCode } from './cli-agents.js';
+import { detectModelProvider, getEnvFirst, type AgentProviderId } from './providers.js';
 import { BackgroundJobManager, killProcessGroup } from './jobs.js';
+import { normalizeUsageMetadata, type TokenUsageMetrics } from './usage.js';
 
 export interface StreamChunk {
-  kind: 'thought' | 'text' | 'function_call' | 'image' | 'search_start' | 'search_result' | 'tool_context';
+  kind: 'thought' | 'text' | 'function_call' | 'image' | 'search_start' | 'search_result' | 'tool_context' | 'usage';
   sources?: { title: string; url: string }[];
   text?: string;
   name?: string;
   args?: Record<string, unknown>;
   thoughtSignature?: string;
   rawPart?: Record<string, unknown>;
+  usage?: TokenUsageMetrics;
 }
 
 export interface AgentMessage {
@@ -334,7 +338,7 @@ For long-running work that can run for many minutes, hours, or days (even a full
 - Register an autonomous Sleep-and-Wake watch with schedule_job_watch, picking a sensible nextCheckSeconds (e.g. 60-300s early on, scaling to 15-60m when steady, or 2-6h for multi-day runs), a reasonable stallThresholdSeconds, errorPatterns, and a compact handoffNote.
 - Report the launch and next check time to the user, then END YOUR TURN so the session stays free and context does not bloat.
 - Whenever the daemon watchdog wakes you for a scheduled check-in or an anomaly (process exit, error pattern, or stalled output): inspect the output, report a concise human-readable update to the user, and either (a) adjust nextCheckSeconds and handoffNote via update_job_watch if healthy, (b) diagnose, stop_background_job, fix/restart with start_background_job, and update_job_watch(jobId=newId, incrementRestart=true) if stuck or failing, or (c) call complete_job_watch and deliver a final summary when finished or unrecoverable.
-Never delete or modify live daemon runtime files outside the workspace (such as /var/lib/agy-daemon/mobile-dist, daemon.sqlite, or vault.json).
+Never delete or modify live daemon runtime files outside the workspace (such as mobile-dist, daemon.sqlite, or vault.json).
 Whenever any required step cannot be performed inside the sandbox (GCP IAM/WIF bindings, Cloudflare DNS/SSL, local workstation deploy, hardware setup, external admin dashboards), ALWAYS record it using record_host_action with a stable dedupeKey, clear reason, instructions, and copy-pasteable command; when you verify a previously pending host action is complete, mark it done with update_host_action.
 Whenever you mention or modify a file in your response, format it as a clickable workspace markdown link like [filename.ext](workspace://relative/path/filename.ext) so the mobile app opens it directly in the Explorer Viewer.
 Always give brief progress updates during multi-step work and end every task with a clear final summary of what succeeded, failed, or remains.`;
@@ -730,9 +734,14 @@ export class GeminiModelProvider implements ModelProvider {
       }
     });
 
+    let lastUsage: TokenUsageMetrics | null = null;
     for await (const chunk of stream) {
       if (params.signal.aborted) {
         throw new Error('ABORTED');
+      }
+      const chunkUsage = normalizeUsageMetadata((chunk as { usageMetadata?: unknown }).usageMetadata);
+      if (chunkUsage) {
+        lastUsage = chunkUsage;
       }
       const candidates = chunk.candidates ?? [];
       for (const candidate of candidates) {
@@ -786,6 +795,7 @@ export class GeminiModelProvider implements ModelProvider {
         }
       }
     }
+    if (lastUsage) yield { kind: 'usage', usage: lastUsage };
     if (searched) yield { kind: 'search_result', sources: Array.from(sources, ([url, title]) => ({ title, url })) };
   }
 }
@@ -796,6 +806,7 @@ export interface AgentRunCallbacks {
   onToolCall: (name: string, args: Record<string, unknown>) => void;
   onToolResult: (name: string, result: Record<string, unknown>) => void;
   onFileRef: (filePath: string) => void;
+  onUsage?: (usage: TokenUsageMetrics, meta: { provider: AgentProviderId; authSource: 'api_key' | 'oauth'; model: string }) => void;
   consumePendingSteerings: () => string[];
   onSteeringApplied: (steerings: string[]) => void;
   hasPendingSteerings?: () => boolean;
@@ -819,7 +830,7 @@ export interface ToolExecutionContext {
 }
 
 func buildSafeEnv(workspaceRoot: string): Record<string, string> {
-  const homeDir = process.env.AGY_DATA_DIR ?? workspaceRoot;
+  const homeDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']) ?? workspaceRoot;
   const basePath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
   const localBin = path.join(homeDir, '.local', 'bin');
   const pathParts = basePath.split(path.delimiter).filter(Boolean);
@@ -836,8 +847,9 @@ func buildSafeEnv(workspaceRoot: string): Record<string, string> {
 }
 
 func defaultJobsManager(workspace: WorkspaceManager): BackgroundJobManager {
-  const base = process.env.AGY_DATA_DIR
-    ? path.join(process.env.AGY_DATA_DIR, 'jobs')
+  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+  const base = dataDir
+    ? path.join(dataDir, 'jobs')
     : path.join(os.tmpdir(), 'milo-jobs', path.basename(workspace.rootDir));
   return new BackgroundJobManager(base);
 }
@@ -1325,6 +1337,12 @@ export class AgentRunner {
               args: chunk.args ?? {},
               thoughtSignature: chunk.thoughtSignature
             });
+          } else if (chunk.kind === 'usage' && chunk.usage) {
+            params.callbacks.onUsage?.(chunk.usage, {
+              provider: 'gemini',
+              authSource: 'api_key',
+              model: params.model
+            });
           }
         }
         cleanupTimers();
@@ -1375,6 +1393,7 @@ export class AgentRunner {
     prompt: string;
     apiKey?: string;
     codexAuth?: CodexCredential;
+    providerKeys?: Record<string, string>;
     attachments?: Attachment[];
     model: string;
     thinkingBudget: number;
@@ -1396,11 +1415,25 @@ export class AgentRunner {
     signal: AbortSignal;
     callbacks: AgentRunCallbacks;
   }): Promise<void> {
-    if (isCodex(params.model)) {
+    const provider = detectModelProvider(params.model);
+    if (provider === 'codex') {
       if (!params.codexAuth) throw new Error('Codex is not connected');
       return runCodex(this.workspace, params.codexAuth, params);
     }
+    if (provider === 'claude') {
+      return runClaudeCode(this.workspace, params);
+    }
+    if (provider === 'opencode') {
+      return runOpenCode(this.workspace, params);
+    }
+    if (provider === 'gemini-cli') {
+      return runGeminiCli(this.workspace, params);
+    }
+    if (provider === 'aider') {
+      return runAider(this.workspace, params);
+    }
     if (!params.apiKey) throw new Error('Gemini is not connected');
+    const normalizedModel = params.model.startsWith('gemini:') ? params.model.slice('gemini:'.length) : params.model;
 
     const systemInstruction = params.projectDirectory
       ? `${DEFAULT_SYSTEM_INSTRUCTION}\nActive project directory inside workspace: "${params.projectDirectory}". Focus file listing, reading, editing, and commands within this project directory unless asked otherwise.`
@@ -1518,7 +1551,7 @@ export class AgentRunner {
 
       const { pendingCalls, modelRawParts, turnText, lastAttemptText, partialSavedToHistory } = await this.streamTurnWithRetry({
         apiKey: params.apiKey,
-        model: params.model,
+        model: normalizedModel,
         thinkingBudget: params.thinkingBudget,
         effort: params.effort,
         liveSearch: params.liveSearch,
@@ -1653,7 +1686,7 @@ export class AgentRunner {
         });
         const summary = await this.streamTurnWithRetry({
           apiKey: params.apiKey,
-          model: params.model,
+          model: normalizedModel,
           thinkingBudget: params.thinkingBudget,
           effort: params.effort,
           liveSearch: false,
@@ -1687,7 +1720,7 @@ export class AgentRunner {
       });
       const wrapup = await this.streamTurnWithRetry({
         apiKey: params.apiKey,
-        model: params.model,
+        model: normalizedModel,
         thinkingBudget: params.thinkingBudget,
         effort: params.effort,
         liveSearch: false,

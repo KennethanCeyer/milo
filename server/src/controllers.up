@@ -134,9 +134,15 @@ class MiloApiGroup {
     @apiResponse(status = 403, schema = MiloErrorDto, description = "Unauthorized client certificate")
     func status(c: Context) -> nil { forwardToMiloDaemon(c) }
 
+    ## Agent providers inspection endpoint.
+    @get("/providers")
+    @apiSummary("Inspect all supported AI agent providers and live readiness")
+    @apiResponse(status = 200, description = "List of supported providers and availability")
+    func providers(c: Context) -> nil { forwardToMiloDaemon(c) }
+
     ## Model catalog endpoint.
     @get("/models")
-    @apiSummary("Discover available Gemini and Codex models")
+    @apiSummary("Discover available models across all configured agents")
     @apiParam(name = "refresh", in = "query", type = "string", required = false, example = "1")
     @apiResponse(status = 200, description = "Model catalog response")
     func models(c: Context) -> nil { forwardToMiloDaemon(c) }
@@ -152,6 +158,14 @@ class MiloApiGroup {
     @apiSummary("Recent client audit trail")
     @apiResponse(status = 200, description = "Last 50 audit entries")
     func audit(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Aggregated token usage and estimated API cost endpoint.
+    @get("/usage")
+    @apiSummary("Aggregated token usage and estimated API cost")
+    @apiParam(name = "range", in = "query", type = "string", required = false, example = "30d")
+    @apiParam(name = "source", in = "query", type = "string", required = false, example = "all")
+    @apiResponse(status = 200, description = "Token usage totals, shares, and breakdown by model, project, and session")
+    func usage(c: Context) -> nil { forwardToMiloDaemon(c) }
 
     ## Web Push subscription inspection endpoint.
     @get("/push")
@@ -199,10 +213,82 @@ class MiloProjectRoutes {
     @apiRequestBody(schema = MiloProjectDto, required = true)
     func create(c: Context) -> nil { forwardToMiloDaemon(c) }
 
+    ## Auto-discovers Git repositories and registers them as projects.
+    @post("/auto-sync")
+    @apiSummary("Auto-sync workspace Git repositories into projects")
+    func autoSync(c: Context) -> nil { forwardToMiloDaemon(c) }
+
     ## Deletes a registered project.
     @delete("/:id")
     @apiSummary("Delete a registered project")
     func remove(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/repos` route group for cloning and adding repositories.
+@routeGroup("/repos", parent = MiloApiGroup, tag = "repos")
+class MiloRepoRoutes {
+    ## Clones a repository into the workspace and optionally registers a project.
+    @post("/add")
+    @apiSummary("Clone a Git repository into workspace and auto-register project")
+    func add(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/2fa` route group for optional TOTP two-factor authentication and recovery.
+@routeGroup("/2fa", parent = MiloApiGroup, tag = "security")
+class MiloTwoFactorRoutes {
+    ## Inspects 2FA enrollment, verification, lockout, and recovery code counts.
+    @get("/status")
+    @apiSummary("Inspect optional 2FA status")
+    func status(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Begins 2FA setup and returns otpauth URI + SVG QR code for Google Authenticator or KeePass.
+    @post("/setup")
+    @apiSummary("Start TOTP 2FA enrollment")
+    func setup(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Confirms 2FA setup with a live 6-digit code and emits one-time recovery codes.
+    @post("/confirm")
+    @apiSummary("Confirm TOTP 2FA enrollment and issue recovery codes")
+    func confirm(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Verifies a 6-digit TOTP or single-use recovery code to unlock the 2FA session.
+    @post("/verify")
+    @apiSummary("Verify TOTP or recovery code")
+    func verify(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Consumes a single-use recovery code to reset 2FA safely when authenticator is lost.
+    @post("/recover")
+    @apiSummary("Recover and reset 2FA using a single-use recovery code")
+    func recover(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Regenerates 10 fresh single-use recovery codes after verifying a live TOTP code.
+    @post("/recovery-codes/regenerate")
+    @apiSummary("Regenerate one-time recovery codes")
+    func regenerate(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Disables 2FA after verifying a current TOTP or recovery code.
+    @post("/disable")
+    @apiSummary("Disable optional 2FA")
+    func disable(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Updates optional 2FA policy settings such as MCP enforcement.
+    @patch("/config")
+    @apiSummary("Update 2FA configuration")
+    func updateConfig(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/settings` route group for runtime daemon settings.
+@routeGroup("/settings", parent = MiloApiGroup, tag = "settings")
+class MiloSettingsRoutes {
+    ## Inspects cross-session concurrency limits.
+    @get("/concurrency")
+    @apiSummary("Inspect parallel session concurrency settings")
+    func getConcurrency(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Updates parallel session concurrency limits and immediately dispatches waiting sessions.
+    @patch("/concurrency")
+    @apiSummary("Update parallel session concurrency settings")
+    func updateConcurrency(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/sessions` route group for conversation sessions.

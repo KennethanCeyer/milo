@@ -255,7 +255,7 @@ describe('models and ModelCatalog', () => {
         { model: 'hidden-model', hidden: true }
       ])
     ).toEqual([
-      { id: 'codex:gpt-5-codex', label: 'GPT-5 Codex', efforts: ['high'], defaultEffort: 'high', isDefault: true }
+      { id: 'codex:gpt-5-codex', label: 'GPT-5 Codex', provider: 'codex', efforts: ['high'], defaultEffort: 'high', isDefault: true }
     ]);
 
     let page = 0;
@@ -296,28 +296,34 @@ describe('models and ModelCatalog', () => {
     const busyQueue = { isProcessing: () => true } as unknown as QueueManager;
     const idleQueue = { isProcessing: () => false } as unknown as QueueManager;
 
-    expect(await catalog.read(runtime, busyQueue, fp)).toEqual({ models: [], stale: ['gemini', 'codex'] });
+    expect(await catalog.read(runtime, busyQueue, fp)).toMatchObject({ models: [], stale: ['gemini', 'codex'] });
     expect(() => catalog.read(runtime, idleQueue, fp)).toThrow(/Unlock key required/);
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => ({
-        ok: true,
-        json: async () => ({
-          models: [{ name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] }]
-        })
-      }))
-    );
-    const first = await catalog.read(runtime, idleQueue, fp, clientUnlockKeys.pc);
-    expect(first.models.map((m) => m.id)).toEqual(['gemini-4-neon']);
-    expect(runtime.isUnlocked()).toBe(false);
+    const origPath = process.env.PATH;
+    process.env.PATH = '';
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({
+          ok: true,
+          json: async () => ({
+            models: [{ name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] }]
+          })
+        }))
+      );
+      const first = await catalog.read(runtime, idleQueue, fp, clientUnlockKeys.pc);
+      expect(first.models.map((m) => m.id)).toEqual(['gemini-4-neon']);
+      expect(runtime.isUnlocked()).toBe(false);
 
-    // Cache hit without unlocking
-    const cached = await catalog.read(runtime, idleQueue, fp);
-    expect(cached).toBe(first);
+      // Cache hit without unlocking
+      const cached = await catalog.read(runtime, idleQueue, fp);
+      expect(cached).toBe(first);
 
-    // Busy queue returns cached last
-    expect(await catalog.read(runtime, busyQueue, fp)).toBe(first);
+      // Busy queue returns cached last
+      expect(await catalog.read(runtime, busyQueue, fp)).toBe(first);
+    } finally {
+      process.env.PATH = origPath;
+    }
 
     // Validation
     catalog.validate('codex', 'anything');

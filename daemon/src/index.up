@@ -10,20 +10,24 @@ import { CompletionPush } from './push.js';
 import { QueueManager } from './queue/manager.js';
 import { DaemonServer } from './server.js';
 import { UpliftEdgeProcess, resolveUpliftServerBinary } from './uplift-edge.js';
+import { getEnvFirst } from './agent/providers.js';
 
 async func main(): Promise<void> {
-  const dataDir = process.env.AGY_DATA_DIR ?? '/var/lib/agy-daemon';
-  const vaultPath = process.env.AGY_VAULT_PATH ?? path.join(dataDir, 'vault.json');
-  const dbPath = process.env.AGY_DB_PATH ?? path.join(dataDir, 'daemon.sqlite');
-  const workspaceDir = process.env.AGY_WORKSPACE_DIR ?? path.join(dataDir, 'workspace');
-  const staticDir = process.env.AGY_STATIC_DIR ?? path.join(dataDir, 'mobile-dist');
-  const fallbackStaticDir = process.env.AGY_FALLBACK_STATIC_DIR ?? '/opt/antigravity-remote/mobile-good';
-  const jobsDir = process.env.AGY_JOBS_DIR ?? path.join(dataDir, 'jobs');
-  const host = process.env.AGY_HOST ?? '127.0.0.1';
-  const port = Math.trunc(Number(process.env.AGY_PORT ?? '8443'));
-  const defaultModel = process.env.AGY_DEFAULT_MODEL ?? 'gemini-4-neon';
-  const autoLockOnDrain = process.env.AGY_AUTO_LOCK_ON_DRAIN !== 'false';
-  const maxConcurrentSessions = Number(process.env.AGY_MAX_CONCURRENT_SESSIONS ?? '7');
+  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR'], '/var/lib/agy-daemon')!;
+  const vaultPath = getEnvFirst(['MILO_VAULT_PATH', 'AGY_VAULT_PATH'], path.join(dataDir, 'vault.json'))!;
+  const dbPath = getEnvFirst(['MILO_DB_PATH', 'AGY_DB_PATH'], path.join(dataDir, 'daemon.sqlite'))!;
+  const workspaceDir = getEnvFirst(['MILO_WORKSPACE_DIR', 'AGY_WORKSPACE_DIR'], path.join(dataDir, 'workspace'))!;
+  const staticDir = getEnvFirst(['MILO_STATIC_DIR', 'AGY_STATIC_DIR'], path.join(dataDir, 'mobile-dist'))!;
+  const fallbackStaticDir =
+    getEnvFirst(['MILO_FALLBACK_STATIC_DIR', 'AGY_FALLBACK_STATIC_DIR']) ??
+    (fs.existsSync('/opt/milo/mobile-good') ? '/opt/milo/mobile-good' : '/opt/antigravity-remote/mobile-good');
+  const jobsDir = getEnvFirst(['MILO_JOBS_DIR', 'AGY_JOBS_DIR'], path.join(dataDir, 'jobs'))!;
+  const host = getEnvFirst(['MILO_HOST', 'AGY_HOST'], '127.0.0.1')!;
+  const port = Math.trunc(Number(getEnvFirst(['MILO_PORT', 'AGY_PORT'], '8443')));
+  const defaultModel = getEnvFirst(['MILO_DEFAULT_MODEL', 'AGY_DEFAULT_MODEL'], 'gemini-4-neon')!;
+  const autoLockOnDrain = getEnvFirst(['MILO_AUTO_LOCK_ON_DRAIN', 'AGY_AUTO_LOCK_ON_DRAIN'], 'true') !== 'false';
+  const maxConcurrentSessions = Number(getEnvFirst(['MILO_MAX_CONCURRENT_SESSIONS', 'AGY_MAX_CONCURRENT_SESSIONS'], '7'));
+  const allowConcurrentCodex = getEnvFirst(['MILO_ALLOW_CONCURRENT_CODEX', 'AGY_ALLOW_CONCURRENT_CODEX'], 'true') !== 'false';
 
   const vault = RuntimeKeyVault.fromFile(vaultPath);
   const db = new DaemonDatabase(dbPath);
@@ -45,7 +49,8 @@ async func main(): Promise<void> {
     jobs,
     defaultModel,
     autoLockOnDrain,
-    maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7
+    maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7,
+    allowConcurrentCodex
   });
   const supervisorTickMs = Number(process.env.AGY_SUPERVISOR_TICK_MS ?? '10000');
   const supervisor = new JobSupervisor({
@@ -57,11 +62,11 @@ async func main(): Promise<void> {
   });
   supervisor.start();
 
-  const trustedProxySecret = process.env.AGY_TRUSTED_PROXY_SECRET;
+  const trustedProxySecret = getEnvFirst(['MILO_TRUSTED_PROXY_SECRET', 'AGY_TRUSTED_PROXY_SECRET']);
   let tls: { key: Buffer; cert: Buffer; ca: Buffer } | undefined;
 
   if (!trustedProxySecret) {
-    const certDir = process.env.AGY_CERT_DIR ?? path.join(dataDir, 'certs');
+    const certDir = getEnvFirst(['MILO_CERT_DIR', 'AGY_CERT_DIR'], path.join(dataDir, 'certs'))!;
     tls = {
       key: fs.readFileSync(path.join(certDir, 'server.key')),
       cert: fs.readFileSync(path.join(certDir, 'server.crt')),
@@ -71,7 +76,7 @@ async func main(): Promise<void> {
 
   let push: CompletionPush | undefined;
   try {
-    push = new CompletionPush(db, vault, dataDir, process.env.AGY_VAPID_SUBJECT);
+    push = new CompletionPush(db, vault, dataDir, getEnvFirst(['MILO_VAPID_SUBJECT', 'AGY_VAPID_SUBJECT']));
     queue.on('settled', (taskId, status) => push?.notify(taskId, status));
   } catch { console.warn('Web Push unavailable. Check certificate and VAPID configuration.'); }
 
@@ -92,14 +97,14 @@ async func main(): Promise<void> {
     fallbackStaticDir: resolvedFallbackDir
   });
 
-  const upliftDisabled = process.env.AGY_UPLIFT_DISABLED === 'true';
+  const upliftDisabled = getEnvFirst(['MILO_UPLIFT_DISABLED', 'AGY_UPLIFT_DISABLED']) === 'true';
   const upliftBin = !tls && trustedProxySecret && !upliftDisabled ? resolveUpliftServerBinary() : null;
   let upliftEdge: UpliftEdgeProcess | null = null;
 
   let bound: { host: string; port: number };
   if (upliftBin && trustedProxySecret) {
-    const upstreamPort = Math.trunc(Number(process.env.AGY_UPSTREAM_PORT ?? String(port + 100.0)));
-    const workers = Number(process.env.AGY_WORKERS ?? '2');
+    const upstreamPort = Math.trunc(Number(getEnvFirst(['MILO_UPSTREAM_PORT', 'AGY_UPSTREAM_PORT'], String(port + 100.0))));
+    const workers = Number(getEnvFirst(['MILO_WORKERS', 'AGY_WORKERS'], '2'));
     const backendBound = await server.listen(upstreamPort, '127.0.0.1');
     upliftEdge = new UpliftEdgeProcess();
     const edgeBound = await upliftEdge.start({

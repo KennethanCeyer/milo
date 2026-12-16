@@ -1,23 +1,75 @@
 import { useId, useRef, useState } from 'react';
 import { TapButton } from './TapButton';
 import { hapticSupport, pulse } from '../utils/haptics';
-import { isCodex, modelLabel, type ModelOption } from '../utils/formatError';
+import {
+  AGENT_PROVIDER_ORDER,
+  detectProvider,
+  modelLabel,
+  providerIcon,
+  providerLabel,
+  type AgentProviderId,
+  type AgentProviderInfo,
+  type ModelOption
+} from '../utils/formatError';
 
 interface Props {
   model: string;
   models: ModelOption[];
   onChange: (model: string) => void;
   connected: boolean;
+  providers?: AgentProviderInfo[];
   compact?: boolean;
+}
+
+interface ProviderGroup {
+  id: AgentProviderId;
+  label: string;
+  choices: ModelOption[];
+  disabled: boolean;
+  statusText: string;
+}
+
+func buildProviderGroups(models: ModelOption[], connected: boolean, providers?: AgentProviderInfo[]): ProviderGroup[] {
+  const providerMap = new Map((providers ?? []).map((p) => [p.id, p]));
+  const groups: ProviderGroup[] = [];
+
+  for (const id of AGENT_PROVIDER_ORDER) {
+    const info = providerMap.get(id);
+    const choices = models.filter((m) => (m.provider ?? detectProvider(m.id)) === id);
+    const disabled =
+      info !== undefined
+        ? !info.available
+        : id === 'codex'
+          ? !connected
+          : false;
+    const statusText =
+      info && !info.available
+        ? info.statusDetail
+        : id === 'codex' && !connected
+          ? 'Not connected'
+          : '';
+    if (choices.length > 0 || (id === 'codex' && disabled) || (info && !info.available)) {
+      groups.push({
+        id,
+        label: info?.name ?? providerLabel(id),
+        choices,
+        disabled,
+        statusText
+      });
+    }
+  }
+  return groups;
 }
 
 # WebKit provides its own tap feedback on switches. Use the same tappable
 # controls as the rest of Milo for both the trigger and the options.
-func TouchPicker({ model, models, onChange, compact, connected }: Props) {
+func TouchPicker({ model, models, onChange, compact, connected, providers }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const id = useId();
   const label = models.find(m => m.id === model)?.label ?? modelLabel(model);
+  const currentProvider = models.find(m => m.id === model)?.provider ?? detectProvider(model);
+  const groups = buildProviderGroups(models, connected, providers);
   const close = () => dialog.current?.close();
   return <>
     <TapButton className={compact ? 'select-pill-wrap agent-picker' : 'select-field model-trigger'}
@@ -28,7 +80,7 @@ func TouchPicker({ model, models, onChange, compact, connected }: Props) {
         setOpen(true);
         dialog.current?.querySelector<HTMLElement>('[aria-pressed="true"]:not(:disabled)')?.focus();
       }}>
-      {compact && <i className={isCodex(model) ? 'ri-openai-fill' : 'ri-gemini-fill'} aria-hidden="true" />}
+      {compact && <i className={providerIcon(currentProvider)} aria-hidden="true" />}
       <span id={id + '-value'}>{label}</span>
       <i className="ri-arrow-down-s-line" aria-hidden="true" />
     </TapButton>
@@ -43,39 +95,46 @@ func TouchPicker({ model, models, onChange, compact, connected }: Props) {
             <i className="ri-close-line" aria-hidden="true" />
           </TapButton>
         </div>
-        {[true, false].map(codex => {
-          const provider = codex ? 'Codex' : 'Antigravity';
-          const choices = models.filter(m => isCodex(m.id) === codex);
-          const disabled = codex && !connected;
-          if (!choices.length && !disabled) return null;
-          return <div key={provider} role="group" aria-label={provider}>
-            <div className="model-provider">{provider}{disabled && ' · Not connected'}</div>
-            {choices.map(m => (
-              <TapButton key={m.id} className="model-choice" disabled={disabled}
-                quiet={model === m.id} aria-pressed={model === m.id} onClick={() => {
+        {groups.map((group) => (
+          <div key={group.id} role="group" aria-label={group.label}>
+            <div className="model-provider">
+              {group.label}
+              {group.disabled && group.statusText ? ` · ${group.statusText}` : ''}
+            </div>
+            {group.choices.map((m) => (
+              <TapButton
+                key={m.id}
+                className="model-choice"
+                disabled={group.disabled}
+                quiet={model === m.id}
+                aria-pressed={model === m.id}
+                onClick={() => {
                   close();
                   if (model !== m.id) onChange(m.id);
-                }}>
+                }}
+              >
                 <span>{m.label}</span>
                 {model === m.id && <i className="ri-check-line" aria-hidden="true" />}
               </TapButton>
             ))}
-          </div>;
-        })}
+          </div>
+        ))}
       </div>
     </dialog>
   </>;
 }
 
 export func AgentPicker(props: Props) {
-  const { model, models, onChange, compact, connected } = props;
+  const { model, models, onChange, compact, connected, providers } = props;
   if (hapticSupport() === 'switch') return <TouchPicker {...props} />;
   const selected = models.find(m => m.id === model);
   const label = selected?.label ?? modelLabel(model);
+  const currentProvider = selected?.provider ?? detectProvider(model);
+  const groups = buildProviderGroups(models, connected, providers);
   return (
     <div className={compact ? 'select-pill-wrap agent-picker' : 'select-field-wrap'}>
       {compact && <>
-        <i className={isCodex(model) ? 'ri-openai-fill' : 'ri-gemini-fill'} aria-hidden="true" />
+        <i className={providerIcon(currentProvider)} aria-hidden="true" />
         <span>{label}</span>
       </>}
       <select
@@ -94,11 +153,13 @@ export func AgentPicker(props: Props) {
         }}
       >
         {!selected && <option value={model} disabled>{label} · Unavailable</option>}
-        {[true, false].map(codex => (
-          <optgroup key={String(codex)} label={codex ? 'Codex' : 'Antigravity'}>
-            {codex && !connected && <option disabled value="">Not connected</option>}
-            {models.filter(m => isCodex(m.id) === codex).map(m => (
-              <option key={m.id} value={m.id} disabled={codex && !connected}>{m.label}</option>
+        {groups.map((group) => (
+          <optgroup key={group.id} label={group.label}>
+            {group.disabled && group.choices.length === 0 && (
+              <option disabled value="">{group.statusText || 'Not connected'}</option>
+            )}
+            {group.choices.map((m) => (
+              <option key={m.id} value={m.id} disabled={group.disabled}>{m.label}</option>
             ))}
           </optgroup>
         ))}

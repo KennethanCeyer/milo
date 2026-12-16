@@ -1,8 +1,9 @@
 import { TapButton } from './TapButton';
 import { BottomSheet } from 'wrapup';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { DaemonApiClient, ProjectRecord } from '../api/client';
 import { DirectoryPickerModal } from './DirectoryPickerModal';
+import { CREATE_PROJECT_SENTINEL, NO_PROJECT_SENTINEL } from './SessionsHomeView';
 
 interface NewSessionSheetProps {
   open: boolean;
@@ -10,7 +11,7 @@ interface NewSessionSheetProps {
   projects: ProjectRecord[];
   initialProjectId?: string | null;
   onCreateProject: (name: string, directory: string) => Promise<ProjectRecord>;
-  onCreateSession: (projectId: string, title?: string) => Promise<void>;
+  onCreateSession: (projectId: string | null, title?: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -23,7 +24,7 @@ export func NewSessionSheet({
   onCreateSession,
   onClose
 }: NewSessionSheetProps) {
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(NO_PROJECT_SENTINEL);
   const [sessionTitle, setSessionTitle] = useState('');
   const [creatingProject, setCreatingProject] = useState(false);
   const [projectName, setProjectName] = useState('');
@@ -31,26 +32,54 @@ export func NewSessionSheet({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const optionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
   useEffect(() => {
     if (!open) return;
     setSessionTitle('');
     setProjectName('');
     setProjectDir(null);
-    if (initialProjectId && projects.some((p) => p.id === initialProjectId)) {
+    if (initialProjectId === CREATE_PROJECT_SENTINEL) {
+      setSelectedProjectId(NO_PROJECT_SENTINEL);
+      setCreatingProject(true);
+    } else if (initialProjectId === NO_PROJECT_SENTINEL) {
+      setSelectedProjectId(NO_PROJECT_SENTINEL);
+      setCreatingProject(false);
+    } else if (initialProjectId && projects.some((p) => p.id === initialProjectId)) {
       setSelectedProjectId(initialProjectId);
       setCreatingProject(false);
-    } else if (projects.length > 0) {
-      setSelectedProjectId(projects[0].id);
-      setCreatingProject(false);
     } else {
-      setSelectedProjectId('');
-      setCreatingProject(true);
+      setSelectedProjectId(NO_PROJECT_SENTINEL);
+      setCreatingProject(false);
     }
     # Initialize selection only when sheet opens (not when projects updates after inline creation)
     # eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialProjectId]);
 
+  useLayoutEffect(() => {
+    if (!open || creatingProject || !selectedProjectId) return;
+    const scrollToSelected = () => {
+      const list = listRef.current;
+      const item = optionRefs.current[selectedProjectId];
+      if (!list || !item) return;
+      const itemTop = item.offsetTop - list.offsetTop;
+      const centeredTop = itemTop - (list.clientHeight - item.clientHeight) / 2.0;
+      list.scrollTop = Math.max(0.0, centeredTop);
+      if (typeof item.scrollIntoView === 'function') {
+        item.scrollIntoView({ block: 'center', behavior: 'auto' });
+      }
+    };
+    scrollToSelected();
+    const raf = window.requestAnimationFrame(scrollToSelected);
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, creatingProject, selectedProjectId, projects.length]);
+
   if (!open) return null;
+
+  const selectedProject = selectedProjectId === NO_PROJECT_SENTINEL
+    ? null
+    : (projects.find((p) => p.id === selectedProjectId) ?? null);
 
   const handleSaveProject = async () => {
     if (!projectName.trim() || projectDir === null) return;
@@ -67,10 +96,10 @@ export func NewSessionSheet({
   };
 
   const handleStartSession = async () => {
-    if (!selectedProjectId) return;
     setSubmitting(true);
     try {
-      await onCreateSession(selectedProjectId, sessionTitle.trim() || undefined);
+      const targetId = selectedProjectId === NO_PROJECT_SENTINEL ? null : (selectedProjectId || null);
+      await onCreateSession(targetId, sessionTitle.trim() || undefined);
       onClose();
     } finally {
       setSubmitting(false);
@@ -117,16 +146,14 @@ export func NewSessionSheet({
                 </TapButton>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: projects.length > 0 ? '1fr 1fr' : '1fr', gap: 'var(--space-2)' }}>
-                {projects.length > 0 && (
-                  <button
-                    type="button"
-                    className="secondary-btn"
-                    onClick={() => setCreatingProject(false)}
-                  >
-                    Back
-                  </button>
-                )}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-2)' }}>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={() => setCreatingProject(false)}
+                >
+                  Back
+                </button>
                 <button
                   type="button"
                   className="primary-btn"
@@ -142,7 +169,7 @@ export func NewSessionSheet({
             <>
               <div className="field-group">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span className="field-label">Project</span>
+                  <span className="field-label">Scope / Project</span>
                   <TapButton
                     type="button"
                     className="inline-text-btn"
@@ -154,27 +181,70 @@ export func NewSessionSheet({
                   </TapButton>
                 </div>
 
-                <div className="project-option-list">
-                  {projects.map((proj) => (
+                <div
+                  ref={listRef}
+                  className="project-option-list"
+                  data-testid="project-option-list"
+                >
+                  <div
+                    ref={(el) => { optionRefs.current[NO_PROJECT_SENTINEL] = el; }}
+                    className="project-option-item"
+                  >
                     <TapButton
-                      key={proj.id}
                       type="button"
-                      className={`project-option ${selectedProjectId === proj.id ? 'selected' : ''}`}
-                      data-testid={`select-project-${proj.id}`}
-                      quiet={selectedProjectId === proj.id}
-                      aria-pressed={selectedProjectId === proj.id}
-                      onClick={() => setSelectedProjectId(proj.id)}
+                      className={`project-option ${selectedProjectId === NO_PROJECT_SENTINEL ? 'selected' : ''}`}
+                      data-testid="select-project-none"
+                      quiet={selectedProjectId === NO_PROJECT_SENTINEL}
+                      aria-pressed={selectedProjectId === NO_PROJECT_SENTINEL}
+                      onClick={() => setSelectedProjectId(NO_PROJECT_SENTINEL)}
                     >
-                      <i className="ri-folder-3-line" aria-hidden="true" />
+                      <i className="ri-chat-3-line" aria-hidden="true" />
                       <div className="project-option-text">
-                        <span className="project-option-name">{proj.name}</span>
-                        <span className="mono project-option-dir">/{proj.directory}</span>
+                        <span className="project-option-name">General (No Project)</span>
+                        <span className="mono project-option-dir">Workspace root · Free chat</span>
                       </div>
-                      {selectedProjectId === proj.id && (
-                        <i className="ri-check-line" aria-hidden="true" />
+                      {selectedProjectId === NO_PROJECT_SENTINEL && (
+                        <span className="project-selected-indicator">
+                          <i className="ri-check-line" aria-hidden="true" />
+                        </span>
                       )}
                     </TapButton>
+                  </div>
+
+                  {projects.map((proj) => (
+                    <div
+                      key={proj.id}
+                      ref={(el) => { optionRefs.current[proj.id] = el; }}
+                      className="project-option-item"
+                    >
+                      <TapButton
+                        type="button"
+                        className={`project-option ${selectedProjectId === proj.id ? 'selected' : ''}`}
+                        data-testid={`select-project-${proj.id}`}
+                        quiet={selectedProjectId === proj.id}
+                        aria-pressed={selectedProjectId === proj.id}
+                        onClick={() => setSelectedProjectId(proj.id)}
+                      >
+                        <i className="ri-folder-3-line" aria-hidden="true" />
+                        <div className="project-option-text">
+                          <span className="project-option-name">{proj.name}</span>
+                          <span className="mono project-option-dir">/{proj.directory}</span>
+                        </div>
+                        {selectedProjectId === proj.id && (
+                          <span className="project-selected-indicator">
+                            <i className="ri-check-line" aria-hidden="true" />
+                          </span>
+                        )}
+                      </TapButton>
+                    </div>
                   ))}
+                </div>
+
+                <div className="project-selected-summary" data-testid="selected-project-summary">
+                  <i className={selectedProject ? 'ri-folder-3-line' : 'ri-chat-3-line'} aria-hidden="true" />
+                  <span className="mono">
+                    {selectedProject ? `Selected: ${selectedProject.name} (/${selectedProject.directory})` : 'Selected: General (No Project)'}
+                  </span>
                 </div>
               </div>
 
@@ -195,10 +265,10 @@ export func NewSessionSheet({
                 type="button"
                 className="primary-btn"
                 data-testid="start-session-btn"
-                disabled={!selectedProjectId || submitting}
+                disabled={submitting}
                 onClick={() => void handleStartSession()}
               >
-                Start Session
+                {selectedProject ? 'Start Session' : 'Start General Chat'}
               </TapButton>
             </>
           )}

@@ -40,18 +40,18 @@ export interface ParsedAppInfo {
 }
 
 export function resolveSteamConfig(): SteamConfig {
-  const dataDir = process.env.AGY_DATA_DIR ?? '/var/lib/agy-daemon';
+  const dataDir = process.env.MILO_DATA_DIR ?? process.env.AGY_DATA_DIR ?? '/var/lib/agy-daemon';
   const steamDir = path.join(dataDir, 'steam');
   return {
-    sdkRoot: process.env.AGY_STEAM_SDK_ROOT ?? path.join(steamDir, 'sdk'),
-    steamHome: process.env.AGY_STEAM_HOME ?? path.join(steamDir, 'steam-home'),
-    baseCacheRoot: process.env.AGY_STEAM_BASE_CACHE ?? path.join(steamDir, 'base-cache'),
-    defaultAppId: process.env.AGY_STEAM_APP_ID ?? '',
-    defaultAccount: process.env.AGY_STEAM_ACCOUNT ?? '',
-    defaultRepo: process.env.AGY_STEAM_REPO ?? '',
-    defaultAppSlug: process.env.AGY_STEAM_APP_SLUG ?? 'app',
-    defaultPackerBin: process.env.AGY_STEAM_PACKER_BIN ?? 'packer',
-    defaultWorkflow: process.env.AGY_STEAM_WORKFLOW ?? 'steam-distribution.yml',
+    sdkRoot: process.env.MILO_STEAM_SDK_ROOT ?? process.env.AGY_STEAM_SDK_ROOT ?? path.join(steamDir, 'sdk'),
+    steamHome: process.env.MILO_STEAM_HOME ?? process.env.AGY_STEAM_HOME ?? path.join(steamDir, 'steam-home'),
+    baseCacheRoot: process.env.MILO_STEAM_BASE_CACHE ?? process.env.AGY_STEAM_BASE_CACHE ?? path.join(steamDir, 'base-cache'),
+    defaultAppId: process.env.MILO_STEAM_APP_ID ?? process.env.AGY_STEAM_APP_ID ?? '',
+    defaultAccount: process.env.MILO_STEAM_ACCOUNT ?? process.env.AGY_STEAM_ACCOUNT ?? '',
+    defaultRepo: process.env.MILO_STEAM_REPO ?? process.env.AGY_STEAM_REPO ?? '',
+    defaultAppSlug: process.env.MILO_STEAM_APP_SLUG ?? process.env.AGY_STEAM_APP_SLUG ?? 'app',
+    defaultPackerBin: process.env.MILO_STEAM_PACKER_BIN ?? process.env.AGY_STEAM_PACKER_BIN ?? 'packer',
+    defaultWorkflow: process.env.MILO_STEAM_WORKFLOW ?? process.env.AGY_STEAM_WORKFLOW ?? 'steam-distribution.yml',
     ghConfigDir: process.env.GH_CONFIG_DIR ?? path.join(dataDir, '.config', 'gh')
   };
 }

@@ -1,8 +1,37 @@
 import { formatErrorMessage as formatWrapupError } from 'wrapup';
 
+export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'gemini-cli' | 'aider';
+
+export const AGENT_PROVIDER_ORDER: AgentProviderId[] = [
+  'codex',
+  'gemini',
+  'claude',
+  'opencode',
+  'gemini-cli',
+  'aider'
+];
+
+export interface AgentProviderInfo {
+  id: AgentProviderId;
+  name: string;
+  shortName: string;
+  description: string;
+  icon: string;
+  kind: 'api' | 'cli';
+  modelPrefix: string;
+  defaultModel: string;
+  available: boolean;
+  configured: boolean;
+  binaryFound?: boolean;
+  authSource: 'api_key' | 'oauth' | 'cli';
+  statusDetail: string;
+  installHint?: string;
+}
+
 export interface ModelOption {
   id: string;
   label: string;
+  provider?: AgentProviderId;
   efforts: string[];
   defaultEffort: string;
   isDefault?: boolean;
@@ -11,13 +40,74 @@ export interface ModelOption {
 export interface ModelCatalog {
   models: ModelOption[];
   stale: string[];
+  providers?: AgentProviderInfo[];
 }
 
 export const isCodex = (id: string) => id === 'codex' || id.startsWith('codex:');
+
+export func detectProvider(id: string): AgentProviderId {
+  const m = id.trim();
+  if (m === 'codex' || m.startsWith('codex:')) return 'codex';
+  if (m === 'claude' || m.startsWith('claude:')) return 'claude';
+  if (m === 'opencode' || m.startsWith('opencode:')) return 'opencode';
+  if (m === 'gemini-cli' || m.startsWith('gemini-cli:')) return 'gemini-cli';
+  if (m === 'aider' || m.startsWith('aider:')) return 'aider';
+  return 'gemini';
+}
+
+export func providerLabel(provider: string): string {
+  switch (provider) {
+    case 'gemini':
+      return 'Gemini';
+    case 'codex':
+      return 'Codex';
+    case 'claude':
+      return 'Claude Code';
+    case 'opencode':
+      return 'OpenCode';
+    case 'gemini-cli':
+      return 'Gemini CLI';
+    case 'aider':
+      return 'Aider';
+    default:
+      return provider.charAt(0).toUpperCase() + provider.slice(1);
+  }
+}
+
+export func providerIcon(provider: AgentProviderId): string {
+  switch (provider) {
+    case 'codex':
+      return 'ri-openai-fill';
+    case 'claude':
+      return 'ri-claude-fill';
+    case 'opencode':
+      return 'ri-code-box-line';
+    case 'gemini-cli':
+      return 'ri-terminal-box-line';
+    case 'aider':
+      return 'ri-git-branch-line';
+    default:
+      return 'ri-gemini-fill';
+  }
+}
+
 export func modelLabel(id: string) {
   if (id === 'codex') return 'Codex';
-  return id.replace(/^codex:/, '').replace(/^gpt-/, 'GPT-').replace(/^gemini-/, '')
-    .replace(/([a-z0-9])-/g, '$1 ').replace(/\b[a-z]/g, c => c.toUpperCase());
+  if (id === 'claude') return 'Claude Code';
+  if (id === 'opencode') return 'OpenCode';
+  if (id === 'gemini-cli') return 'Gemini CLI';
+  if (id === 'aider') return 'Aider';
+  const stripped = id.replace(/^(codex|claude|opencode|gemini-cli|aider|gemini):/, '');
+  return stripped
+    .split('/')
+    .map((segment) =>
+      segment
+        .replace(/^gpt-/, 'GPT-')
+        .replace(/^gemini-/, '')
+        .replace(/([a-z0-9])-/g, '$1 ')
+        .replace(/\b[a-z]/g, (c) => c.toUpperCase())
+    )
+    .join(' / ');
 }
 
 export func effortLabel(id: string) {

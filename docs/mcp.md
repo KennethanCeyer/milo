@@ -215,6 +215,55 @@ Most desktop MCP clients communicate over newline-delimited JSON-RPC on `stdin`/
 | `AGY_CLIENT_CERT` | Path to the PC client certificate (`pc-mcp.crt`). |
 | `AGY_CLIENT_KEY` | Path to the PC client private key (`pc-mcp.key`). |
 | `AGY_UNLOCK_KEY_FILE` | Path to the PC's certificate-bound unlock key (`pc-mcp.unlock`). |
+| `AGY_2FA_TOKEN` | *(Optional)* Verified 2FA session token forwarded as `X-Milo-2FA-Token` when 2FA is enabled with MCP enforcement. |
+| `AGY_2FA_CODE` | *(Optional)* Single-use 6-digit TOTP or recovery code forwarded as `X-Milo-2FA-Code`. |
+
+## Repository & Project Automation Tools
+
+In addition to the core queue and workspace file tools, Milo exposes five dedicated MCP tools for cloning Git repositories into the remote workspace, automatically discovering and registering projects, and creating general or project-scoped chat sessions:
+
+![Milo Local MCP Repository and Project Auto-Sync Workflow](./images/guide-08-mcp-repo-project-sync.png)
+
+| Tool | Required Args | Optional Args | Purpose |
+| --- | --- | --- | --- |
+| `workspace_add_repo` | `url` | `targetDir`, `branch`, `depth`, `projectName`, `autoAddProject` (default `true`), `pullIfExists` (default `true`) | Clone a Git repo (`https://`, `ssh://`, `git@`, or GitHub `owner/repo` shorthand) safely inside the workspace (default `repos/<name>`), update if already cloned, and automatically register it as a Milo project. |
+| `project_auto_sync` | none | `scanDir` (default `repos`), `maxDepth` (1-4, default `2`), `includeNonGit` (default `false`) | Scan workspace directories for Git repositories and automatically register every unregistered repository as a Milo project, broadcasting real-time `sessions_updated` SSE updates to mobile clients. |
+| `project_add` | `directory` | `name`, `createIfMissing` (default `false`) | Idempotently register a workspace directory as a Milo project (deriving `name` from the leaf folder if omitted). |
+| `project_list` | none | none | Return all currently registered Milo projects and their workspace directories. |
+| `session_create` | none | `projectId`, `projectDirectory`, `title` | Create a new chat session bound to a project, auto-resolved from `projectDirectory`, or as a top-level **General (No Project)** session when omitted. |
+
+### Example: Clone a Repository & Auto-Add All Projects
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "method": "tools/call",
+  "params": {
+    "name": "workspace_add_repo",
+    "arguments": {
+      "url": "KennethanCeyer/upcom",
+      "depth": 1,
+      "autoAddProject": true
+    }
+  }
+}
+```
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "method": "tools/call",
+  "params": {
+    "name": "project_auto_sync",
+    "arguments": {
+      "scanDir": "repos",
+      "maxDepth": 2
+    }
+  }
+}
+```
 
 ### Client Registration Example
 

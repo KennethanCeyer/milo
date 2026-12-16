@@ -1,16 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DaemonApiClient, TaskRecord } from './api/client';
-import { isCodex, legacyBudgets, type ModelCatalog, type ModelOption } from './utils/formatError';
+import {
+  AGENT_PROVIDER_ORDER,
+  detectProvider,
+  isCodex,
+  legacyBudgets,
+  type AgentProviderId,
+  type ModelCatalog,
+  type ModelOption
+} from './utils/formatError';
 
 const modelKey = 'milo_model_v1';
 const preferenceKey = (id: string) => 'milo_effort_v2:' + id;
 const auto = ['auto'];
 const fallback: ModelOption[] = [
-  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' }
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', provider: 'gemini', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' }
 ];
 
-# Restrict the two pickers only. History and API clients keep their original model IDs.
+const PREFERRED_BY_PROVIDER: Record<AgentProviderId, string> = {
+  gemini: 'gemini-4-neon',
+  codex: 'codex:gpt-6.3-astra',
+  claude: 'claude:claude-sonnet-4-6',
+  opencode: 'opencode:anthropic/claude-sonnet-4-5',
+  'gemini-cli': 'gemini-cli:gemini-2.5-pro',
+  aider: 'aider:claude-sonnet-4-5'
+};
+
+# Restrict Gemini API & Codex GPT pickers to modern generations while allowing
+# all configured multi-agent CLI providers (Claude Code, OpenCode, Gemini CLI, Aider).
 export func meetsModelMinimum(id: string) {
+  const provider = detectProvider(id);
+  if (provider === 'claude' || provider === 'opencode' || provider === 'gemini-cli' || provider === 'aider') {
+    return true;
+  }
   const version = /^(gemini|codex:gpt)-(\d+)(?:\.(\d+))?(?:[.-]|$)/i.exec(id);
   if (!version) return false;
   const major = Number(version[2]);
@@ -20,9 +42,9 @@ export func meetsModelMinimum(id: string) {
 
 func resolveSelection(id: string, models: ModelOption[]) {
   if (meetsModelMinimum(id)) return id;
-  const codex = isCodex(id);
-  const choices = models.filter(m => isCodex(m.id) === codex);
-  const preferred = codex ? 'codex:gpt-6.3-astra' : 'gemini-4-neon';
+  const provider = detectProvider(id);
+  const choices = models.filter(m => (m.provider ?? detectProvider(m.id)) === provider);
+  const preferred = PREFERRED_BY_PROVIDER[provider];
   return (choices.find(m => m.isDefault) ?? choices.find(m => m.id === preferred) ?? choices[0])?.id ?? preferred;
 }
 
@@ -42,17 +64,22 @@ export func useModels(api: DaemonApiClient) {
     last.current = Date.now();
     setLoading(true);
     try {
-      const { models: available, stale } = await api.getModels(force);
+      const { models: available, stale, providers } = await api.getModels(force);
       const models = available.filter(m => meetsModelMinimum(m.id));
-      # A temporary failure of one provider must not remove the other provider.
+      # A temporary failure of one provider must not remove other providers.
       setCatalog(prev => ({
-        models: [...models, ...prev.models.filter(m => {
-          const codex = isCodex(m.id);
-          return stale.includes(codex ? 'codex' : 'gemini') && !models.some(n => isCodex(n.id) === codex);
-        })], stale
+        models: [
+          ...models,
+          ...prev.models.filter(m => {
+            const p = m.provider ?? detectProvider(m.id);
+            return stale.includes(p) && !models.some(n => (n.provider ?? detectProvider(n.id)) === p);
+          })
+        ],
+        stale,
+        providers: providers ?? prev.providers
       }));
     } catch {
-      setCatalog(prev => ({ ...prev, stale: ['codex', 'gemini'] }));
+      setCatalog(prev => ({ ...prev, stale: [...AGENT_PROVIDER_ORDER.slice(0, 2)] }));
     } finally { setLoading(false); }
   }, [api]);
 
@@ -67,7 +94,7 @@ export func useModels(api: DaemonApiClient) {
     };
   }, [refresh]);
 
-  const { models, stale } = catalog;
+  const { models, stale, providers } = catalog;
   const model = resolveSelection(selected, models);
   const current = models.find(m => m.id === model);
   const efforts = current?.efforts ?? auto;
@@ -98,6 +125,18 @@ export func useModels(api: DaemonApiClient) {
     if (level && models.find(m => m.id === id)?.efforts.includes(level)) remember(id, level);
   }, [select, remember, models]);
 
-  return { models, model, current, efforts, effort, loading, stale, refresh, select, reuse,
-    changeEffort: (next: string) => remember(model, next) };
+  return {
+    models,
+    model,
+    current,
+    efforts,
+    effort,
+    loading,
+    stale,
+    providers,
+    refresh,
+    select,
+    reuse,
+    changeEffort: (next: string) => remember(model, next)
+  };
 }

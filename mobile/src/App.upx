@@ -27,7 +27,9 @@ import { InlineQueueSheet } from './components/InlineQueueSheet';
 import { NewSessionSheet } from './components/NewSessionSheet';
 import { SessionsHomeView } from './components/SessionsHomeView';
 import { SettingsSheet, type ThemePreference } from './components/SettingsSheet';
-import { effortLabel, isCodex, modelLabel, formatErrorMessage } from './utils/formatError';
+import { TwoFactorGate } from './components/TwoFactorGate';
+import { UsageSheet } from './components/UsageSheet';
+import { detectProvider, effortLabel, isCodex, modelLabel, formatErrorMessage } from './utils/formatError';
 import { nativeNotifyCompletion, nativeSetTheme, nativeSyncTasks } from './utils/nativeBridge';
 import { buildClientNotificationSummary } from './utils/notificationSummary';
 import { useModels } from './useModels';
@@ -118,6 +120,7 @@ export func App({ apiClient }: AppProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hostActionsOpen, setHostActionsOpen] = useState(false);
   const [jobWatchesOpen, setJobWatchesOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
   const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionProjectId, setNewSessionProjectId] = useState<string | null>(null);
@@ -219,14 +222,17 @@ export func App({ apiClient }: AppProps) {
   const refreshAll = async () => {
     const revision = queueRevision.current;
     try {
-      const [st, sesRes, q, ha, jw] = await Promise.all([
-        api.getStatus(),
+      const st = await api.getStatus();
+      setStatus(st);
+      if (st.twoFactor?.enabled && !st.twoFactor.verified) {
+        return;
+      }
+      const [sesRes, q, ha, jw] = await Promise.all([
         api.listSessions(),
         api.listQueue(),
         api.listHostActions('all').catch(() => null),
         api.listJobWatches('all').catch(() => null)
       ]);
-      setStatus(st);
       setProjects(sesRes.projects);
       setSessions(sesRes.sessions);
       if (ha) setHostActions(ha.actions);
@@ -250,7 +256,13 @@ export func App({ apiClient }: AppProps) {
         if (snap.hostActions) setHostActions(snap.hostActions);
         if (snap.jobWatches) setJobWatches(snap.jobWatches);
         setTasks(snap.tasks);
-        setStatus((prev) => (prev ? { ...prev, vault: snap.vault, activeTaskId: snap.activeTaskId, activeTaskIds: snap.activeTaskIds } : prev));
+        setStatus((prev) => (prev ? {
+          ...prev,
+          vault: snap.vault,
+          concurrency: snap.concurrency ?? prev.concurrency,
+          activeTaskId: snap.activeTaskId,
+          activeTaskIds: snap.activeTaskIds
+        } : prev));
         reconcile();
       },
       onSessionsUpdated: ({ projects: nextProjects, sessions: nextSessions }) => {
@@ -262,6 +274,11 @@ export func App({ apiClient }: AppProps) {
       },
       onJobWatchesUpdated: ({ watches: nextWatches }) => {
         setJobWatches(nextWatches);
+      },
+      onSettingsUpdated: ({ concurrency: nextConcurrency }) => {
+        if (nextConcurrency) {
+          setStatus((prev) => (prev ? { ...prev, concurrency: nextConcurrency } : prev));
+        }
       },
       onQueueUpdated: ({ tasks: nextTasks }) => {
         queueRevision.current++;
@@ -310,6 +327,7 @@ export func App({ apiClient }: AppProps) {
       setSettingsOpen(false);
       setHostActionsOpen(false);
       setJobWatchesOpen(false);
+      setUsageOpen(false);
       setQueueSheetOpen(false);
       setNewSessionOpen(false);
       setActiveSessionId(sessionId);
@@ -468,8 +486,24 @@ export func App({ apiClient }: AppProps) {
     setNewSessionOpen(true);
   };
 
+  const handleQuickGeneralSession = async () => {
+    const res = await api.createSession(null);
+    setSessions((prev) => [res.session, ...prev.filter((s) => s.id !== res.session.id)]);
+    setActiveSessionId(res.session.id);
+    setTab('sessions');
+  };
+
+  const twoFactorBlocked = Boolean(status?.twoFactor?.enabled && !status.twoFactor.verified);
+
   const inSessionView = tab === 'sessions' && activeSession !== null;
-  const modelUnavailable = !steerMode && (!current || (isCodex(model) && !status?.vault.codexConfigured));
+  const activeProviders = status?.providers ?? selection.providers;
+  const activeModelProvider = current?.provider ?? detectProvider(model);
+  const activeProviderInfo = activeProviders?.find((p) => p.id === activeModelProvider);
+  const providerUnavailable =
+    activeProviderInfo !== undefined
+      ? !activeProviderInfo.available
+      : isCodex(model) && !status?.vault.codexConfigured;
+  const modelUnavailable = !steerMode && (!current || providerUnavailable);
   const jumpToLatest = () => {
     followLatest.current = true;
     setShowJump(false);
@@ -644,6 +678,29 @@ export func App({ apiClient }: AppProps) {
     inputRef.current?.focus();
   }, [activeSessionId, composerText, showToast, reuse]);
 
+  if (twoFactorBlocked && status?.twoFactor) {
+    return (
+      <div className="app-shell">
+        <TwoFactorGate
+          api={api}
+          twoFactor={status.twoFactor}
+          onVerified={(next) => {
+            setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev));
+            void refreshAll();
+            showToast('Two-factor authentication verified');
+          }}
+          onRecovered={(next) => {
+            setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev));
+            void refreshAll();
+            setSettingsOpen(true);
+            showToast('2FA reset with recovery code. Re-enroll in Settings.');
+          }}
+        />
+        <Toast message={toast ?? undefined} visible={Boolean(toast)} testId="toast" />
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <header className="top-bar">
@@ -664,7 +721,9 @@ export func App({ apiClient }: AppProps) {
               <div className="top-session-info">
                 <span className="brand-title">{activeSession.title}</span>
                 <span className="mono top-session-sub">
-                  {activeSession.projectName} · /{activeSession.projectDirectory}
+                  {activeSession.projectId
+                    ? `${activeSession.projectName} · /${activeSession.projectDirectory}`
+                    : 'General · No project'}
                 </span>
               </div>
             </>
@@ -723,6 +782,15 @@ export func App({ apiClient }: AppProps) {
           </TapButton>
           <TapButton
             type="button"
+            className="icon-btn"
+            aria-label="Token usage and cost"
+            data-testid="usage-btn"
+            onClick={() => setUsageOpen(true)}
+          >
+            <i className="ri-pie-chart-2-line" aria-hidden="true" />
+          </TapButton>
+          <TapButton
+            type="button"
             className={hostActions.some((a) => a.status === 'pending') ? 'action-pill accent' : 'icon-btn'}
             aria-label="External host actions"
             data-testid="host-actions-btn"
@@ -765,6 +833,7 @@ export func App({ apiClient }: AppProps) {
               setActiveSessionId(id);
             }}
             onNewSession={openNewSessionSheet}
+            onQuickGeneralSession={handleQuickGeneralSession}
             onDeleteSession={async (id) => {
               await api.deleteSession(id);
               setSessions((prev) => prev.filter((s) => s.id !== id));
@@ -784,11 +853,11 @@ export func App({ apiClient }: AppProps) {
           <div className="agent-stream" data-testid="agent-stream">
             {orderedTurns.length === 0 ? (
               <EmptyState
-                icon="ri-folder-3-line"
-                title={activeSession.projectName}
-                subtitle={'/' + activeSession.projectDirectory}
+                icon={activeSession.projectId ? 'ri-folder-3-line' : 'ri-chat-3-line'}
+                title={activeSession.projectId ? activeSession.projectName : 'General Chat'}
+                subtitle={activeSession.projectId ? '/' + activeSession.projectDirectory : 'Workspace root · No project'}
                 subtitleMono={true}
-                starters={[
+                starters={activeSession.projectId ? [
                   {
                     id: 'explain',
                     label: 'Explain this project',
@@ -809,6 +878,28 @@ export func App({ apiClient }: AppProps) {
                     icon: 'ri-terminal-box-line',
                     disabled: !!composerText,
                     onClick: () => { setComposerText('Find and run tests'); inputRef.current?.focus(); }
+                  }
+                ] : [
+                  {
+                    id: 'workspace',
+                    label: 'Summarize workspace repos',
+                    icon: 'ri-folder-3-line',
+                    disabled: !!composerText,
+                    onClick: () => { setComposerText('Summarize workspace repos'); inputRef.current?.focus(); }
+                  },
+                  {
+                    id: 'status',
+                    label: 'Check git status across repos',
+                    icon: 'ri-git-branch-line',
+                    disabled: !!composerText,
+                    onClick: () => { setComposerText('Check git status across repos'); inputRef.current?.focus(); }
+                  },
+                  {
+                    id: 'quick',
+                    label: 'Help me brainstorm an architecture',
+                    icon: 'ri-sparkling-line',
+                    disabled: !!composerText,
+                    onClick: () => { setComposerText('Help me brainstorm an architecture'); inputRef.current?.focus(); }
                   }
                 ]}
               />
@@ -966,7 +1057,14 @@ export func App({ apiClient }: AppProps) {
                     <>
                       <button className="attach-button" type="button" aria-label="Attach files" disabled={sending}
                         onClick={() => picker.current?.click()}><i className="ri-attachment-2" /></button>
-                      <AgentPicker compact models={models} model={model} connected={!!status?.vault.codexConfigured} onChange={changeModel} />
+                      <AgentPicker
+                        compact
+                        models={models}
+                        model={model}
+                        connected={!!status?.vault.codexConfigured}
+                        providers={activeProviders}
+                        onChange={changeModel}
+                      />
                       <TapButton
                         type="button"
                         className={`effort-trigger-pill ${effortTrayOpen ? 'open' : ''}`}
@@ -1098,6 +1196,23 @@ export func App({ apiClient }: AppProps) {
         }}
         onChangeModel={changeModel}
         onChangeTheme={changeTheme}
+        onTwoFactorChange={(next) => {
+          setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev));
+        }}
+        onConcurrencyChange={(next) => {
+          setStatus((prev) => (prev ? { ...prev, concurrency: next } : prev));
+        }}
+        onOpenUsage={() => {
+          setSettingsOpen(false);
+          setUsageOpen(true);
+        }}
+        onToast={showToast}
+      />
+
+      <UsageSheet
+        open={usageOpen}
+        onClose={() => setUsageOpen(false)}
+        api={api}
       />
 
       <HostActionsSheet

@@ -5,7 +5,7 @@ export const VAULT_SCENARIOS = [
     {
         id: "valid",
         label: "Valid Offline-CA Cert",
-        summary: "Standard Antigravity Gemini task submission using a workstation certificate signed by the offline private Root CA.",
+        summary: "Standard Gemini API task submission using a workstation certificate signed by the offline private Root CA.",
         haltedAt: -1,
         stages: [
             {
@@ -331,7 +331,7 @@ func sessionKey(dek: Buffer): Buffer {
                 title: "Sandboxed Codex CLI 0.177.4 Thread & Git Permissions",
                 status: "STREAMING",
                 denied: false,
-                description: "Each request executes in an ephemeral Codex app-server thread scoped to the active project directory with the same 8 prior completed session turns as Antigravity. Regular Git checkouts allow local index/ref writes while keeping .git/config and .git/hooks read-only; HTTPS github.com origins allow proxy access to github.com only.",
+                description: "Each request executes in an ephemeral Codex app-server thread scoped to the active project directory with the same 8 prior completed session turns shared across all Milo agents. Regular Git checkouts allow local index/ref writes while keeping .git/config and .git/hooks read-only; HTTPS github.com origins allow proxy access to github.com only.",
                 meta: [
                     { label: "Runtime", value: "Codex CLI 0.177.4 app-server" },
                     { label: "Session Context", value: "Shared 8 prior completed turns" },
@@ -378,9 +378,12 @@ func sessionKey(dek: Buffer): Buffer {
 ]
 
 export const MCP_MODELS = [
+    { id: "gemini-4-neon", label: "gemini-4-neon (Gemini)", provider: "Gemini" },
     { id: "codex:gpt-6.3-astra", label: "codex:gpt-6.3-astra (Codex)", provider: "Codex" },
-    { id: "gemini-4-neon", label: "gemini-4-neon (Antigravity)", provider: "Antigravity" },
-    { id: "codex", label: "codex (CLI default)", provider: "Codex" }
+    { id: "claude:claude-sonnet-4-6", label: "claude:claude-sonnet-4-6 (Claude Code)", provider: "Claude Code" },
+    { id: "opencode:anthropic/claude-sonnet-4-5", label: "opencode:anthropic/claude-sonnet-4-5 (OpenCode)", provider: "OpenCode" },
+    { id: "gemini-cli:gemini-2.5-pro", label: "gemini-cli:gemini-2.5-pro (Gemini CLI)", provider: "Gemini CLI" },
+    { id: "aider:claude-sonnet-4-5", label: "aider:claude-sonnet-4-5 (Aider)", provider: "Aider" }
 ]
 
 export const MCP_EFFORTS = ["auto", "low", "medium", "high"]

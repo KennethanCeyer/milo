@@ -1,20 +1,22 @@
 import { MtlsMcpBridge } from './bridge.js';
 
-func requireEnv(name: string): string {
-  const value = process.env[name];
+func requireEnv(primary: string, legacy: string): string {
+  const value = process.env[primary] ?? process.env[legacy];
   if (!value) {
-    console.error(`Missing required environment variable: ${name}`);
+    console.error(`Missing required environment variable: ${primary} (or ${legacy})`);
     process.exit(1);
   }
   return value;
 }
 
 const bridge = new MtlsMcpBridge({
-  serverUrl: requireEnv('AGY_REMOTE_URL'),
-  caCertPath: requireEnv('AGY_CA_CERT'),
-  clientCertPath: requireEnv('AGY_CLIENT_CERT'),
-  clientKeyPath: requireEnv('AGY_CLIENT_KEY'),
-  unlockKeyPath: requireEnv('AGY_UNLOCK_KEY_FILE')
+  serverUrl: requireEnv('MILO_REMOTE_URL', 'AGY_REMOTE_URL'),
+  caCertPath: requireEnv('MILO_CA_CERT', 'AGY_CA_CERT'),
+  clientCertPath: requireEnv('MILO_CLIENT_CERT', 'AGY_CLIENT_CERT'),
+  clientKeyPath: requireEnv('MILO_CLIENT_KEY', 'AGY_CLIENT_KEY'),
+  unlockKeyPath: requireEnv('MILO_UNLOCK_KEY_FILE', 'AGY_UNLOCK_KEY_FILE'),
+  twoFactorToken: process.env.MILO_2FA_TOKEN ?? process.env.AGY_2FA_TOKEN,
+  twoFactorCode: process.env.MILO_2FA_CODE ?? process.env.AGY_2FA_CODE
 });
 
 bridge.attachStdio();

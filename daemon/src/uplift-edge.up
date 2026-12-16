@@ -18,9 +18,11 @@ export interface UpliftEdgeOptions {
 export func resolveUpliftServerBinary(customPath?: string): string | null {
   const candidates = [
     customPath,
+    process.env.MILO_UPLIFT_SERVER_BIN,
     process.env.AGY_UPLIFT_SERVER_BIN,
     path.resolve(process.cwd(), 'server/dist/milo-server'),
     path.resolve(process.cwd(), '../server/dist/milo-server'),
+    '/opt/milo/server/dist/milo-server',
     '/opt/antigravity-remote/server/dist/milo-server'
   ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
 
@@ -64,6 +66,7 @@ export class UpliftEdgeProcess {
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      MILO_RATE_LIMIT_PER_MIN: String(opts.rateLimitPerMinute ?? 300),
       AGY_RATE_LIMIT_PER_MIN: String(opts.rateLimitPerMinute ?? 300)
     };
 

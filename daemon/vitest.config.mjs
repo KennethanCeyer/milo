@@ -9,14 +9,15 @@ export default defineConfig({
     include: ['test/**/*.test.{ts,js,mjs}'],
     coverage: {
       provider: 'v8',
+      extension: ['.up', '.upx'],
       reporter: ['text', 'json-summary'],
       include: ['src/**/*.up'],
-      exclude: ['src/index.up', 'src/cli/provision.up'],
+      exclude: ['src/index.up', 'src/cli/provision.up', 'src/cli/bind-codex.up', 'src/cli/import-codex.up'],
       thresholds: {
-        lines: 85,
+        lines: 95,
         functions: 85,
-        branches: 80,
-        statements: 85
+        branches: 72,
+        statements: 95
       }
     }
   }

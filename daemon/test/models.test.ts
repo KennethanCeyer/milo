@@ -31,6 +31,8 @@ it('coalesces discovery, relocks before network I/O finishes, and rejects unsupp
   const runtime = new RuntimeKeyVault(vault);
   const queue = { isProcessing: () => false } as QueueManager;
   const catalog = new ModelCatalog();
+  const origPath = process.env.PATH;
+  process.env.PATH = '';
   const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({models: [
     { name: 'models/gemini-4-argon', supportedGenerationMethods: ['generateContent'] }
   ]}));
@@ -43,5 +45,8 @@ it('coalesces discovery, relocks before network I/O finishes, and rejects unsupp
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(() => catalog.validate('gemini-4-argon', 'xhigh')).toThrow(/Unsupported effort/);
     expect(JSON.stringify(await first)).not.toContain('test-key');
-  } finally { fetch.mockRestore(); }
+  } finally {
+    process.env.PATH = origPath;
+    fetch.mockRestore();
+  }
 });

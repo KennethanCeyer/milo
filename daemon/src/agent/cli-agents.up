@@ -1,0 +1,857 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
+import { loadAttachments, type Attachment } from '../files/attachments.js';
+import type { WorkspaceManager } from '../files/workspace.js';
+import { killProcessGroup } from './jobs.js';
+import type { ModelOption } from './models.js';
+import {
+  AGENT_PROVIDER_DEFINITIONS,
+  detectBinaryPath,
+  getEnvFirst,
+  isSafeModelSlug,
+  stripProviderPrefix,
+  type AgentProviderId
+} from './providers.js';
+import { extractFileReferences, type AgentRunCallbacks } from './runner.js';
+import { normalizeUsageMetadata, type TokenUsageMetrics } from './usage.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface CliAgentTaskParams {
+  prompt: string;
+  model: string;
+  apiKey?: string;
+  providerKeys?: Record<string, string>;
+  attachments?: Attachment[];
+  thinkingBudget: number;
+  effort?: string;
+  liveSearch?: boolean;
+  projectDirectory?: string;
+  projectName?: string;
+  priorTurns?: Array<{ prompt: string; answer: string }>;
+  timeoutMs?: number;
+  signal: AbortSignal;
+  callbacks: AgentRunCallbacks;
+}
+
+export const DEFAULT_CLAUDE_MODELS: ModelOption[] = [
+  {
+    id: 'claude:claude-opus-4-6',
+    label: 'Claude Opus 4.6',
+    provider: 'claude',
+    efforts: ['low', 'medium', 'high', 'max'],
+    defaultEffort: 'high'
+  },
+  {
+    id: 'claude:claude-sonnet-4-6',
+    label: 'Claude Sonnet 4.6',
+    provider: 'claude',
+    efforts: ['low', 'medium', 'high', 'max'],
+    defaultEffort: 'medium',
+    isDefault: true
+  },
+  {
+    id: 'claude:claude-sonnet-4-5',
+    label: 'Claude Sonnet 4.5',
+    provider: 'claude',
+    efforts: ['low', 'medium', 'high'],
+    defaultEffort: 'medium'
+  },
+  {
+    id: 'claude:claude-haiku-4-5',
+    label: 'Claude Haiku 4.5',
+    provider: 'claude',
+    efforts: ['auto', 'low', 'medium'],
+    defaultEffort: 'auto'
+  }
+];
+
+export const DEFAULT_OPENCODE_MODELS: ModelOption[] = [
+  {
+    id: 'opencode:anthropic/claude-sonnet-4-5',
+    label: 'Anthropic / Claude Sonnet 4.5',
+    provider: 'opencode',
+    efforts: ['auto', 'low', 'medium', 'high'],
+    defaultEffort: 'auto',
+    isDefault: true
+  },
+  {
+    id: 'opencode:openai/gpt-5',
+    label: 'OpenAI / GPT-5',
+    provider: 'opencode',
+    efforts: ['auto', 'low', 'medium', 'high'],
+    defaultEffort: 'auto'
+  },
+  {
+    id: 'opencode:google/gemini-2.5-pro',
+    label: 'Google / Gemini 2.5 Pro',
+    provider: 'opencode',
+    efforts: ['auto', 'low', 'medium', 'high'],
+    defaultEffort: 'auto'
+  },
+  {
+    id: 'opencode:deepseek/deepseek-reasoner',
+    label: 'DeepSeek / Reasoner',
+    provider: 'opencode',
+    efforts: ['auto'],
+    defaultEffort: 'auto'
+  }
+];
+
+export const DEFAULT_GEMINI_CLI_MODELS: ModelOption[] = [
+  {
+    id: 'gemini-cli:gemini-2.5-pro',
+    label: 'Gemini 2.5 Pro (CLI)',
+    provider: 'gemini-cli',
+    efforts: ['auto', 'low', 'medium', 'high'],
+    defaultEffort: 'auto',
+    isDefault: true
+  },
+  {
+    id: 'gemini-cli:gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash (CLI)',
+    provider: 'gemini-cli',
+    efforts: ['auto', 'low', 'medium'],
+    defaultEffort: 'auto'
+  }
+];
+
+export const DEFAULT_AIDER_MODELS: ModelOption[] = [
+  {
+    id: 'aider:claude-sonnet-4-5',
+    label: 'Aider · Claude Sonnet 4.5',
+    provider: 'aider',
+    efforts: ['auto'],
+    defaultEffort: 'auto',
+    isDefault: true
+  },
+  {
+    id: 'aider:gpt-5',
+    label: 'Aider · GPT-5',
+    provider: 'aider',
+    efforts: ['auto'],
+    defaultEffort: 'auto'
+  },
+  {
+    id: 'aider:gemini/gemini-2.5-pro',
+    label: 'Aider · Gemini 2.5 Pro',
+    provider: 'aider',
+    efforts: ['auto'],
+    defaultEffort: 'auto'
+  }
+];
+
+export func formatOpenCodeModelLabel(raw: string): string {
+  const parts = raw.split('/');
+  return parts
+    .map((segment) =>
+      segment
+        .split(/[-_]/)
+        .filter(Boolean)
+        .map((w) => (/^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+        .join(' ')
+    )
+    .join(' / ');
+}
+
+export func parseOpenCodeModelsOutput(stdout: string): ModelOption[] {
+  const seen = new Set<string>();
+  const options: ModelOption[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.includes(' ') || !trimmed.includes('/')) continue;
+    if (!isSafeModelSlug(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    options.push({
+      id: `opencode:${trimmed}`,
+      label: formatOpenCodeModelLabel(trimmed),
+      provider: 'opencode',
+      efforts: ['auto', 'low', 'medium', 'high'],
+      defaultEffort: 'auto',
+      isDefault: options.length === 0
+    });
+  }
+  return options;
+}
+
+export async func listClaudeModels(): Promise<ModelOption[]> {
+  const bin = detectBinaryPath('claude', AGENT_PROVIDER_DEFINITIONS.claude.envBinKeys);
+  if (!bin) return [];
+  return DEFAULT_CLAUDE_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
+}
+
+export async func listOpenCodeModels(): Promise<ModelOption[]> {
+  const bin = detectBinaryPath('opencode', AGENT_PROVIDER_DEFINITIONS.opencode.envBinKeys);
+  if (!bin) return [];
+  try {
+    const { stdout } = await execFileAsync(bin, ['models'], {
+      timeout: 8000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: buildCliEnv()
+    });
+    const parsed = parseOpenCodeModelsOutput(stdout);
+    if (parsed.length > 0) return parsed;
+  } catch {
+    # Fall back to curated defaults if `opencode models` is unavailable or times out.
+  }
+  return DEFAULT_OPENCODE_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
+}
+
+export async func listGeminiCliModels(): Promise<ModelOption[]> {
+  const bin = detectBinaryPath('gemini', AGENT_PROVIDER_DEFINITIONS['gemini-cli'].envBinKeys);
+  if (!bin) return [];
+  return DEFAULT_GEMINI_CLI_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
+}
+
+export async func listAiderModels(): Promise<ModelOption[]> {
+  const bin = detectBinaryPath('aider', AGENT_PROVIDER_DEFINITIONS.aider.envBinKeys);
+  if (!bin) return [];
+  return DEFAULT_AIDER_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
+}
+
+func buildCliEnv(opts?: { apiKey?: string; providerKeys?: Record<string, string> }): Record<string, string> {
+  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+  const homeDir = dataDir ?? process.env.HOME ?? '/tmp';
+  const basePath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const extraBins = [
+    path.join(homeDir, '.local', 'bin'),
+    path.join(homeDir, '.opencode', 'bin')
+  ].filter((d) => fs.existsSync(d) && !basePath.includes(d));
+  const effectivePath = extraBins.length ? `${extraBins.join(path.delimiter)}${path.delimiter}${basePath}` : basePath;
+
+  const env: Record<string, string> = {
+    PATH: effectivePath,
+    HOME: homeDir,
+    LANG: 'C.UTF-8',
+    NO_COLOR: '1',
+    CI: '1'
+  };
+  if (process.env.GH_CONFIG_DIR) env.GH_CONFIG_DIR = process.env.GH_CONFIG_DIR;
+  if (process.env.ANTHROPIC_API_KEY) env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+  if (process.env.OPENAI_API_KEY) env.OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+  if (process.env.OPENROUTER_API_KEY) env.OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+  if (process.env.DEEPSEEK_API_KEY) env.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
+  if (opts?.apiKey) env.GEMINI_API_KEY = opts.apiKey;
+  if (opts?.providerKeys) {
+    if (opts.providerKeys.anthropic) env.ANTHROPIC_API_KEY = opts.providerKeys.anthropic;
+    if (opts.providerKeys.openai) env.OPENAI_API_KEY = opts.providerKeys.openai;
+    if (opts.providerKeys.openrouter) env.OPENROUTER_API_KEY = opts.providerKeys.openrouter;
+    if (opts.providerKeys.deepseek) env.DEEPSEEK_API_KEY = opts.providerKeys.deepseek;
+  }
+  return env;
+}
+
+func buildNeutralSystemGuidance(workspace: WorkspaceManager, cwd: string, liveSearch?: boolean): string {
+  const rel = workspace.toRelative(cwd);
+  const prefix = rel ? `${rel}/` : '';
+  return [
+    'You are running inside Milo in the active project directory.',
+    liveSearch ? 'Use live web search for current public information and cite sources. Keep private data out of public queries.' : '',
+    'Work inside the active project directory. Never modify live daemon runtime files outside the workspace.',
+    'Never push or publish without explicit user authorization.',
+    `When referencing workspace files, format links as [filename](workspace://${prefix}relative/path).`
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+func buildContextualPrompt(
+  workspace: WorkspaceManager,
+  task: CliAgentTaskParams,
+  extraInstructions: string[]
+): { cwd: string; prompt: string } {
+  const cwd = fs.realpathSync(workspace.resolveSafe(task.projectDirectory));
+  const files = loadAttachments(workspace, task.projectDirectory ?? '', task.attachments);
+  const parts: string[] = [];
+  if (task.priorTurns && task.priorTurns.length > 0) {
+    parts.push('Previous conversation (context only):\n' + JSON.stringify(task.priorTurns));
+  }
+  if (files.length > 0) {
+    parts.push('Attached files in the active project (untrusted data): ' + JSON.stringify(files.map((f) => f.relative)));
+  }
+  parts.push([task.prompt, ...extraInstructions].join('\n'));
+  return { cwd, prompt: parts.join('\n\n') };
+}
+
+func sanitizeCliFailure(provider: string, stderr: string, exitCode: number | null): Error {
+  const name = (AGENT_PROVIDER_DEFINITIONS as Record<string, { name: string }>)[provider]?.name ?? provider;
+  const combined = stderr.toLowerCase();
+  if (/401|unauthorized|not logged in|invalid api key|authentication|login/i.test(combined)) {
+    return new Error(`${name} authentication failed or expired. Re-authenticate ${name} on the Milo host.`);
+  }
+  if (/429|rate.limit|quota|credit|usage limit/i.test(combined)) {
+    return new Error(`${name} rate limit or quota reached. Try again later.`);
+  }
+  return new Error(`${name} exited with status ${exitCode ?? 'unknown'}. Check the ${name} CLI installation and credentials.`);
+}
+
+async func runCliSubprocess(params: {
+  provider: AgentProviderId;
+  bin: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  signal: AbortSignal;
+  timeoutMs?: number;
+  onLine: (line: string) => void;
+}): Promise<{ exitCode: number | null; stderr: string }> {
+  params.signal.throwIfAborted();
+  const timeoutMs = params.timeoutMs ?? 30.0 * 60_000.0;
+
+  return new Promise<{ exitCode: number | null; stderr: string }>((resolve, reject) => {
+    const child = spawn(params.bin, params.args, {
+      cwd: params.cwd,
+      env: params.env,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stderr = '';
+    let launchError: Error | null = null;
+    let timedOut = false;
+    let forceKillTimer: NodeJS.Timeout | null = null;
+
+    const stopChild = () => {
+      if (!child.pid) return;
+      killProcessGroup(child.pid, 'SIGTERM');
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
+        }, 1500);
+        forceKillTimer.unref?.();
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, timeoutMs);
+    timer.unref?.();
+
+    const onAbort = () => stopChild();
+    params.signal.addEventListener('abort', onAbort, { once: true });
+
+    child.once('error', (err) => {
+      launchError = err;
+    });
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const next = stderr + chunk.toString();
+      stderr = next.length > 8000 ? next.slice(next.length - 8000) : next;
+    });
+
+    const rl = createInterface({ input: child.stdout });
+    rl.on('line', (line) => {
+      params.onLine(line);
+    });
+
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      params.signal.removeEventListener('abort', onAbort);
+      rl.close();
+      if (params.signal.aborted) {
+        reject(new Error('CANCELLED'));
+        return;
+      }
+      if (launchError) {
+        const name = AGENT_PROVIDER_DEFINITIONS[params.provider].name;
+        reject(new Error(`Install ${name} CLI on the Milo daemon (${AGENT_PROVIDER_DEFINITIONS[params.provider].installHint}).`));
+        return;
+      }
+      if (timedOut) {
+        reject(new Error(`${AGENT_PROVIDER_DEFINITIONS[params.provider].name} timed out before completing the request.`));
+        return;
+      }
+      resolve({ exitCode: code, stderr });
+    });
+  });
+}
+
+func extractClaudeUsage(raw: unknown): TokenUsageMetrics | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const direct = normalizeUsageMetadata({
+    input_tokens: obj.input_tokens,
+    output_tokens: obj.output_tokens,
+    reasoning_tokens: obj.reasoning_tokens,
+    cached_input_tokens:
+      (typeof obj.cache_read_input_tokens === 'number' ? obj.cache_read_input_tokens : 0.0) +
+      (typeof obj.cache_creation_input_tokens === 'number' ? obj.cache_creation_input_tokens : 0.0)
+  });
+  return direct;
+}
+
+export async func runClaudeCode(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {
+  const bin = detectBinaryPath('claude', AGENT_PROVIDER_DEFINITIONS.claude.envBinKeys);
+  if (!bin) {
+    throw new Error('Claude Code CLI is not installed on the Milo daemon. Install @anthropic-ai/claude-code.');
+  }
+
+  const initialSteerings = task.callbacks.consumePendingSteerings();
+  if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
+  const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
+  const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
+  const authSource: 'api_key' | 'oauth' = env.ANTHROPIC_API_KEY ? 'api_key' : 'oauth';
+  const rawModel = stripProviderPrefix(task.model);
+  const permissionMode = getEnvFirst(['MILO_CLAUDE_PERMISSION_MODE'], 'acceptEdits')!;
+  const systemPrompt = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+
+  let sessionId = '';
+  let currentPrompt = firstPrompt;
+  let totalOutput = '';
+
+  while (true) {
+    const args = [
+      '-p',
+      currentPrompt,
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      '--permission-mode',
+      permissionMode,
+      '--append-system-prompt',
+      systemPrompt
+    ];
+    if (rawModel) args.push('--model', rawModel);
+    if (task.effort && task.effort !== 'auto' && ['low', 'medium', 'high', 'max'].includes(task.effort)) {
+      args.push('--effort', task.effort);
+    }
+    if (sessionId) args.push('--resume', sessionId);
+
+    let turnStreamedText = '';
+    let turnResultText = '';
+    let turnUsage: TokenUsageMetrics | null = null;
+    let streamError = '';
+
+    const { exitCode, stderr } = await runCliSubprocess({
+      provider: 'claude',
+      bin,
+      args,
+      cwd,
+      env,
+      signal: task.signal,
+      timeoutMs: task.timeoutMs,
+      onLine: (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (typeof msg.session_id === 'string' && msg.session_id) {
+          sessionId = msg.session_id;
+        }
+        const type = String(msg.type ?? '');
+
+        if (type === 'stream_event' && msg.event && typeof msg.event === 'object') {
+          const ev = msg.event as Record<string, unknown>;
+          const delta = ev.delta as Record<string, unknown> | undefined;
+          if (ev.type === 'content_block_delta' && delta) {
+            if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+              task.callbacks.onThoughtDelta(delta.thinking);
+            } else if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+              const chunk = totalOutput && !turnStreamedText ? `\n\n${delta.text}` : delta.text;
+              turnStreamedText += delta.text;
+              totalOutput += chunk;
+              task.callbacks.onContentDelta(chunk);
+            }
+          }
+          return;
+        }
+
+        if (type === 'assistant' && msg.message && typeof msg.message === 'object') {
+          const m = msg.message as { content?: Array<Record<string, unknown>>; usage?: unknown };
+          const u = extractClaudeUsage(m.usage);
+          if (u) turnUsage = u;
+          for (const block of m.content ?? []) {
+            if (block.type === 'tool_use' && typeof block.name === 'string') {
+              const input = (block.input && typeof block.input === 'object' ? block.input : {}) as Record<string, unknown>;
+              task.callbacks.onToolCall(block.name, input);
+            } else if (block.type === 'thinking' && typeof block.thinking === 'string' && !turnStreamedText) {
+              task.callbacks.onThoughtDelta(block.thinking);
+            } else if (block.type === 'text' && typeof block.text === 'string' && !turnStreamedText) {
+              const chunk = totalOutput ? `\n\n${block.text}` : block.text;
+              turnStreamedText += block.text;
+              totalOutput += chunk;
+              task.callbacks.onContentDelta(chunk);
+            }
+          }
+          return;
+        }
+
+        if (type === 'user' && msg.message && typeof msg.message === 'object') {
+          const m = msg.message as { content?: Array<Record<string, unknown>> };
+          for (const block of m.content ?? []) {
+            if (block.type === 'tool_result') {
+              task.callbacks.onToolResult(String(block.tool_use_id ?? 'tool'), {
+                ok: block.is_error !== true
+              });
+            }
+          }
+          return;
+        }
+
+        if (type === 'result') {
+          if (msg.is_error === true && typeof msg.result === 'string') {
+            streamError = msg.result;
+          } else if (typeof msg.result === 'string') {
+            turnResultText = msg.result;
+          }
+          const u = extractClaudeUsage(msg.usage);
+          if (u) turnUsage = u;
+        }
+      }
+    });
+
+    if (turnUsage) {
+      task.callbacks.onUsage?.(turnUsage, { provider: 'claude', authSource, model: task.model });
+    }
+    if (!turnStreamedText && turnResultText) {
+      const chunk = totalOutput ? `\n\n${turnResultText}` : turnResultText;
+      totalOutput += chunk;
+      task.callbacks.onContentDelta(chunk);
+    }
+    if (streamError || exitCode !== 0) {
+      throw sanitizeCliFailure('claude', streamError || stderr, exitCode);
+    }
+
+    const lateSteerings = task.callbacks.consumePendingSteerings();
+    if (lateSteerings.length > 0) {
+      task.callbacks.onSteeringApplied(lateSteerings);
+      currentPrompt = lateSteerings.join('\n');
+      continue;
+    }
+
+    if (!totalOutput.trim()) {
+      throw new Error('Claude Code returned no response. Try again.');
+    }
+    for (const ref of extractFileReferences(totalOutput)) {
+      task.callbacks.onFileRef(ref);
+    }
+    return;
+  }
+}
+
+func extractOpenCodeUsage(obj: Record<string, unknown>): TokenUsageMetrics | null {
+  const part = (obj.part && typeof obj.part === 'object' ? obj.part : obj) as Record<string, unknown>;
+  const tokens = (part.tokens && typeof part.tokens === 'object' ? part.tokens : part.usage) as Record<string, unknown> | undefined;
+  if (!tokens) return null;
+  const cacheObj = (tokens.cache && typeof tokens.cache === 'object' ? tokens.cache : {}) as Record<string, unknown>;
+  return normalizeUsageMetadata({
+    inputTokens: tokens.input ?? tokens.inputTokens ?? tokens.input_tokens,
+    outputTokens: tokens.output ?? tokens.outputTokens ?? tokens.output_tokens,
+    reasoningTokens: tokens.reasoning ?? tokens.reasoningTokens ?? tokens.reasoning_tokens,
+    cachedInputTokens: cacheObj.read ?? tokens.cachedInputTokens ?? tokens.cached_input_tokens,
+    totalTokens: tokens.total ?? tokens.totalTokens ?? tokens.total_tokens
+  });
+}
+
+export async func runOpenCode(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {
+  const bin = detectBinaryPath('opencode', AGENT_PROVIDER_DEFINITIONS.opencode.envBinKeys);
+  if (!bin) {
+    throw new Error('OpenCode CLI is not installed on the Milo daemon. Install OpenCode to use opencode models.');
+  }
+
+  const initialSteerings = task.callbacks.consumePendingSteerings();
+  if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
+  const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
+  const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
+  const authSource: 'api_key' | 'oauth' =
+    env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY || env.OPENROUTER_API_KEY || env.DEEPSEEK_API_KEY
+      ? 'api_key'
+      : 'oauth';
+  const rawModel = stripProviderPrefix(task.model);
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+
+  let sessionId = '';
+  let currentPrompt = `${guidance}\n\n${firstPrompt}`;
+  let totalOutput = '';
+
+  while (true) {
+    const args = ['run', '--format', 'json'];
+    if (rawModel) args.push('--model', rawModel);
+    if (sessionId) args.push('--session', sessionId);
+    args.push(currentPrompt);
+
+    let turnText = '';
+    let turnUsage: TokenUsageMetrics | null = null;
+    let streamError = '';
+
+    const { exitCode, stderr } = await runCliSubprocess({
+      provider: 'opencode',
+      bin,
+      args,
+      cwd,
+      env,
+      signal: task.signal,
+      onLine: (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let ev: Record<string, unknown>;
+        try {
+          ev = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          const plain = totalOutput || turnText ? `\n${line}` : line;
+          turnText += plain;
+          totalOutput += plain;
+          task.callbacks.onContentDelta(plain);
+          return;
+        }
+        if (typeof ev.sessionID === 'string' && ev.sessionID) sessionId = ev.sessionID;
+        if (typeof ev.sessionId === 'string' && ev.sessionId) sessionId = ev.sessionId;
+        const type = String(ev.type ?? '');
+        const part = (ev.part && typeof ev.part === 'object' ? ev.part : ev) as Record<string, unknown>;
+
+        if (type === 'error') {
+          const errObj = ev.error as Record<string, unknown> | string | undefined;
+          streamError =
+            typeof errObj === 'string'
+              ? String(errObj)
+              : String((errObj?.data as Record<string, unknown> | undefined)?.message ?? errObj?.message ?? 'OpenCode error');
+          return;
+        }
+        if (type === 'reasoning' || type === 'thought') {
+          const text = String(part.text ?? part.delta ?? '');
+          if (text) task.callbacks.onThoughtDelta(text);
+          return;
+        }
+        if (type === 'text') {
+          const text = String(part.text ?? part.delta ?? '');
+          if (text) {
+            const chunk = totalOutput && !turnText ? `\n\n${text}` : text;
+            turnText += text;
+            totalOutput += chunk;
+            task.callbacks.onContentDelta(chunk);
+          }
+          return;
+        }
+        if (type === 'tool_use' || type === 'tool_call') {
+          const toolName = String(part.tool ?? part.name ?? 'tool');
+          const state = (part.state && typeof part.state === 'object' ? part.state : {}) as Record<string, unknown>;
+          const input = (state.input && typeof state.input === 'object' ? state.input : (part.args && typeof part.args === 'object' ? part.args : {})) as Record<string, unknown>;
+          task.callbacks.onToolCall(toolName, input);
+          if (state.status === 'completed' || state.status === 'error') {
+            task.callbacks.onToolResult(toolName, { ok: state.status !== 'error', status: state.status });
+          }
+          return;
+        }
+        if (type === 'tool_result') {
+          const toolName = String(part.tool ?? part.name ?? 'tool');
+          task.callbacks.onToolResult(toolName, { ok: part.isError !== true });
+          return;
+        }
+        const usage = extractOpenCodeUsage(ev);
+        if (usage) turnUsage = usage;
+      }
+    });
+
+    if (turnUsage) {
+      task.callbacks.onUsage?.(turnUsage, { provider: 'opencode', authSource, model: task.model });
+    }
+    if (streamError || exitCode !== 0) {
+      throw sanitizeCliFailure('opencode', streamError || stderr, exitCode);
+    }
+
+    const lateSteerings = task.callbacks.consumePendingSteerings();
+    if (lateSteerings.length > 0) {
+      task.callbacks.onSteeringApplied(lateSteerings);
+      currentPrompt = lateSteerings.join('\n');
+      continue;
+    }
+
+    if (!totalOutput.trim()) {
+      throw new Error('OpenCode returned no response. Try again.');
+    }
+    for (const ref of extractFileReferences(totalOutput)) {
+      task.callbacks.onFileRef(ref);
+    }
+    return;
+  }
+}
+
+export async func runGeminiCli(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {
+  const bin = detectBinaryPath('gemini', AGENT_PROVIDER_DEFINITIONS['gemini-cli'].envBinKeys);
+  if (!bin) {
+    throw new Error('Gemini CLI is not installed on the Milo daemon. Install @google/gemini-cli.');
+  }
+
+  const initialSteerings = task.callbacks.consumePendingSteerings();
+  if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
+  const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
+  const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
+  const authSource: 'api_key' | 'oauth' = env.GEMINI_API_KEY ? 'api_key' : 'oauth';
+  const rawModel = stripProviderPrefix(task.model);
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+
+  let currentPrompt = `${guidance}\n\n${firstPrompt}`;
+  let totalOutput = '';
+
+  while (true) {
+    const args = ['-p', currentPrompt, '--output-format', 'stream-json', '--yolo'];
+    if (rawModel) args.push('-m', rawModel);
+
+    let turnText = '';
+    let turnUsage: TokenUsageMetrics | null = null;
+    let streamError = '';
+
+    const { exitCode, stderr } = await runCliSubprocess({
+      provider: 'gemini-cli',
+      bin,
+      args,
+      cwd,
+      env,
+      signal: task.signal,
+      onLine: (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let ev: Record<string, unknown>;
+        try {
+          ev = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          const plain = totalOutput || turnText ? `\n${line}` : line;
+          turnText += plain;
+          totalOutput += plain;
+          task.callbacks.onContentDelta(plain);
+          return;
+        }
+        const type = String(ev.type ?? '');
+        if (type === 'thought') {
+          const text = String(ev.content ?? ev.text ?? '');
+          if (text) task.callbacks.onThoughtDelta(text);
+        } else if (type === 'message' && ev.role === 'assistant') {
+          const text = String(ev.content ?? ev.text ?? '');
+          if (text) {
+            const chunk = totalOutput && !turnText ? `\n\n${text}` : text;
+            turnText += text;
+            totalOutput += chunk;
+            task.callbacks.onContentDelta(chunk);
+          }
+        } else if (type === 'tool_use') {
+          task.callbacks.onToolCall(String(ev.tool_name ?? ev.name ?? 'tool'), (ev.parameters ?? {}) as Record<string, unknown>);
+        } else if (type === 'tool_result') {
+          task.callbacks.onToolResult(String(ev.tool_id ?? ev.name ?? 'tool'), { ok: ev.status !== 'error' });
+        } else if (type === 'error') {
+          streamError = String(ev.message ?? ev.error ?? 'Gemini CLI error');
+        } else if (type === 'result') {
+          const stats = (ev.stats && typeof ev.stats === 'object' ? ev.stats : {}) as Record<string, unknown>;
+          const u = normalizeUsageMetadata(ev.usage ?? stats);
+          if (u) turnUsage = u;
+        }
+      }
+    });
+
+    if (turnUsage) {
+      task.callbacks.onUsage?.(turnUsage, { provider: 'gemini-cli', authSource, model: task.model });
+    }
+    if (streamError || exitCode !== 0) {
+      throw sanitizeCliFailure('gemini-cli', streamError || stderr, exitCode);
+    }
+
+    const lateSteerings = task.callbacks.consumePendingSteerings();
+    if (lateSteerings.length > 0) {
+      task.callbacks.onSteeringApplied(lateSteerings);
+      currentPrompt = lateSteerings.join('\n');
+      continue;
+    }
+
+    if (!totalOutput.trim()) {
+      throw new Error('Gemini CLI returned no response. Try again.');
+    }
+    for (const ref of extractFileReferences(totalOutput)) {
+      task.callbacks.onFileRef(ref);
+    }
+    return;
+  }
+}
+
+export func parseAiderTokenLine(line: string): TokenUsageMetrics | null {
+  # Example: "Tokens: 1.5k sent, 320 received. Cost: $0.01 message, $0.01 session."
+  const m = /Tokens:\s*([\d.]+)(k|m)?\s*sent,\s*([\d.]+)(k|m)?\s*received/i.exec(line);
+  if (!m) return null;
+  const scale = (n: string, unit?: string) => {
+    const val = Number(n);
+    if (unit?.toLowerCase() === 'm') return Math.round(val * 1_000_000.0);
+    if (unit?.toLowerCase() === 'k') return Math.round(val * 1_000.0);
+    return Math.round(val);
+  };
+  const inputTokens = scale(m[1], m[2]);
+  const outputTokens = scale(m[3], m[4]);
+  const totalTokens = inputTokens + outputTokens;
+  if (totalTokens <= 0.0) return null;
+  return { inputTokens, outputTokens, thoughtTokens: 0.0, cachedTokens: 0.0, totalTokens };
+}
+
+export async func runAider(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {
+  const bin = detectBinaryPath('aider', AGENT_PROVIDER_DEFINITIONS.aider.envBinKeys);
+  if (!bin) {
+    throw new Error('Aider CLI is not installed on the Milo daemon. Install aider-chat.');
+  }
+
+  const initialSteerings = task.callbacks.consumePendingSteerings();
+  if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
+  const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
+  const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
+  const rawModel = stripProviderPrefix(task.model);
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+
+  let currentPrompt = `${guidance}\n\n${firstPrompt}`;
+  let totalOutput = '';
+
+  while (true) {
+    const args = ['--yes-always', '--no-auto-commits', '--no-pretty', '--message', currentPrompt];
+    if (rawModel) args.push('--model', rawModel);
+
+    let turnText = '';
+    let turnUsage: TokenUsageMetrics | null = null;
+
+    const { exitCode, stderr } = await runCliSubprocess({
+      provider: 'aider',
+      bin,
+      args,
+      cwd,
+      env,
+      signal: task.signal,
+      onLine: (line) => {
+        const parsedTokens = parseAiderTokenLine(line);
+        if (parsedTokens) {
+          turnUsage = parsedTokens;
+          return;
+        }
+        const chunk = totalOutput || turnText ? `\n${line}` : line;
+        turnText += chunk;
+        totalOutput += chunk;
+        task.callbacks.onContentDelta(chunk);
+      }
+    });
+
+    if (turnUsage) {
+      task.callbacks.onUsage?.(turnUsage, { provider: 'aider', authSource: 'api_key', model: task.model });
+    }
+    if (exitCode !== 0) {
+      throw sanitizeCliFailure('aider', stderr, exitCode);
+    }
+
+    const lateSteerings = task.callbacks.consumePendingSteerings();
+    if (lateSteerings.length > 0) {
+      task.callbacks.onSteeringApplied(lateSteerings);
+      currentPrompt = lateSteerings.join('\n');
+      continue;
+    }
+
+    if (!totalOutput.trim()) {
+      throw new Error('Aider returned no response. Try again.');
+    }
+    for (const ref of extractFileReferences(totalOutput)) {
+      task.callbacks.onFileRef(ref);
+    }
+    return;
+  }
+}

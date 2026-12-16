@@ -268,7 +268,10 @@ describe('Proxy mTLS Server, SSE, MCP full tool suite, and GeminiModelProvider',
         const autoProjId = JSON.parse(createdProjAuto.text).project.id;
 
         expect((await httpReq({ port, method: 'GET', path: '/api/projects', headers: authHeaders })).status).toBe(200);
-        expect((await httpReq({ port, method: 'POST', path: '/api/sessions', headers: authHeaders, body: {} })).status).toBe(400);
+        const generalSesRes = await httpReq({ port, method: 'POST', path: '/api/sessions', headers: authHeaders, body: {} });
+        expect(generalSesRes.status).toBe(201);
+        expect(JSON.parse(generalSesRes.text).session.projectId).toBeNull();
+        expect((await httpReq({ port, method: 'POST', path: '/api/sessions', headers: authHeaders, body: { projectId: 'prj_missing' } })).status).toBe(404);
 
         const createdSes = await httpReq({
           port,

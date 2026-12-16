@@ -1,4 +1,5 @@
 import { isCodex } from '../agent/models.js';
+import { detectModelProvider, validateModelId } from '../agent/providers.js';
 import { EventEmitter } from 'node:events';
 import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
 import { enrichTasksWithNotificationPreviews } from '../notificationSummary.js';
@@ -6,6 +7,19 @@ import type { RuntimeKeyVault } from '../crypto/vault.js';
 import { formatReadableError, isTransientProviderError, type AgentRunner } from '../agent/runner.js';
 import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
 import type { JobWatchSnapshot } from '../agent/supervisor.js';
+import { estimateTokenCostUsd } from '../agent/usage.js';
+
+export const MIN_CONCURRENT_SESSIONS: number = 1.0;
+export const MAX_CONCURRENT_SESSIONS: number = 16.0;
+export const DEFAULT_MAX_CONCURRENT_SESSIONS: number = 7.0;
+
+export interface ConcurrencyConfig {
+  maxConcurrentSessions: number;
+  allowConcurrentCodex: boolean;
+  activeSessions: number;
+  min: number;
+  max: number;
+}
 
 export interface DaemonStreamEvent {
   event: string;
@@ -20,7 +34,7 @@ export interface QueueManagerOptions {
   defaultModel?: string;
   defaultThinkingBudget?: number;
   autoLockOnDrain?: boolean;
-  /** Maximum number of different sessions that can execute concurrently (default 7). Within a session tasks are strictly sequential. */
+  /** Maximum number of different sessions that can execute concurrently (default 7, range 1..16). Within a session tasks are strictly sequential. */
   maxConcurrentSessions?: number;
   /** Initial backoff delay in ms before automatically retrying a task after a transient network/provider failure (default 5000ms). */
   retryBaseDelayMs?: number;
@@ -28,6 +42,8 @@ export interface QueueManagerOptions {
   retryMaxDelayMs?: number;
   /** Default maximum automatic retries per queued task for transient errors (default 20). */
   defaultMaxTaskRetries?: number;
+  /** Allow different sessions to run Codex concurrently (default true). Turn off to serialize Codex OAuth refresh rotation. */
+  allowConcurrentCodex?: boolean;
 }
 
 interface ActiveWorker {
@@ -37,10 +53,14 @@ interface ActiveWorker {
   codex: boolean;
 }
 
+func clampConcurrency(value: number): number {
+  return Math.max(MIN_CONCURRENT_SESSIONS, Math.min(MAX_CONCURRENT_SESSIONS, Math.trunc(value)));
+}
+
 /**
- * Per-session sequential queue executor with safe cross-session concurrency.
+ * Per-session sequential queue executor with configurable cross-session concurrency.
  * - Within the same session (or global unscoped tasks), Task N+1 starts ONLY after Task N finishes.
- * - Across different sessions, up to maxConcurrentSessions tasks run concurrently (Codex stays serialized to protect OAuth token rotation).
+ * - Across different sessions, up to maxConcurrentSessions tasks run concurrently (default 6, configurable 1..16).
  * - Runs autonomously on the server even when all clients disconnect.
  * - Automatically locks & zeroizes the in-memory API key once all active and queued tasks drain.
  */
@@ -56,6 +76,7 @@ export class QueueManager extends EventEmitter {
   private retryBaseDelayMs: number;
   private retryMaxDelayMs: number;
   private defaultMaxTaskRetries: number;
+  private allowConcurrentCodex: boolean;
 
   private activeWorkers = new Map<string, ActiveWorker>();
   private retryTimer: NodeJS.Timeout | null = null;
@@ -72,12 +93,59 @@ export class QueueManager extends EventEmitter {
     this.defaultModel = opts.defaultModel ?? 'gemini-4-neon';
     this.defaultThinkingBudget = opts.defaultThinkingBudget ?? 4096;
     this.autoLockOnDrain = opts.autoLockOnDrain ?? true;
-    this.maxConcurrentSessions = Math.max(1, opts.maxConcurrentSessions ?? 7);
+    const savedMax = this.db.getSetting('max_concurrent_sessions');
+    const parsedSavedMax = savedMax !== null ? Number(savedMax) : Number.NaN;
+    const initialMax = Number.isFinite(parsedSavedMax) && parsedSavedMax >= MIN_CONCURRENT_SESSIONS
+      ? parsedSavedMax
+      : (opts.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_SESSIONS);
+    this.maxConcurrentSessions = clampConcurrency(initialMax);
+
+    const savedCodex = this.db.getSetting('allow_concurrent_codex');
+    if (savedCodex === 'true' || savedCodex === 'false') {
+      this.allowConcurrentCodex = savedCodex === 'true';
+    } else {
+      this.allowConcurrentCodex = opts.allowConcurrentCodex ?? true;
+    }
+
     this.retryBaseDelayMs = Math.max(25.0, opts.retryBaseDelayMs ?? 5_000.0);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000.0);
     this.defaultMaxTaskRetries = Math.max(0.0, Math.min(100.0, opts.defaultMaxTaskRetries ?? 20.0));
     this.db.recoverInterruptedTasks();
     this.scheduleRetryWakeup();
+  }
+
+  getConcurrencyConfig(): ConcurrencyConfig {
+    return {
+      maxConcurrentSessions: this.maxConcurrentSessions,
+      allowConcurrentCodex: this.allowConcurrentCodex,
+      activeSessions: this.activeWorkers.size,
+      min: MIN_CONCURRENT_SESSIONS,
+      max: MAX_CONCURRENT_SESSIONS
+    };
+  }
+
+  updateConcurrencyConfig(patch: {
+    maxConcurrentSessions?: number;
+    allowConcurrentCodex?: boolean;
+  }): ConcurrencyConfig {
+    if (patch.maxConcurrentSessions !== undefined) {
+      const val = Number(patch.maxConcurrentSessions);
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < MIN_CONCURRENT_SESSIONS || val > MAX_CONCURRENT_SESSIONS) {
+        throw new Error(
+          `maxConcurrentSessions must be an integer between ${MIN_CONCURRENT_SESSIONS} and ${MAX_CONCURRENT_SESSIONS}`
+        );
+      }
+      this.maxConcurrentSessions = val;
+      this.db.setSetting('max_concurrent_sessions', String(val));
+    }
+    if (patch.allowConcurrentCodex !== undefined) {
+      this.allowConcurrentCodex = Boolean(patch.allowConcurrentCodex);
+      this.db.setSetting('allow_concurrent_codex', this.allowConcurrentCodex ? 'true' : 'false');
+    }
+    const config = this.getConcurrencyConfig();
+    this.broadcast('settings_updated', { concurrency: config });
+    this.triggerWorker();
+    return this.getConcurrencyConfig();
   }
 
   enqueue(input: {
@@ -112,7 +180,7 @@ export class QueueManager extends EventEmitter {
       }
     }
     const model = input.model?.trim() || this.defaultModel;
-    if (model.startsWith('codex:') && !/^codex:[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(model)) throw new Error('Invalid Codex model');
+    validateModelId(model);
     if (input.effort !== undefined && !/^[a-z][a-z0-9_-]{0,31}$/.test(input.effort)) throw new Error('Invalid effort');
     const task = this.db.createTask({
       prompt,
@@ -295,7 +363,7 @@ export class QueueManager extends EventEmitter {
 
     while (this.activeWorkers.size < this.maxConcurrentSessions) {
       const busySessions = Array.from(this.activeWorkers.values(), (w) => w.sessionKey);
-      const codexBusy = Array.from(this.activeWorkers.values()).some((w) => w.codex);
+      const codexBusy = !this.allowConcurrentCodex && Array.from(this.activeWorkers.values()).some((w) => w.codex);
       const next = this.db.getNextQueuedTask(busySessions, codexBusy);
       if (!next) break;
 
@@ -382,9 +450,16 @@ export class QueueManager extends EventEmitter {
 
   private async executeSingleTask(task: TaskRecord, controller: AbortController): Promise<void> {
     try {
-      const credential = isCodex(task.model)
-        ? { codexAuth: this.vault.getCodexAuth() }
-        : { apiKey: this.vault.getDecryptedKey() };
+      const provider = detectModelProvider(task.model);
+      const credential =
+        provider === 'codex'
+          ? { codexAuth: this.vault.getCodexAuth() }
+          : provider === 'gemini'
+            ? { apiKey: this.vault.getDecryptedKey() }
+            : {
+                apiKey: this.vault.getDecryptedKey(),
+                providerKeys: this.vault.getProviderKeys()
+              };
       const session = task.sessionId ? this.db.getSession(task.sessionId) : null;
       const priorTurns = task.sessionId ? this.db.getSessionPriorTurns(task.sessionId, task.id) : [];
       const checkpoint = this.db.getTaskCheckpoint(task.id);
@@ -428,6 +503,32 @@ export class QueueManager extends EventEmitter {
           },
           onFileRef: (filePath) => {
             this.emitTaskEvent(task.id, 'file_ref', { path: filePath });
+          },
+          onUsage: (usage, meta) => {
+            const estimatedCostUsd = estimateTokenCostUsd(meta.model, usage);
+            this.db.recordTokenUsage({
+              taskId: task.id,
+              sessionId: task.sessionId,
+              projectId: session?.projectId ?? null,
+              projectName: session?.projectName ?? 'General',
+              sessionTitle: session?.title ?? 'General',
+              provider: meta.provider,
+              authSource: meta.authSource,
+              model: meta.model,
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              thoughtTokens: usage.thoughtTokens,
+              cachedTokens: usage.cachedTokens,
+              totalTokens: usage.totalTokens,
+              estimatedCostUsd
+            });
+            this.broadcast('usage_updated', {
+              taskId: task.id,
+              sessionId: task.sessionId,
+              model: meta.model,
+              totalTokens: usage.totalTokens,
+              estimatedCostUsd
+            });
           },
           consumePendingSteerings: () => {
             const pending = this.db.getPendingSteerings(task.id);

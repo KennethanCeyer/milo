@@ -3,6 +3,7 @@ import type { ThinkingConfig } from '@google/genai';
 export interface ModelOption {
   id: string;
   label: string;
+  provider?: string;
   efforts: string[];
   defaultEffort: string;
   isDefault?: boolean;
@@ -11,10 +12,16 @@ export interface ModelOption {
 export const isCodex = (model: string) => model === 'codex' || model.startsWith('codex:');
 const slug = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
-func option(id: string, label: string, efforts: string[], defaultEffort?: string): ModelOption {
+func option(id: string, label: string, efforts: string[], defaultEffort?: string, provider?: string): ModelOption {
   const choices = [...new Set(efforts.filter(e => typeof e === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(e)))];
   if (!choices.length) choices.push('auto');
-  return { id, label, efforts: choices, defaultEffort: defaultEffort && choices.includes(defaultEffort) ? defaultEffort : choices[0] };
+  return {
+    id,
+    label,
+    ...(provider ? { provider } : {}),
+    efforts: choices,
+    defaultEffort: defaultEffort && choices.includes(defaultEffort) ? defaultEffort : choices[0]
+  };
 }
 
 interface CodexModel {
@@ -29,7 +36,7 @@ interface CodexModel {
 export func codexOptions(rows: CodexModel[]): ModelOption[] {
   return rows.filter(r => !r.hidden && typeof r.model === 'string' && slug.test(r.model)).map(r => ({
     ...option('codex:' + r.model, (r.displayName || r.model).replace(/^(GPT-[\d.]+)-/i, '$1 '),
-      r.supportedReasoningEfforts?.map(e => e.reasoningEffort) ?? [], r.defaultReasoningEffort),
+      r.supportedReasoningEfforts?.map(e => e.reasoningEffort) ?? [], r.defaultReasoningEffort, 'codex'),
     isDefault: r.isDefault === true
   }));
 }
@@ -39,15 +46,15 @@ export func codexOptions(rows: CodexModel[]): ModelOption[] {
 export func geminiOption(id: string, label = id): ModelOption {
   const normal = ['low', 'medium', 'high'];
   const light = ['minimal', ...normal];
-  if (/^gemini-4-(neon|hydrogen)$/.test(id)) return option(id, label, [...normal, 'xhigh'], 'high');
-  if (/^gemini-(4-(carbon|argon)|3\.8-flash)$/.test(id)) return option(id, label, normal, 'medium');
-  if (id === 'gemini-3.6-flash') return option(id, label, light, 'medium');
-  if (id === 'gemini-3-flash-preview') return option(id, label, light, 'high');
-  if (/^gemini-3\.(1|5)-flash-lite(-preview)?$/.test(id)) return option(id, label, light, 'minimal');
-  if (id === 'gemini-3.1-pro-preview') return option(id, label, normal, 'high');
-  if (id === 'gemini-2.5-pro') return option(id, label, [...normal, 'max'], 'medium');
-  if (/^gemini-2\.5-flash(-lite)?$/.test(id)) return option(id, label, ['off', ...normal, 'max'], 'medium');
-  return option(id, label, []);
+  if (/^gemini-4-(neon|hydrogen)$/.test(id)) return option(id, label, [...normal, 'xhigh'], 'high', 'gemini');
+  if (/^gemini-(4-(carbon|argon)|3\.8-flash)$/.test(id)) return option(id, label, normal, 'medium', 'gemini');
+  if (id === 'gemini-3.6-flash') return option(id, label, light, 'medium', 'gemini');
+  if (id === 'gemini-3-flash-preview') return option(id, label, light, 'high', 'gemini');
+  if (/^gemini-3\.(1|5)-flash-lite(-preview)?$/.test(id)) return option(id, label, light, 'minimal', 'gemini');
+  if (id === 'gemini-3.1-pro-preview') return option(id, label, normal, 'high', 'gemini');
+  if (id === 'gemini-2.5-pro') return option(id, label, [...normal, 'max'], 'medium', 'gemini');
+  if (/^gemini-2\.5-flash(-lite)?$/.test(id)) return option(id, label, ['off', ...normal, 'max'], 'medium', 'gemini');
+  return option(id, label, [], '', 'gemini');
 }
 
 interface GeminiModel {
@@ -67,8 +74,8 @@ export func geminiOptions(rows: GeminiModel[]) {
         /-(image|tts|audio|video|transcribe|nano-banana|robotics|computer-use|embedding|live)(-|$)/.test(id)) continue;
     const label = row.displayName || id;
     const levels = row.supportedThinkingLevels?.map(e => e.toLowerCase());
-    models.push(row.thinking === false ? option(id, label, []) : levels?.length
-      ? option(id, label, levels, row.defaultThinkingLevel?.toLowerCase()) : geminiOption(id, label));
+    models.push(row.thinking === false ? option(id, label, [], '', 'gemini') : levels?.length
+      ? option(id, label, levels, row.defaultThinkingLevel?.toLowerCase() ?? '', 'gemini') : geminiOption(id, label));
   }
   return models.sort((a, b) => a.id === 'gemini-4-neon' ? -1 : b.id === 'gemini-4-neon' ? 1 :
     b.id.localeCompare(a.id, 'en', { numeric: true }));

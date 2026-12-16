@@ -687,6 +687,8 @@ describe('Milo App Components & Project/Session Flows', () => {
     await user.click(screen.getByRole('button', { name: 'Close' }));
     await user.click(screen.getByRole('button', { name: /Delete session Workspace Audit/i }));
     await waitFor(() => expect(api.deleteSession).toHaveBeenCalledWith('ses_1'));
+    // Backend now has 0 sessions and moved to the bottom collapsed group; expand it to delete Backend
+    await user.click(screen.getByTestId('toggle-empty-projects-btn'));
     await user.click(screen.getByRole('button', { name: /Delete project Backend/i }));
     await waitFor(() => expect(api.deleteProject).toHaveBeenCalledWith('prj_1'));
   });

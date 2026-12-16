@@ -5,6 +5,8 @@ import type { DaemonDatabase } from '../db/database.js';
 import type { BackgroundJobManager } from '../agent/jobs.js';
 import type { JobSupervisor } from '../agent/supervisor.js';
 import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
+import { addOrGetProject, addWorkspaceRepo, autoSyncWorkspaceProjects } from './projects.js';
+import { inspectProviders } from '../agent/providers.js';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -29,7 +31,11 @@ export const MCP_TOOLS = [
       properties: {
         prompt: { type: 'string', description: 'Instruction or task prompt for the agent' },
         sessionId: { type: 'string', description: 'Optional session ID bound to a project directory' },
-        model: { type: 'string', description: 'Use codex:<model> for a specific Codex model, codex for the default, or a Gemini model ID for Antigravity' },
+        model: {
+          type: 'string',
+          description:
+            'Agent model identifier across any configured provider: Gemini (e.g. gemini-4-neon), Codex (codex or codex:<model>), Claude Code (claude or claude:<model>), OpenCode (opencode or opencode:<provider/model>), Gemini CLI (gemini-cli:<model>), or Aider (aider:<model>)'
+        },
         liveSearch: { type: 'boolean', description: 'Allow live web search for current public information' },
         effort: { type: 'string', description: 'Reasoning level supported by the model, or auto' },
         thinkingBudget: { type: 'number', description: 'Optional thinking token budget' }
@@ -131,7 +137,15 @@ export const MCP_TOOLS = [
   },
   {
     name: 'daemon_status',
-    description: 'Inspect daemon health, vault lock state, queue depth, and active task.',
+    description: 'Inspect daemon health, vault lock state, configured agent providers, concurrency, queue depth, and active tasks.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'agent_list_providers',
+    description: 'List all AI agent providers supported by Milo (Gemini, Codex, Claude Code, OpenCode, Gemini CLI, Aider) along with live installation and readiness status.',
     inputSchema: {
       type: 'object',
       properties: {}
@@ -143,9 +157,9 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        appId: { type: 'string', description: 'Steam AppID (defaults to AGY_STEAM_APP_ID)' },
-        account: { type: 'string', description: 'Steam builder account name (defaults to AGY_STEAM_ACCOUNT)' },
-        repo: { type: 'string', description: 'GitHub repository slug (defaults to AGY_STEAM_REPO)' },
+        appId: { type: 'string', description: 'Steam AppID (defaults to MILO_STEAM_APP_ID / AGY_STEAM_APP_ID)' },
+        account: { type: 'string', description: 'Steam builder account name (defaults to MILO_STEAM_ACCOUNT / AGY_STEAM_ACCOUNT)' },
+        repo: { type: 'string', description: 'GitHub repository slug (defaults to MILO_STEAM_REPO / AGY_STEAM_REPO)' },
         querySteamworks: { type: 'boolean', description: 'Run SteamCMD app_info_print to query live Steamworks branches and depots (default true)' }
       }
     }
@@ -156,7 +170,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        repo: { type: 'string', description: 'GitHub repository slug (defaults to AGY_STEAM_REPO)' },
+        repo: { type: 'string', description: 'GitHub repository slug (defaults to MILO_STEAM_REPO / AGY_STEAM_REPO)' },
         workflow: { type: 'string', description: 'Workflow filename (default steam-distribution.yml)' },
         limit: { type: 'number', description: 'Maximum runs to return (default 10, max 30)' }
       }
@@ -168,7 +182,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        repo: { type: 'string', description: 'GitHub repository slug (defaults to AGY_STEAM_REPO)' },
+        repo: { type: 'string', description: 'GitHub repository slug (defaults to MILO_STEAM_REPO / AGY_STEAM_REPO)' },
         workflow: { type: 'string', description: 'Workflow filename (default steam-distribution.yml)' },
         ref: { type: 'string', description: 'Git branch or tag to build (default main)' },
         deployToInternal: { type: 'boolean', description: 'Upload and SetLive on Steam internal branch (default false)' },
@@ -253,6 +267,68 @@ export const MCP_TOOLS = [
         stopJob: { type: 'boolean', description: 'Optional: also terminate the underlying background job process' }
       },
       required: ['watchId']
+    }
+  },
+  {
+    name: 'workspace_add_repo',
+    description: 'Clone a Git repository (HTTPS, SSH, or owner/repo shorthand) into the Milo workspace and optionally register it as a Milo project automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Git repository URL or GitHub owner/repo shorthand' },
+        targetDir: { type: 'string', description: 'Optional workspace-relative target directory (defaults to repos/<repo-name>)' },
+        branch: { type: 'string', description: 'Optional git branch to checkout' },
+        depth: { type: 'number', description: 'Optional shallow clone depth (e.g. 1)' },
+        projectName: { type: 'string', description: 'Optional display name for the auto-created project' },
+        autoAddProject: { type: 'boolean', description: 'Automatically register the repository as a Milo project (default true)' },
+        pullIfExists: { type: 'boolean', description: 'If target git repo already exists, fetch and fast-forward pull (default true)' }
+      },
+      required: ['url']
+    }
+  },
+  {
+    name: 'project_list',
+    description: 'List all registered Milo projects and their workspace directories.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'project_add',
+    description: 'Register an existing (or newly created) workspace directory as a Milo project idempotently.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        directory: { type: 'string', description: 'Workspace-relative directory path (e.g. repos/milo)' },
+        name: { type: 'string', description: 'Optional display name (defaults to directory leaf name)' },
+        createIfMissing: { type: 'boolean', description: 'Create directory if it does not exist yet (default false)' }
+      },
+      required: ['directory']
+    }
+  },
+  {
+    name: 'project_auto_sync',
+    description: 'Scan a workspace directory (default repos/) for Git repositories and automatically register all unregistered ones as Milo projects.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scanDir: { type: 'string', description: 'Workspace-relative directory to scan (default repos)' },
+        maxDepth: { type: 'number', description: 'Directory scan depth from 1 to 4 (default 2)' },
+        includeNonGit: { type: 'boolean', description: 'Also register non-Git leaf directories at maxDepth (default false)' }
+      }
+    }
+  },
+  {
+    name: 'session_create',
+    description: 'Create a new Milo chat session bound to a project or as a top-level general session without a project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Optional project ID (omit for a top-level General session without a project)' },
+        projectDirectory: { type: 'string', description: 'Optional project directory to resolve or auto-register a project' },
+        title: { type: 'string', description: 'Optional session title' }
+      }
     }
   }
 ];
@@ -407,12 +483,30 @@ export class McpHandler {
         return this.workspace.writeTextFile(String(args.path ?? ''), String(args.content ?? ''));
       }
       case 'daemon_status': {
+        const vaultStatus = this.vault.getStatus();
         return {
           status: 'ok',
           startedAt: this.startedAt,
-          vault: this.vault.getStatus(),
+          vault: vaultStatus,
+          providers: inspectProviders({
+            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            codexConfigured: vaultStatus.codexConfigured,
+            providerKeyNames: vaultStatus.providerKeyNames
+          }),
+          concurrency: this.queue.getConcurrencyConfig(),
           activeTaskId: this.queue.getActiveTaskId(),
+          activeTaskIds: this.queue.getActiveTaskIds(),
           queueCount: this.queue.listTasks(200).filter((t) => t.status === 'queued' || t.status === 'running').length
+        };
+      }
+      case 'agent_list_providers': {
+        const vaultStatus = this.vault.getStatus();
+        return {
+          providers: inspectProviders({
+            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            codexConfigured: vaultStatus.codexConfigured,
+            providerKeyNames: vaultStatus.providerKeyNames
+          })
         };
       }
       case 'steam_status': {
@@ -512,6 +606,65 @@ export class McpHandler {
         });
         this.queue.notifyJobWatchesChanged();
         return { watch: updated, activeCount: this.db.countActiveJobWatches() };
+      }
+      case 'workspace_add_repo': {
+        if (!this.db) throw new Error('Projects database is unavailable');
+        return addWorkspaceRepo(
+          { db: this.db, workspace: this.workspace, queue: this.queue },
+          {
+            url: String(args.url ?? ''),
+            targetDir: typeof args.targetDir === 'string' ? args.targetDir : undefined,
+            branch: typeof args.branch === 'string' ? args.branch : undefined,
+            depth: typeof args.depth === 'number' ? args.depth : undefined,
+            projectName: typeof args.projectName === 'string' ? args.projectName : undefined,
+            autoAddProject: typeof args.autoAddProject === 'boolean' ? args.autoAddProject : true,
+            pullIfExists: typeof args.pullIfExists === 'boolean' ? args.pullIfExists : true
+          }
+        );
+      }
+      case 'project_list': {
+        if (!this.db) throw new Error('Projects database is unavailable');
+        return { projects: this.db.listProjects() };
+      }
+      case 'project_add': {
+        if (!this.db) throw new Error('Projects database is unavailable');
+        return addOrGetProject(
+          { db: this.db, workspace: this.workspace, queue: this.queue },
+          {
+            directory: String(args.directory ?? ''),
+            name: typeof args.name === 'string' ? args.name : undefined,
+            createIfMissing: args.createIfMissing === true
+          }
+        );
+      }
+      case 'project_auto_sync': {
+        if (!this.db) throw new Error('Projects database is unavailable');
+        return autoSyncWorkspaceProjects(
+          { db: this.db, workspace: this.workspace, queue: this.queue },
+          {
+            scanDir: typeof args.scanDir === 'string' ? args.scanDir : undefined,
+            maxDepth: typeof args.maxDepth === 'number' ? args.maxDepth : undefined,
+            includeNonGit: args.includeNonGit === true
+          }
+        );
+      }
+      case 'session_create': {
+        if (!this.db) throw new Error('Sessions database is unavailable');
+        let projectId: string | null =
+          typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : null;
+        if (!projectId && typeof args.projectDirectory === 'string' && args.projectDirectory.trim()) {
+          const proj = addOrGetProject(
+            { db: this.db, workspace: this.workspace, queue: this.queue },
+            { directory: args.projectDirectory.trim() }
+          );
+          projectId = proj.project.id;
+        }
+        const session = this.db.createSession({
+          projectId,
+          title: typeof args.title === 'string' ? args.title : undefined
+        });
+        this.queue.notifySessionsChanged();
+        return { session };
       }
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

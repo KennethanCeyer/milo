@@ -6,7 +6,9 @@ import path from 'node:path';
 import type { TLSSocket } from 'node:tls';
 import { saveAttachments } from './files/attachments.js';
 import { ModelCatalog } from './agent/catalog.js';
+import { inspectProviders } from './agent/providers.js';
 import { normalizeFingerprint, type RuntimeKeyVault } from './crypto/vault.js';
+import { TwoFactorManager } from './crypto/totp.js';
 import type { DaemonDatabase } from './db/database.js';
 import type { WorkspaceManager } from './files/workspace.js';
 import { ktexToPng } from './files/ktex.js';
@@ -14,6 +16,13 @@ import type { QueueManager, DaemonStreamEvent } from './queue/manager.js';
 import type { BackgroundJobManager } from './agent/jobs.js';
 import type { JobSupervisor } from './agent/supervisor.js';
 import { McpHandler, type JsonRpcRequest } from './mcp/handler.js';
+import { addWorkspaceRepo, autoSyncWorkspaceProjects } from './mcp/projects.js';
+import {
+  buildUsageSummary,
+  normalizeUsageRange,
+  normalizeUsageSource,
+  rangeSinceIso
+} from './agent/usage.js';
 
 export interface DaemonServerOptions {
   db: DaemonDatabase;
@@ -103,9 +112,41 @@ func safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+func extractTwoFactorToken(req: http.IncomingMessage): string | undefined {
+  const header = req.headers['x-milo-2fa-token'];
+  if (typeof header === 'string' && header.trim()) {
+    return header.trim();
+  }
+  const cookieHeader = req.headers.cookie;
+  if (typeof cookieHeader === 'string' && cookieHeader) {
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      if (k === 'milo_2fa_token') {
+        const v = decodeURIComponent(part.slice(idx + 1).trim());
+        if (v) return v;
+      }
+    }
+  }
+  return undefined;
+}
+
+func setTwoFactorCookie(res: http.ServerResponse, token: string | null): void {
+  if (token) {
+    res.setHeader(
+      'Set-Cookie',
+      `milo_2fa_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200`
+    );
+  } else {
+    res.setHeader('Set-Cookie', 'milo_2fa_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+  }
+}
+
 export class DaemonServer {
   private opts: DaemonServerOptions;
   private mcp: McpHandler;
+  private twoFactor: TwoFactorManager;
   private catalog = new ModelCatalog();
   private server: http.Server | https.Server;
   private sseClients = new Set<http.ServerResponse>();
@@ -115,6 +156,7 @@ export class DaemonServer {
 
   constructor(opts: DaemonServerOptions) {
     this.opts = opts;
+    this.twoFactor = new TwoFactorManager(opts.db);
     this.mcp = new McpHandler({
       queue: opts.queue,
       workspace: opts.workspace,
@@ -317,6 +359,207 @@ export class DaemonServer {
     }
 
     try {
+      const twoFactorToken = extractTwoFactorToken(req);
+
+      # Optional 2FA API endpoints (status, verify, and recover are reachable before 2FA session unlock)
+      if (pathname === '/api/2fa/status' && method === 'GET') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        sendJson(res, 200, { twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
+        return;
+      }
+
+      if (pathname === '/api/2fa/verify' && method === 'POST') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const body = await readJsonBody(req, 8192);
+        const result = this.twoFactor.verifyChallenge({
+          code: String(body.code ?? ''),
+          fingerprint: auth.fingerprint
+        });
+        setTwoFactorCookie(res, result.sessionToken);
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_verify', result.method);
+        sendJson(res, 200, {
+          ...result,
+          twoFactor: this.twoFactor.getStatus(auth.fingerprint, result.sessionToken)
+        });
+        return;
+      }
+
+      if (pathname === '/api/2fa/recover' && method === 'POST') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const body = await readJsonBody(req, 8192);
+        const result = this.twoFactor.recoverReset({
+          recoveryCode: String(body.recoveryCode ?? body.code ?? ''),
+          fingerprint: auth.fingerprint
+        });
+        setTwoFactorCookie(res, null);
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_recover_reset', `remaining=${result.remainingBeforeReset}`);
+        sendJson(res, 200, {
+          ...result,
+          twoFactor: this.twoFactor.getStatus(auth.fingerprint, null)
+        });
+        return;
+      }
+
+      # Status route always reports current 2FA state so clients can present the 2FA gate cleanly
+      if (pathname === '/api/status' && method === 'GET') {
+        const vaultStatus = this.opts.vault.getStatus();
+        sendJson(res, 200, {
+          status: 'ok',
+          startedAt: this.startedAt,
+          client: { cn: auth.clientCn, fingerprint: auth.fingerprint },
+          vault: vaultStatus,
+          providers: inspectProviders({
+            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            codexConfigured: vaultStatus.codexConfigured,
+            providerKeyNames: vaultStatus.providerKeyNames
+          }),
+          twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken),
+          concurrency: this.opts.queue.getConcurrencyConfig(),
+          activeTaskId: this.opts.queue.getActiveTaskId(),
+          activeTaskIds: this.opts.queue.getActiveTaskIds(),
+          pendingHostActions: this.opts.db.countPendingHostActions(),
+          activeJobWatches: this.opts.db.countActiveJobWatches(),
+          clients: this.opts.vault.listClients()
+        });
+        return;
+      }
+
+      # Enforce optional 2FA gate on protected API and MCP endpoints when enabled
+      const isProtectedApi = pathname.startsWith('/api/');
+      const isMcpRoute = pathname === '/mcp';
+      if (this.twoFactor.isEnabled() && (isProtectedApi || (isMcpRoute && this.twoFactor.isEnforcedOnMcp()))) {
+        let verified = this.twoFactor.isSessionValid(auth.fingerprint, twoFactorToken);
+        if (!verified && isMcpRoute) {
+          const codeHeader = req.headers['x-milo-2fa-code'];
+          if (typeof codeHeader === 'string' && codeHeader.trim()) {
+            const v = this.twoFactor.verifyChallenge({ code: codeHeader.trim(), fingerprint: auth.fingerprint });
+            verified = v.verified;
+          }
+        }
+        if (!verified) {
+          sendJson(res, 401, {
+            error: 'Two-factor authentication required',
+            twoFactorRequired: true,
+            twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken)
+          });
+          return;
+        }
+      }
+
+      # Protected 2FA management endpoints (setup, confirm, regenerate codes, config, disable)
+      if (pathname === '/api/2fa/setup' && method === 'POST') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const body = await readJsonBody(req, 8192);
+        const setup = await this.twoFactor.beginSetup({
+          fingerprint: auth.fingerprint,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          account: typeof body.account === 'string' ? body.account : auth.clientCn,
+          issuer: typeof body.issuer === 'string' ? body.issuer : 'Milo',
+          currentCode: typeof body.currentCode === 'string' ? body.currentCode : undefined
+        });
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_setup_begin', setup.label);
+        sendJson(res, 200, { setup });
+        return;
+      }
+
+      if (pathname === '/api/2fa/confirm' && method === 'POST') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const body = await readJsonBody(req, 8192);
+        const result = this.twoFactor.confirmSetup({
+          code: String(body.code ?? ''),
+          fingerprint: auth.fingerprint,
+          enforceOnMcp: typeof body.enforceOnMcp === 'boolean' ? body.enforceOnMcp : undefined
+        });
+        setTwoFactorCookie(res, result.sessionToken);
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_enabled', `codes=${result.remainingRecoveryCodes}`);
+        sendJson(res, 200, {
+          ...result,
+          twoFactor: this.twoFactor.getStatus(auth.fingerprint, result.sessionToken)
+        });
+        return;
+      }
+
+      if (pathname === '/api/2fa/recovery-codes/regenerate' && method === 'POST') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const body = await readJsonBody(req, 8192);
+        const result = this.twoFactor.regenerateRecoveryCodes({
+          code: String(body.code ?? ''),
+          fingerprint: auth.fingerprint
+        });
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_recovery_regen', `codes=${result.remainingRecoveryCodes}`);
+        sendJson(res, 200, {
+          ...result,
+          twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken)
+        });
+        return;
+      }
+
+      if (pathname === '/api/2fa/disable' && method === 'POST') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const body = await readJsonBody(req, 8192);
+        const result = this.twoFactor.disable({
+          code: String(body.code ?? ''),
+          fingerprint: auth.fingerprint
+        });
+        setTwoFactorCookie(res, null);
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_disabled', 'verified');
+        sendJson(res, 200, {
+          ...result,
+          twoFactor: this.twoFactor.getStatus(auth.fingerprint, null)
+        });
+        return;
+      }
+
+      if (pathname === '/api/2fa/config' && method === 'PATCH') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const body = await readJsonBody(req, 8192);
+        this.twoFactor.updateConfig({
+          enforceOnMcp: typeof body.enforceOnMcp === 'boolean' ? body.enforceOnMcp : undefined
+        });
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_config_update', `enforceOnMcp=${String(body.enforceOnMcp)}`);
+        sendJson(res, 200, { twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
+        return;
+      }
+
+      if (pathname === '/api/settings/concurrency') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        if (method === 'GET') {
+          sendJson(res, 200, { concurrency: this.opts.queue.getConcurrencyConfig() });
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req, 8192);
+          const hasMax = body.maxConcurrentSessions !== undefined;
+          const hasCodex = body.allowConcurrentCodex !== undefined;
+          if (!hasMax && !hasCodex) {
+            sendJson(res, 400, { error: 'Specify maxConcurrentSessions or allowConcurrentCodex' });
+            return;
+          }
+          if (hasMax && typeof body.maxConcurrentSessions !== 'number') {
+            sendJson(res, 400, { error: 'maxConcurrentSessions must be an integer' });
+            return;
+          }
+          if (hasCodex && typeof body.allowConcurrentCodex !== 'boolean') {
+            sendJson(res, 400, { error: 'allowConcurrentCodex must be a boolean' });
+            return;
+          }
+          const concurrency = this.opts.queue.updateConcurrencyConfig({
+            maxConcurrentSessions: hasMax ? (body.maxConcurrentSessions as number) : undefined,
+            allowConcurrentCodex: hasCodex ? (body.allowConcurrentCodex as boolean) : undefined
+          });
+          this.opts.db.logAudit(
+            auth.fingerprint,
+            auth.clientCn,
+            'settings_concurrency_update',
+            `max=${concurrency.maxConcurrentSessions},codex=${String(concurrency.allowConcurrentCodex)}`
+          );
+          sendJson(res, 200, { concurrency });
+          return;
+        }
+        sendJson(res, 405, { error: 'Method not allowed' });
+        return;
+      }
+
       # MCP Streamable HTTP endpoint
       if (pathname === '/mcp' && method === 'POST') {
         const body = (await readJsonBody(req)) as unknown as JsonRpcRequest;
@@ -344,26 +587,24 @@ export class DaemonServer {
         return sendJson(res, 200, push.info(auth.fingerprint));
       }
 
-      # Status & Vault routes
+      # Model catalog & provider discovery routes
+      if (pathname === '/api/providers' && method === 'GET') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const vaultStatus = this.opts.vault.getStatus();
+        sendJson(res, 200, {
+          providers: inspectProviders({
+            apiKeyConfigured: vaultStatus.authorizedClients > 0,
+            codexConfigured: vaultStatus.codexConfigured,
+            providerKeyNames: vaultStatus.providerKeyNames
+          })
+        });
+        return;
+      }
+
       if (pathname === '/api/models' && method === 'GET') {
         res.setHeader('Cache-Control', 'private, no-store');
         sendJson(res, 200, await this.catalog.read(this.opts.vault, this.opts.queue, auth.fingerprint,
           auth.unlockKey, url.searchParams.get('refresh') === '1'));
-        return;
-      }
-
-      if (pathname === '/api/status' && method === 'GET') {
-        sendJson(res, 200, {
-          status: 'ok',
-          startedAt: this.startedAt,
-          client: { cn: auth.clientCn, fingerprint: auth.fingerprint },
-          vault: this.opts.vault.getStatus(),
-          activeTaskId: this.opts.queue.getActiveTaskId(),
-          activeTaskIds: this.opts.queue.getActiveTaskIds(),
-          pendingHostActions: this.opts.db.countPendingHostActions(),
-          activeJobWatches: this.opts.db.countActiveJobWatches(),
-          clients: this.opts.vault.listClients()
-        });
         return;
       }
 
@@ -405,6 +646,7 @@ export class DaemonServer {
           hostActions: this.opts.db.listHostActions({ limit: 200 }),
           jobWatches: this.opts.queue.listJobWatchSnapshots({ status: 'all', limit: 100 }),
           vault: this.opts.vault.getStatus(),
+          concurrency: this.opts.queue.getConcurrencyConfig(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds()
         };
@@ -450,6 +692,40 @@ export class DaemonServer {
         return;
       }
 
+      if (pathname === '/api/projects/auto-sync' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = autoSyncWorkspaceProjects(
+          { db: this.opts.db, workspace: this.opts.workspace, queue: this.opts.queue },
+          {
+            scanDir: typeof body.scanDir === 'string' ? body.scanDir : undefined,
+            maxDepth: typeof body.maxDepth === 'number' ? body.maxDepth : undefined,
+            includeNonGit: body.includeNonGit === true
+          }
+        );
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'project_auto_sync', `added=${result.added.length}`);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/repos/add' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = addWorkspaceRepo(
+          { db: this.opts.db, workspace: this.opts.workspace, queue: this.opts.queue },
+          {
+            url: String(body.url ?? ''),
+            targetDir: typeof body.targetDir === 'string' ? body.targetDir : undefined,
+            branch: typeof body.branch === 'string' ? body.branch : undefined,
+            depth: typeof body.depth === 'number' ? body.depth : undefined,
+            projectName: typeof body.projectName === 'string' ? body.projectName : undefined,
+            autoAddProject: typeof body.autoAddProject === 'boolean' ? body.autoAddProject : true,
+            pullIfExists: typeof body.pullIfExists === 'boolean' ? body.pullIfExists : true
+          }
+        );
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'repo_add', `${result.action}:${result.directory}`);
+        sendJson(res, 201, result);
+        return;
+      }
+
       const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
       if (projectMatch && method === 'DELETE') {
         const projectId = decodeURIComponent(projectMatch[1]);
@@ -474,16 +750,12 @@ export class DaemonServer {
 
       if (pathname === '/api/sessions' && method === 'POST') {
         const body = await readJsonBody(req);
-        const projectId = String(body.projectId ?? '').trim();
-        if (!projectId) {
-          sendJson(res, 400, { error: 'projectId is required' });
-          return;
-        }
+        const rawProjectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
         const session = this.opts.db.createSession({
-          projectId,
+          projectId: rawProjectId || null,
           title: typeof body.title === 'string' ? body.title : undefined
         });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'session_create', `${session.id}:${projectId}`);
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'session_create', `${session.id}:${rawProjectId || 'general'}`);
         this.opts.queue.notifySessionsChanged();
         sendJson(res, 201, { session });
         return;
@@ -523,6 +795,7 @@ export class DaemonServer {
           tasks: this.opts.queue.listTasks(Number.isFinite(limit) ? limit : 100, sessionId),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
+          concurrency: this.opts.queue.getConcurrencyConfig(),
           vault: this.opts.vault.getStatus()
         });
         return;
@@ -734,6 +1007,26 @@ export class DaemonServer {
 
       if (pathname === '/api/audit' && method === 'GET') {
         sendJson(res, 200, { logs: this.opts.db.getAuditLogs(50) });
+        return;
+      }
+
+      if (pathname === '/api/usage' && method === 'GET') {
+        const range = normalizeUsageRange(url.searchParams.get('range'));
+        const source = normalizeUsageSource(url.searchParams.get('source'));
+        const sinceIso = rangeSinceIso(range);
+        const records = this.opts.db.listTokenUsage({
+          sinceIso,
+          authSource: source === 'all' ? undefined : source,
+          limit: 5000
+        });
+        const vaultStatus = this.opts.vault.getStatus();
+        const summary = buildUsageSummary(records, {
+          range,
+          source,
+          apiKeyConfigured: vaultStatus.authorizedClients > 0,
+          codexConfigured: Boolean(vaultStatus.codexConfigured)
+        });
+        sendJson(res, 200, summary);
         return;
       }
 

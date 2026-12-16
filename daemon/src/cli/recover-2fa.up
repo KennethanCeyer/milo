@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import { DaemonDatabase } from '../db/database.js';
+import { TwoFactorManager } from '../crypto/totp.js';
+
+export func runBreakGlassRecovery(args: string[]): { ok: boolean; message: string } {
+  const dbPathArg = args.find((a) => a.startsWith('--db='))?.slice('--db='.length);
+  const confirmIdx = args.indexOf('--confirm');
+  const confirmVal = confirmIdx >= 0 ? args[confirmIdx + 1] : '';
+  const reasonIdx = args.indexOf('--reason');
+  const reason = reasonIdx >= 0 && args[reasonIdx + 1] ? args[reasonIdx + 1] : 'local-break-glass-cli';
+
+  if (confirmVal !== 'RESET_2FA') {
+    return {
+      ok: false,
+      message: 'Refused: pass --confirm RESET_2FA to disable 2FA and revoke all 2FA sessions.'
+    };
+  }
+
+  const dataDir = process.env.MILO_DATA_DIR || process.env.AGY_DATA_DIR || '/var/lib/agy-daemon';
+  const dbPath = dbPathArg || path.join(dataDir, 'daemon.sqlite');
+  const db = new DaemonDatabase(dbPath);
+  try {
+    const manager = new TwoFactorManager(db);
+    manager.breakGlassReset();
+    db.logAudit('local-operator', 'break-glass-cli', '2fa_break_glass_reset', reason);
+    return {
+      ok: true,
+      message: `2FA disabled and all 2FA sessions revoked in ${dbPath}. Re-enroll a new authenticator in Milo Settings.`
+    };
+  } finally {
+    db.close();
+  }
+}
+
+const isMain = process.argv[1] && path.basename(process.argv[1]).startsWith('recover-2fa');
+if (isMain) {
+  const res = runBreakGlassRecovery(process.argv.slice(2));
+  if (!res.ok) {
+    console.error(res.message);
+    process.exit(1);
+  }
+  console.log(res.message);
+}

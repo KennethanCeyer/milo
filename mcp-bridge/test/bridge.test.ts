@@ -58,7 +58,9 @@ describe('MtlsMcpBridge', () => {
           caCertPath: ca.certPath,
           clientCertPath: pcClient.certPath,
           clientKeyPath: pcClient.keyPath,
-          unlockKeyPath: unlockPath
+          unlockKeyPath: unlockPath,
+          twoFactorToken: 'm2fa_test.n.m',
+          twoFactorCode: '123456'
         });
 
         // Direct forward
@@ -150,6 +152,31 @@ describe('MtlsMcpBridge', () => {
           unlockKeyPath: unlockPath
         });
         await expect(badBridge.forward({ jsonrpc: '2.0', id: 1, method: 'ping' })).rejects.toThrow(/Invalid JSON/);
+
+        // Exercise default port (443) and non-Error rejection formatting in attachStdio
+        const defaultPortBridge = new MtlsMcpBridge({
+          serverUrl: 'https://127.0.0.1',
+          caCertPath: ca.certPath,
+          clientCertPath: pcClient.certPath,
+          clientKeyPath: pcClient.keyPath,
+          unlockKeyPath: unlockPath
+        });
+        await expect(defaultPortBridge.forward({ jsonrpc: '2.0', id: 5, method: 'ping' })).rejects.toThrow();
+
+        const origForward = badBridge.forward.bind(badBridge);
+        badBridge.forward = () => Promise.reject('string-failure');
+        const inp3 = new PassThrough();
+        const out3 = new PassThrough();
+        const errOut3: string[] = [];
+        out3.on('data', (c) => {
+          for (const l of c.toString('utf8').split('\n')) if (l.trim()) errOut3.push(l.trim());
+        });
+        const rl3 = badBridge.attachStdio(inp3, out3);
+        inp3.write(`${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'ping' })}\n`);
+        await new Promise((r) => setTimeout(r, 80));
+        rl3.close();
+        expect(JSON.parse(errOut3[0]).error.message).toBe('string-failure');
+        badBridge.forward = origForward;
       } finally {
         await new Promise<void>((r) => rawServer.close(() => r()));
       }

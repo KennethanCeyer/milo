@@ -1,0 +1,129 @@
+import { useState } from 'react';
+import type { DaemonApiClient, TwoFactorStatus } from '../api/client';
+
+interface TwoFactorGateProps {
+  api: DaemonApiClient;
+  twoFactor: TwoFactorStatus;
+  onVerified: (next: TwoFactorStatus) => void;
+  onRecovered: (next: TwoFactorStatus) => void;
+}
+
+export func TwoFactorGate({
+  api,
+  twoFactor,
+  onVerified,
+  onRecovered
+}: TwoFactorGateProps) {
+  const [code, setCode] = useState('');
+  const [recoveryMode, setRecoveryMode] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (resetOnRecovery = false) => {
+    const clean = code.trim();
+    if (!clean) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (recoveryMode && resetOnRecovery) {
+        const res = await api.recoverTwoFactor(clean);
+        onRecovered(res.twoFactor);
+      } else {
+        const res = await api.verifyTwoFactor(clean);
+        onVerified(res.twoFactor);
+      }
+      setCode('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Verification failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="twofa-gate" data-testid="twofa-gate">
+      <div className="twofa-gate-card">
+        <div className="twofa-gate-icon">
+          <i className="ri-shield-keyhole-line" aria-hidden="true" />
+        </div>
+        <h1 className="twofa-gate-title">
+          {recoveryMode ? 'Two-Factor Recovery' : 'Two-Factor Verification'}
+        </h1>
+        <p className="twofa-gate-sub">
+          {recoveryMode
+            ? 'Enter one of your 16-character recovery codes from KeePass or your offline backup.'
+            : `Enter the 6-digit code from ${twoFactor.label || 'Google Authenticator or KeePass'}.`}
+        </p>
+
+        {twoFactor.retryAfterSec > 0 && (
+          <div className="send-error" role="alert">
+            <i className="ri-lock-line" aria-hidden="true" />
+            <span>Locked due to failed attempts. Retry in {twoFactor.retryAfterSec}s.</span>
+          </div>
+        )}
+
+        {error && (
+          <div className="send-error" role="alert" data-testid="twofa-gate-error">
+            <i className="ri-error-warning-line" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <form
+          className="twofa-gate-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSubmit(false);
+          }}
+        >
+          <input
+            className="field-input mono twofa-gate-input"
+            data-testid="twofa-gate-input"
+            inputMode={recoveryMode ? 'text' : 'numeric'}
+            autoComplete="one-time-code"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            placeholder={recoveryMode ? 'XXXX-XXXX-XXXX-XXXX' : '123456'}
+            aria-label={recoveryMode ? 'Recovery code' : '6-digit verification code'}
+          />
+
+          <button
+            type="submit"
+            className="primary-btn"
+            data-testid="twofa-gate-submit-btn"
+            disabled={submitting || !code.trim()}
+          >
+            <i className="ri-shield-check-line" aria-hidden="true" />
+            <span>{recoveryMode ? 'Sign In With Recovery Code' : 'Verify Code'}</span>
+          </button>
+
+          {recoveryMode && (
+            <button
+              type="button"
+              className="secondary-btn"
+              data-testid="twofa-gate-reset-btn"
+              disabled={submitting || !code.trim()}
+              onClick={() => void handleSubmit(true)}
+            >
+              <i className="ri-refresh-line" aria-hidden="true" />
+              <span>Disable Lost 2FA & Re-Enroll</span>
+            </button>
+          )}
+        </form>
+
+        <button
+          type="button"
+          className="inline-text-btn twofa-gate-switch"
+          data-testid="twofa-gate-toggle-recovery"
+          onClick={() => {
+            setRecoveryMode((v) => !v);
+            setCode('');
+            setError(null);
+          }}
+        >
+          {recoveryMode ? 'Back to 6-digit authenticator code' : 'Lost authenticator? Use a recovery code'}
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -9,7 +9,7 @@ import cancel
 import HttpResponse from uplift.protocol.http_codec
 import Context from uplift.app.context
 import TestRequest, TestClient from uplift.testing.testing
-import MiloServerConfig, loadMiloConfigFromEnv from config
+import MiloServerConfig, loadMiloConfigFromEnv, readEnvWithFallback from config
 import normalizeMiloFingerprint, isFingerprintPermitted from auth
 import MiloHealthDto, MiloEnqueueDto, MiloProjectDto, MiloErrorDto from controllers
 import probeMiloUpstreamHealth, buildUpstreamWireRequest from proxy
@@ -294,9 +294,11 @@ test "milo in-process route groups openapi 3.1 schema and auth policy with mock 
 
     # 3. Every nested @routeGroup endpoint executes directly through UpliftApp.handle
     assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/providers"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/models"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/events"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/audit"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/usage?range=30d"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/push"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("PUT", "/api/push"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
     assertEq(app.handle(withMiloAuth(TestRequest("DELETE", "/api/push"), "s3cr3t", "aa:11", "cli").toHttpRequest()).statusCode, 200)
@@ -427,9 +429,36 @@ test "milo in-process route groups openapi 3.1 schema and auth policy with mock 
     assertFalse(probeMiloUpstreamHealth("127.0.0.1", 1))
     assertFalse(probeMiloUpstreamHealth("127.0.0.1", 0))
 
-    # 8. Bad config validation & bind failure
-    badPortCfg = MiloServerConfig("", 70000, 1)
+    # 8. Bad config validation, env fallback, allowlist deny, proxy plain/SSE stub branches, & bind failure
+    badHostCfg = MiloServerConfig("", 8080, 1)
+    assertTrue(badHostCfg.validate() != "")
+    badPortCfg = MiloServerConfig("127.0.0.1", 70000, 1)
     assertTrue(badPortCfg.validate() != "")
+    badWorkersCfg = MiloServerConfig("127.0.0.1", 8080, 1)
+    badWorkersCfg.workers = 100
+    assertTrue(badWorkersCfg.validate() != "")
+    badRlCfg = MiloServerConfig("127.0.0.1", 8080, 1)
+    badRlCfg.rateLimitPerMinute = 0
+    assertTrue(badRlCfg.validate() != "")
+    assertEq(readEnvWithFallback("MILO_UNSET_KEY_XYZ", "AGY_UNSET_KEY_XYZ"), "")
+
+    cfgAllow = MiloServerConfig("127.0.0.1", 0, 1)
+    cfgAllow.trustedProxySecret = "allow-sec"
+    cfgAllow.allowedFingerprints = "AA:11"
+    appAllow = buildMiloApp(cfgAllow)
+    assertEq(appAllow.handle(withMiloAuth(TestRequest("GET", "/api/status"), "allow-sec", "bb:22", "cli").toHttpRequest()).statusCode, 403)
+    appAllow.release()
+
+    mock.stub("milo.upstream", "{\"plain\":true}")
+    rPlain = app.handle(withMiloAuth(TestRequest("GET", "/api/status"), "s3cr3t", "aa:11", "cli").toHttpRequest())
+    assertEq(rPlain.statusCode, 200)
+    assertTrue(rPlain.body.contains("\"plain\":true"))
+
+    mock.stub("milo.upstream", "SSE|event: ping\ndata: {}\n\n")
+    rSse = app.handle(withMiloAuth(TestRequest("GET", "/api/events"), "s3cr3t", "aa:11", "cli").toHttpRequest())
+    assertEq(rSse.statusCode, 200)
+    assertTrue(rSse.body.contains("event: ping"))
+
     assertEq(app.bind("", 70000), -1)
 
     app.release()
@@ -554,6 +583,54 @@ test "milo uplift server detached SSE proxy never blocks concurrent health check
     app.serveBlocking(false)
     assertEq(down cliSse, 1)
     assertEq(down upSse, 1)
+
+    app.release()
+    mock.resetAll()
+}
+
+test "milo uplift server 2fa repo and project auto-sync routes" {
+    mock.resetAll()
+    mock.stub("milo.upstream", "200|{\"ok\":true}")
+
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "s2fa"
+    app = buildMiloApp(cfg)
+
+    authHeaders = Map<str, str>()
+    authHeaders["x-proxy-secret"] = "s2fa"
+    authHeaders["x-client-cert-verify"] = "SUCCESS"
+    authHeaders["x-client-cert-fingerprint"] = "AABBCCDD"
+    authHeaders["x-client-cert-cn"] = "iphone"
+    authHeaders["x-milo-2fa-token"] = "m2fa_demo.n.m"
+    authHeaders["x-milo-2fa-code"] = "123456"
+    authHeaders["cookie"] = "milo_2fa_token=m2fa_demo.n.m"
+
+    routes = [
+        ["GET", "/api/2fa/status"],
+        ["POST", "/api/2fa/setup"],
+        ["POST", "/api/2fa/confirm"],
+        ["POST", "/api/2fa/verify"],
+        ["POST", "/api/2fa/recover"],
+        ["POST", "/api/2fa/recovery-codes/regenerate"],
+        ["POST", "/api/2fa/disable"],
+        ["PATCH", "/api/2fa/config"],
+        ["GET", "/api/settings/concurrency"],
+        ["PATCH", "/api/settings/concurrency"],
+        ["POST", "/api/projects/auto-sync"],
+        ["POST", "/api/repos/add"]
+    ]
+    for i in range(len(routes)) {
+        m = routes[i][0]
+        p = routes[i][1]
+        req = HttpRequest()
+        req.method = m
+        req.path = p
+        req.headers = authHeaders
+        req.valid = true
+        req.complete = true
+        res = app.handle(req)
+        assertEq(res.statusCode, 200)
+    }
 
     app.release()
     mock.resetAll()

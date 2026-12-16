@@ -14,7 +14,7 @@ export interface ProjectRecord {
 
 export interface SessionRecord {
   id: string;
-  projectId: string;
+  projectId: string | null;
   projectName: string;
   projectDirectory: string;
   title: string;
@@ -23,6 +23,83 @@ export interface SessionRecord {
   taskCount: number;
   runningCount: number;
   queuedCount: number;
+}
+
+export interface TwoFactorConfigRecord {
+  enabled: boolean;
+  secret: string | null;
+  label: string;
+  account: string;
+  issuer: string;
+  lastUsedStep: number;
+  enforceOnMcp: boolean;
+  enabledAt: string | null;
+  pendingSecret: string | null;
+  pendingLabel: string | null;
+  pendingAccount: string | null;
+  pendingIssuer: string | null;
+  pendingExpiresAt: string | null;
+  sessionSigningKey: string;
+}
+
+export interface RecoveryCodeRecord {
+  id: string;
+  saltHex: string;
+  hashHex: string;
+  usedAt: string | null;
+}
+
+export interface TwoFactorSessionRecord {
+  id: string;
+  fingerprint: string;
+  tokenHash: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+}
+
+export interface TwoFactorAttemptRecord {
+  fingerprint: string;
+  failedAttempts: number;
+  lockedUntil: string | null;
+  updatedAt: string;
+}
+
+export interface TokenUsageRecord {
+  id: number;
+  taskId: string | null;
+  sessionId: string | null;
+  projectId: string | null;
+  projectName: string;
+  sessionTitle: string;
+  provider: string;
+  authSource: 'api_key' | 'oauth';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  createdAt: string;
+}
+
+export interface RecordTokenUsageInput {
+  taskId?: string | null;
+  sessionId?: string | null;
+  projectId?: string | null;
+  projectName?: string;
+  sessionTitle?: string;
+  provider: string;
+  authSource: 'api_key' | 'oauth';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens?: number;
+  cachedTokens?: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  createdAt?: string;
 }
 
 export interface TaskRecord {
@@ -300,7 +377,7 @@ export class DaemonDatabase {
 
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
         title TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -413,7 +490,110 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_job_watches_status_next ON job_watches(status, next_check_at);
+
+      CREATE TABLE IF NOT EXISTS two_factor_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        secret TEXT,
+        label TEXT NOT NULL DEFAULT 'Authenticator App',
+        account TEXT NOT NULL DEFAULT 'operator',
+        issuer TEXT NOT NULL DEFAULT 'Milo',
+        last_used_step INTEGER NOT NULL DEFAULT -1,
+        enforce_on_mcp INTEGER NOT NULL DEFAULT 1,
+        enabled_at TEXT,
+        pending_secret TEXT,
+        pending_label TEXT,
+        pending_account TEXT,
+        pending_issuer TEXT,
+        pending_expires_at TEXT,
+        session_signing_key TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE TABLE IF NOT EXISTS two_factor_recovery_codes (
+        id TEXT PRIMARY KEY,
+        salt_hex TEXT NOT NULL,
+        hash_hex TEXT NOT NULL,
+        used_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS two_factor_sessions (
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        token_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_2fa_sessions_fp ON two_factor_sessions(fingerprint, expires_at);
+
+      CREATE TABLE IF NOT EXISTS two_factor_attempts (
+        fingerprint TEXT PRIMARY KEY,
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS token_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        project_name TEXT NOT NULL DEFAULT 'General',
+        session_title TEXT NOT NULL DEFAULT 'General',
+        provider TEXT NOT NULL,
+        auth_source TEXT NOT NULL DEFAULT 'api_key',
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        thought_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);
+      CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id);
+      CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project_id);
+
+      CREATE TABLE IF NOT EXISTS daemon_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
+
+    # Safe migration: allow project_id NULL on sessions created by older schemas
+    const sessionCols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string; notnull: number }>;
+    const projCol = sessionCols.find((c) => c.name === 'project_id');
+    if (projCol && Number(projCol.notnull) === 1.0) {
+      this.db.exec(`PRAGMA foreign_keys = OFF`);
+      try {
+        this.db.exec(`
+          BEGIN IMMEDIATE;
+          CREATE TABLE sessions_v2 (
+            id TEXT PRIMARY KEY,
+            project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO sessions_v2 (id, project_id, title, created_at, updated_at)
+          SELECT id, project_id, title, created_at, updated_at FROM sessions;
+          DROP TABLE sessions;
+          ALTER TABLE sessions_v2 RENAME TO sessions;
+          CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
+          COMMIT;
+        `);
+      } catch (err) {
+        this.db.exec(`ROLLBACK`);
+        throw err;
+      } finally {
+        this.db.exec(`PRAGMA foreign_keys = ON`);
+      }
+    }
 
     # Safe migration for existing databases created before session_id existed
     const cols = this.db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>;
@@ -493,6 +673,32 @@ export class DaemonDatabase {
     else { this.db.prepare('DELETE FROM push_subscriptions WHERE fingerprint = ?').run(fp); }
   }
 
+  # ---- Daemon Settings ----
+
+  getSetting(key: string): string | null {
+    const clean = key.trim();
+    if (!clean) return null;
+    const row = this.db
+      .prepare(`SELECT value FROM daemon_settings WHERE key = ?`)
+      .get(clean) as { value?: string } | undefined;
+    return row && typeof row.value === 'string' ? row.value : null;
+  }
+
+  setSetting(key: string, value: string): void {
+    const clean = key.trim();
+    if (!clean) throw new Error('Setting key cannot be empty');
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO daemon_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value = excluded.value,
+          updated_at = excluded.updated_at
+      `)
+      .run(clean, value, now);
+  }
+
   # ---- Projects ----
 
   createProject(input: { name: string; directory: string }): ProjectRecord {
@@ -512,6 +718,12 @@ export class DaemonDatabase {
     return row ? this.mapProject(row) : null;
   }
 
+  findProjectByDirectory(directory: string): ProjectRecord | null {
+    const clean = directory.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const row = this.db.prepare(`SELECT * FROM projects WHERE directory = ? LIMIT 1`).get(clean) as Record<string, unknown> | undefined;
+    return row ? this.mapProject(row) : null;
+  }
+
   listProjects(): ProjectRecord[] {
     const rows = this.db.prepare(`SELECT * FROM projects ORDER BY created_at ASC`).all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapProject(r));
@@ -524,29 +736,34 @@ export class DaemonDatabase {
 
   # ---- Sessions ----
 
-  createSession(input: { projectId: string; title?: string }): SessionRecord {
-    const project = this.getProject(input.projectId);
-    if (!project) {
-      throw new Error('Project not found: a project must be selected before creating a session');
+  createSession(input: { projectId?: string | null; title?: string }): SessionRecord {
+    const rawProjectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
+    let resolvedProjectId: string | null = null;
+    if (rawProjectId) {
+      const project = this.getProject(rawProjectId);
+      if (!project) {
+        throw new Error('Project not found: select a valid project or omit projectId for a general session');
+      }
+      resolvedProjectId = project.id;
     }
     const id = `ses_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const title = (input.title ?? '').trim() || 'New session';
     this.db
       .prepare(`INSERT INTO sessions (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(id, project.id, title, now, now);
+      .run(id, resolvedProjectId, title, now, now);
     return this.getSession(id)!;
   }
 
   getSession(id: string): SessionRecord | null {
     const row = this.db
       .prepare(`
-        SELECT s.*, p.name AS project_name, p.directory AS project_directory,
+        SELECT s.*, COALESCE(p.name, 'General') AS project_name, COALESCE(p.directory, '') AS project_directory,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'running') AS running_count,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count
         FROM sessions s
-        JOIN projects p ON p.id = s.project_id
+        LEFT JOIN projects p ON p.id = s.project_id
         WHERE s.id = ?
       `)
       .get(id) as Record<string, unknown> | undefined;
@@ -556,12 +773,12 @@ export class DaemonDatabase {
   listSessions(): SessionRecord[] {
     const rows = this.db
       .prepare(`
-        SELECT s.*, p.name AS project_name, p.directory AS project_directory,
+        SELECT s.*, COALESCE(p.name, 'General') AS project_name, COALESCE(p.directory, '') AS project_directory,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'running') AS running_count,
           (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count
         FROM sessions s
-        JOIN projects p ON p.id = s.project_id
+        LEFT JOIN projects p ON p.id = s.project_id
         ORDER BY s.updated_at DESC
       `)
       .all() as Array<Record<string, unknown>>;
@@ -1471,6 +1688,400 @@ export class DaemonDatabase {
     };
   }
 
+  # ---- Two-Factor Authentication (Optional TOTP + Recovery Codes) ----
+
+  private ensureTwoFactorRow(): void {
+    const existing = this.db.prepare(`SELECT id FROM two_factor_config WHERE id = 1`).get();
+    if (!existing) {
+      const signingKey = crypto.randomBytes(32).toString('hex');
+      this.db
+        .prepare(`INSERT INTO two_factor_config (id, enabled, session_signing_key) VALUES (1, 0, ?)`)
+        .run(signingKey);
+    }
+  }
+
+  ensureTwoFactorSigningKey(signingKey: string): void {
+    this.ensureTwoFactorRow();
+    const row = this.db.prepare(`SELECT session_signing_key FROM two_factor_config WHERE id = 1`).get() as { session_signing_key?: string } | undefined;
+    if (!row?.session_signing_key) {
+      this.db.prepare(`UPDATE two_factor_config SET session_signing_key = ? WHERE id = 1`).run(signingKey);
+    }
+  }
+
+  getTwoFactorConfig(): TwoFactorConfigRecord | null {
+    const row = this.db.prepare(`SELECT * FROM two_factor_config WHERE id = 1`).get() as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      enabled: Number(row.enabled ?? 0) === 1.0,
+      secret: row.secret ? String(row.secret) : null,
+      label: String(row.label ?? 'Authenticator App'),
+      account: String(row.account ?? 'operator'),
+      issuer: String(row.issuer ?? 'Milo'),
+      lastUsedStep: Number(row.last_used_step ?? -1),
+      enforceOnMcp: Number(row.enforce_on_mcp ?? 1) === 1.0,
+      enabledAt: row.enabled_at ? String(row.enabled_at) : null,
+      pendingSecret: row.pending_secret ? String(row.pending_secret) : null,
+      pendingLabel: row.pending_label ? String(row.pending_label) : null,
+      pendingAccount: row.pending_account ? String(row.pending_account) : null,
+      pendingIssuer: row.pending_issuer ? String(row.pending_issuer) : null,
+      pendingExpiresAt: row.pending_expires_at ? String(row.pending_expires_at) : null,
+      sessionSigningKey: String(row.session_signing_key ?? '')
+    };
+  }
+
+  setPendingTwoFactorSetup(input: {
+    pendingSecret: string;
+    pendingLabel: string;
+    pendingAccount: string;
+    pendingIssuer: string;
+    pendingExpiresAt: string;
+  }): void {
+    this.ensureTwoFactorRow();
+    this.db
+      .prepare(`
+        UPDATE two_factor_config
+        SET pending_secret = ?,
+            pending_label = ?,
+            pending_account = ?,
+            pending_issuer = ?,
+            pending_expires_at = ?
+        WHERE id = 1
+      `)
+      .run(input.pendingSecret, input.pendingLabel, input.pendingAccount, input.pendingIssuer, input.pendingExpiresAt);
+  }
+
+  clearPendingTwoFactorSetup(): void {
+    this.db
+      .prepare(`
+        UPDATE two_factor_config
+        SET pending_secret = NULL,
+            pending_label = NULL,
+            pending_account = NULL,
+            pending_issuer = NULL,
+            pending_expires_at = NULL
+        WHERE id = 1
+      `)
+      .run();
+  }
+
+  activateTwoFactor(input: {
+    secret: string;
+    label: string;
+    account: string;
+    issuer: string;
+    lastUsedStep: number;
+    enforceOnMcp: boolean;
+    enabledAt: string;
+    recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>;
+  }): void {
+    this.ensureTwoFactorRow();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(`
+          UPDATE two_factor_config
+          SET enabled = 1,
+              secret = ?,
+              label = ?,
+              account = ?,
+              issuer = ?,
+              last_used_step = ?,
+              enforce_on_mcp = ?,
+              enabled_at = ?,
+              pending_secret = NULL,
+              pending_label = NULL,
+              pending_account = NULL,
+              pending_issuer = NULL,
+              pending_expires_at = NULL
+          WHERE id = 1
+        `)
+        .run(
+          input.secret,
+          input.label,
+          input.account,
+          input.issuer,
+          input.lastUsedStep,
+          input.enforceOnMcp ? 1 : 0,
+          input.enabledAt
+        );
+      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
+      const ins = this.db.prepare(
+        `INSERT INTO two_factor_recovery_codes (id, salt_hex, hash_hex, used_at) VALUES (?, ?, ?, NULL)`
+      );
+      for (const rc of input.recoveryCodes) {
+        ins.run(rc.id, rc.saltHex, rc.hashHex);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  replaceRecoveryCodes(recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
+      const ins = this.db.prepare(
+        `INSERT INTO two_factor_recovery_codes (id, salt_hex, hash_hex, used_at) VALUES (?, ?, ?, NULL)`
+      );
+      for (const rc of recoveryCodes) {
+        ins.run(rc.id, rc.saltHex, rc.hashHex);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  updateTwoFactorLastStep(step: number): void {
+    this.db.prepare(`UPDATE two_factor_config SET last_used_step = ? WHERE id = 1`).run(step);
+  }
+
+  updateTwoFactorEnforceMcp(enforce: boolean): void {
+    this.ensureTwoFactorRow();
+    this.db.prepare(`UPDATE two_factor_config SET enforce_on_mcp = ? WHERE id = 1`).run(enforce ? 1 : 0);
+  }
+
+  disableTwoFactor(): void {
+    this.ensureTwoFactorRow();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(`
+          UPDATE two_factor_config
+          SET enabled = 0,
+              secret = NULL,
+              last_used_step = -1,
+              enabled_at = NULL,
+              pending_secret = NULL,
+              pending_label = NULL,
+              pending_account = NULL,
+              pending_issuer = NULL,
+              pending_expires_at = NULL
+          WHERE id = 1
+        `)
+        .run();
+      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
+      this.db.prepare(`UPDATE two_factor_sessions SET revoked_at = ? WHERE revoked_at IS NULL`).run(new Date().toISOString());
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  listUnusedRecoveryCodes(): RecoveryCodeRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM two_factor_recovery_codes WHERE used_at IS NULL`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      saltHex: String(r.salt_hex),
+      hashHex: String(r.hash_hex),
+      usedAt: r.used_at ? String(r.used_at) : null
+    }));
+  }
+
+  countRecoveryCodes(): { remaining: number; total: number } {
+    const row = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN used_at IS NULL THEN 1 ELSE 0 END) AS remaining
+        FROM two_factor_recovery_codes
+      `)
+      .get() as { total?: number; remaining?: number } | undefined;
+    return {
+      total: Number(row?.total ?? 0),
+      remaining: Number(row?.remaining ?? 0)
+    };
+  }
+
+  consumeRecoveryCode(id: string, usedAt: string): boolean {
+    const info = this.db
+      .prepare(`UPDATE two_factor_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL`)
+      .run(usedAt, id);
+    return Number(info.changes) > 0.0;
+  }
+
+  createTwoFactorSession(input: { id: string; fingerprint: string; tokenHash: string; expiresAt: string }): void {
+    this.db
+      .prepare(`
+        INSERT INTO two_factor_sessions (id, fingerprint, token_hash, created_at, expires_at, revoked_at)
+        VALUES (?, ?, ?, ?, ?, NULL)
+      `)
+      .run(input.id, input.fingerprint, input.tokenHash, new Date().toISOString(), input.expiresAt);
+  }
+
+  getTwoFactorSession(id: string): TwoFactorSessionRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM two_factor_sessions WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      fingerprint: String(row.fingerprint),
+      tokenHash: String(row.token_hash),
+      createdAt: String(row.created_at),
+      expiresAt: String(row.expires_at),
+      revokedAt: row.revoked_at ? String(row.revoked_at) : null
+    };
+  }
+
+  revokeAllTwoFactorSessions(): void {
+    this.db.prepare(`UPDATE two_factor_sessions SET revoked_at = ? WHERE revoked_at IS NULL`).run(new Date().toISOString());
+  }
+
+  getTwoFactorAttempt(fingerprint: string): TwoFactorAttemptRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM two_factor_attempts WHERE fingerprint = ?`)
+      .get(fingerprint) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      fingerprint: String(row.fingerprint),
+      failedAttempts: Number(row.failed_attempts ?? 0),
+      lockedUntil: row.locked_until ? String(row.locked_until) : null,
+      updatedAt: String(row.updated_at)
+    };
+  }
+
+  upsertTwoFactorAttempt(fingerprint: string, failedAttempts: number, lockedUntil: string | null): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO two_factor_attempts (fingerprint, failed_attempts, locked_until, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(fingerprint) DO UPDATE SET
+          failed_attempts = excluded.failed_attempts,
+          locked_until = excluded.locked_until,
+          updated_at = excluded.updated_at
+      `)
+      .run(fingerprint, failedAttempts, lockedUntil, now);
+  }
+
+  clearTwoFactorAttempt(fingerprint: string): void {
+    this.db.prepare(`DELETE FROM two_factor_attempts WHERE fingerprint = ?`).run(fingerprint);
+  }
+
+  # ---- Token Usage & Cost Tracking ----
+
+  recordTokenUsage(input: RecordTokenUsageInput): TokenUsageRecord {
+    const now = input.createdAt ?? new Date().toISOString();
+    const taskId = this.resolveExistingTaskId(input.taskId);
+    const sessionId = this.resolveExistingSessionId(input.sessionId);
+    const rawProjectId = (input.projectId ?? '').trim();
+    const projectId = rawProjectId && this.getProject(rawProjectId) ? rawProjectId : null;
+    const projectName = (input.projectName ?? '').trim() || 'General';
+    const sessionTitle = (input.sessionTitle ?? '').trim() || 'General';
+    const authSource = input.authSource === 'oauth' ? 'oauth' : 'api_key';
+    const inputTokens = Math.max(0.0, Math.trunc(input.inputTokens));
+    const outputTokens = Math.max(0.0, Math.trunc(input.outputTokens));
+    const thoughtTokens = Math.max(0.0, Math.trunc(input.thoughtTokens ?? 0.0));
+    const cachedTokens = Math.max(0.0, Math.trunc(input.cachedTokens ?? 0.0));
+    const totalTokens = Math.max(inputTokens + outputTokens + thoughtTokens, Math.trunc(input.totalTokens));
+    const estimatedCostUsd = Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0.0 ? input.estimatedCostUsd : 0.0;
+
+    const info = this.db
+      .prepare(`
+        INSERT INTO token_usage (
+          task_id, session_id, project_id, project_name, session_title,
+          provider, auth_source, model,
+          input_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
+          estimated_cost_usd, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        taskId,
+        sessionId,
+        projectId,
+        projectName,
+        sessionTitle,
+        input.provider.trim() || 'gemini',
+        authSource,
+        input.model.trim() || 'unknown',
+        inputTokens,
+        outputTokens,
+        thoughtTokens,
+        cachedTokens,
+        totalTokens,
+        estimatedCostUsd,
+        now
+      );
+
+    return {
+      id: Number(info.lastInsertRowid),
+      taskId,
+      sessionId,
+      projectId,
+      projectName,
+      sessionTitle,
+      provider: input.provider.trim() || 'gemini',
+      authSource,
+      model: input.model.trim() || 'unknown',
+      inputTokens,
+      outputTokens,
+      thoughtTokens,
+      cachedTokens,
+      totalTokens,
+      estimatedCostUsd,
+      createdAt: now
+    };
+  }
+
+  listTokenUsage(opts?: { sinceIso?: string; authSource?: 'api_key' | 'oauth'; limit?: number }): TokenUsageRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.sinceIso) {
+      clauses.push(`u.created_at >= ?`);
+      params.push(opts.sinceIso);
+    }
+    if (opts?.authSource) {
+      clauses.push(`u.auth_source = ?`);
+      params.push(opts.authSource);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
+      ? Math.max(1.0, Math.min(10_000.0, Math.trunc(opts.limit)))
+      : 5000.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT
+          u.*,
+          COALESCE(p.name, u.project_name, 'General') AS resolved_project_name,
+          COALESCE(s.title, u.session_title, 'General') AS resolved_session_title
+        FROM token_usage u
+        LEFT JOIN projects p ON p.id = u.project_id
+        LEFT JOIN sessions s ON s.id = u.session_id
+        ${where}
+        ORDER BY u.created_at DESC, u.id DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      id: Number(r.id),
+      taskId: r.task_id ? String(r.task_id) : null,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      projectId: r.project_id ? String(r.project_id) : null,
+      projectName: String(r.resolved_project_name ?? r.project_name ?? 'General'),
+      sessionTitle: String(r.resolved_session_title ?? r.session_title ?? 'General'),
+      provider: String(r.provider ?? 'gemini'),
+      authSource: String(r.auth_source ?? 'api_key') === 'oauth' ? 'oauth' : 'api_key',
+      model: String(r.model ?? 'unknown'),
+      inputTokens: Number(r.input_tokens ?? 0),
+      outputTokens: Number(r.output_tokens ?? 0),
+      thoughtTokens: Number(r.thought_tokens ?? 0),
+      cachedTokens: Number(r.cached_tokens ?? 0),
+      totalTokens: Number(r.total_tokens ?? 0),
+      estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
+      createdAt: String(r.created_at)
+    }));
+  }
+
   private mapHostAction(r: Record<string, unknown>): HostActionRecord {
     return {
       id: String(r.id),
@@ -1504,9 +2115,9 @@ export class DaemonDatabase {
   private mapSession(r: Record<string, unknown>): SessionRecord {
     return {
       id: String(r.id),
-      projectId: String(r.project_id),
-      projectName: String(r.project_name),
-      projectDirectory: String(r.project_directory),
+      projectId: r.project_id ? String(r.project_id) : null,
+      projectName: String(r.project_name ?? 'General'),
+      projectDirectory: String(r.project_directory ?? ''),
       title: String(r.title),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),

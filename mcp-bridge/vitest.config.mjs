@@ -8,6 +8,7 @@ export default defineConfig({
     include: ['test/**/*.test.{ts,js,mjs}'],
     coverage: {
       provider: 'v8',
+      extension: ['.up', '.upx'],
       reporter: ['text', 'json-summary'],
       include: ['src/**/*.up'],
       exclude: ['src/index.up'],

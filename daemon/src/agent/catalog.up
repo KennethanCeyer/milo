@@ -1,13 +1,33 @@
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { QueueManager } from '../queue/manager.js';
+import { listAiderModels, listClaudeModels, listGeminiCliModels, listOpenCodeModels } from './cli-agents.js';
 import { listCodexModels } from './codex.js';
-import { isCodex, listGeminiModels, type ModelOption } from './models.js';
+import { listGeminiModels, type ModelOption } from './models.js';
+import {
+  AGENT_PROVIDER_ORDER,
+  detectModelProvider,
+  inspectProviders,
+  providerDisplayName,
+  validateModelId,
+  type AgentProviderId,
+  type AgentProviderInfo
+} from './providers.js';
 
-type Source = 'gemini' | 'codex';
-type Catalog = { models: ModelOption[]; stale: Source[] };
+export type Catalog = {
+  models: ModelOption[];
+  stale: AgentProviderId[];
+  providers: AgentProviderInfo[];
+};
 
 export class ModelCatalog {
-  private cache: Record<Source, ModelOption[]> = { gemini: [], codex: [] };
+  private cache: Record<AgentProviderId, ModelOption[]> = {
+    gemini: [],
+    codex: [],
+    claude: [],
+    opencode: [],
+    'gemini-cli': [],
+    aider: []
+  };
   private pending?: Promise<Catalog>;
   private last?: Catalog;
   private updated = 0.0;
@@ -16,28 +36,76 @@ export class ModelCatalog {
     if (this.pending) return this.pending;
     const age = Date.now() - this.updated;
     if (this.last && age < (force ? 10_000.0 : this.last.stale.length ? 60_000.0 : 3_600_000.0)) return Promise.resolve(this.last);
-    # A running task owns the CLI refresh token. Never open a second copy.
-    if (queue.isProcessing()) return Promise.resolve(this.last ?? { models: [], stale: ['gemini', 'codex'] });
+    const vaultStatus = vault.getStatus();
+    const providers = inspectProviders({
+      apiKeyConfigured: vaultStatus.authorizedClients > 0,
+      codexConfigured: vaultStatus.codexConfigured,
+      providerKeyNames: vaultStatus.providerKeyNames
+    });
+    # A running task may own a CLI refresh token. Never open a second copy while active.
+    if (queue.isProcessing()) {
+      return Promise.resolve(this.last ?? { models: [], stale: ['gemini', 'codex'], providers });
+    }
     const locked = !vault.isUnlocked();
     if (locked) {
       if (!key) throw Object.assign(new Error('Unlock key required for model discovery'), { statusCode: 403 });
       vault.unlock(fingerprint, key);
     }
     try {
-      const stale: Source[] = [];
-      const refresh = async (source: Source, load: () => Promise<ModelOption[]>) => {
+      const stale: AgentProviderId[] = [];
+      const refresh = async (source: AgentProviderId, load: () => Promise<ModelOption[]>) => {
         try {
           const models = await load();
           if (!models.length) throw new Error('Empty catalog');
           this.cache[source] = models;
-        } catch { stale.push(source); }
+        } catch {
+          stale.push(source);
+        }
       };
-      # Both loaders acquire their credentials synchronously before relocking.
-      const loads = [refresh('gemini', () => listGeminiModels(vault.getDecryptedKey()))];
-      if (vault.getStatus().codexConfigured) loads.push(refresh('codex', () => listCodexModels(vault.getCodexAuth())));
+
+      const providerMap = new Map(providers.map((p) => [p.id, p]));
+      # Synchronously capture vault credentials before relocking in finally.
+      const geminiKey = vault.getDecryptedKey();
+      const loads: Array<Promise<void>> = [refresh('gemini', () => listGeminiModels(geminiKey))];
+
+      if (vaultStatus.codexConfigured) {
+        const codexAuth = vault.getCodexAuth();
+        loads.push(refresh('codex', () => listCodexModels(codexAuth)));
+      } else {
+        this.cache.codex = [];
+      }
+
+      if (providerMap.get('claude')?.available) {
+        loads.push(refresh('claude', () => listClaudeModels()));
+      } else {
+        this.cache.claude = [];
+      }
+
+      if (providerMap.get('opencode')?.available) {
+        loads.push(refresh('opencode', () => listOpenCodeModels()));
+      } else {
+        this.cache.opencode = [];
+      }
+
+      if (providerMap.get('gemini-cli')?.available) {
+        loads.push(refresh('gemini-cli', () => listGeminiCliModels()));
+      } else {
+        this.cache['gemini-cli'] = [];
+      }
+
+      if (providerMap.get('aider')?.available) {
+        loads.push(refresh('aider', () => listAiderModels()));
+      } else {
+        this.cache.aider = [];
+      }
+
       this.pending = Promise.all(loads).then(() => {
         this.updated = Date.now();
-        this.last = { models: [...this.cache.codex, ...this.cache.gemini], stale };
+        const ordered: ModelOption[] = [];
+        for (const id of AGENT_PROVIDER_ORDER) {
+          ordered.push(...this.cache[id]);
+        }
+        this.last = { models: ordered, stale, providers };
         return this.last;
       }).finally(() => { this.pending = undefined; });
       return this.pending;
@@ -46,11 +114,15 @@ export class ModelCatalog {
     }
   }
 
-  validate(model: string, effort: unknown) {
-    if (model === 'codex') return;
-    const available = this.cache[isCodex(model) ? 'codex' : 'gemini'];
+  validate(model: string, effort: unknown): void {
+    validateModelId(model);
+    const provider = detectModelProvider(model);
+    if (model === provider) return;
+    const available = this.cache[provider];
     const item = available.find(m => m.id === model);
-    if (available.length && !item && isCodex(model)) throw new Error('Codex model unavailable. Refresh models.');
+    if (available.length && !item && provider === 'codex') {
+      throw new Error(`${providerDisplayName(provider)} model unavailable. Refresh models.`);
+    }
     if (effort !== undefined && (typeof effort !== 'string' || (item && !item.efforts.includes(effort)))) {
       throw new Error('Unsupported effort. Refresh models and choose a supported level.');
     }

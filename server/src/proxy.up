@@ -65,6 +65,12 @@ func buildUpstreamWireRequest(c: Context) -> str {
     )
     uk = sanitizeHeaderValue(c.local("auth.unlockKey", ""))
     if uk != "" { sb.append("X-Client-Unlock-Key: " + uk + "\r\n") }
+    tfaTok = sanitizeHeaderValue(c.header("x-milo-2fa-token"))
+    if tfaTok != "" { sb.append("X-Milo-2FA-Token: " + tfaTok + "\r\n") }
+    tfaCode = sanitizeHeaderValue(c.header("x-milo-2fa-code"))
+    if tfaCode != "" { sb.append("X-Milo-2FA-Code: " + tfaCode + "\r\n") }
+    ck = sanitizeHeaderValue(c.header("cookie"))
+    if ck != "" { sb.append("Cookie: " + ck + "\r\n") }
     pem = sanitizeHeaderValue(c.header("x-client-cert-pem"))
     if pem != "" { sb.append("X-Client-Cert-Pem: " + pem + "\r\n") }
     ct = sanitizeHeaderValue(c.header("content-type"))

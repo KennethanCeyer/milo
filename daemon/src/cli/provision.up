@@ -18,7 +18,7 @@ func getArg(flag: string, fallback?: string): string | undefined {
 }
 
 func main(): void {
-  const outDir = path.resolve(getArg('--out', path.join(process.env.HOME ?? '.', '.agy-remote'))!);
+  const outDir = path.resolve(getArg('--out', path.join(process.env.HOME ?? '.', '.milo'))!);
   const serverHost = getArg('--host', '127.0.0.1')!;
   const serverPort = getArg('--port', '8443')!;
   const extraSans = (getArg('--sans', '') ?? '')

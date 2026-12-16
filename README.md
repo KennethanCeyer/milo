@@ -143,6 +143,11 @@ The remote daemon exposes 10 core MCP tools at `POST /mcp` (protocol `2025-03-26
 | `workspace_list_files` | List directory entries inside the sandboxed workspace. |
 | `workspace_read_file` | Read a UTF-8 text or code file from the workspace. |
 | `workspace_write_file` | Create or overwrite a workspace file. |
+| `workspace_add_repo` | Clone a Git repository (`https://`, `ssh://`, `git@`, or `owner/repo`) into the workspace and auto-register it as a Milo project. |
+| `project_list` | List all registered Milo projects and workspace directories. |
+| `project_add` | Idempotently register a workspace directory as a Milo project. |
+| `project_auto_sync` | Auto-discover Git repositories under `repos/` and register all missing Milo projects. |
+| `session_create` | Create a project-scoped session or a top-level General (no-project) chat session. |
 | `daemon_status` | Report daemon uptime, vault lock state, and queue depth. |
 
 See [docs/mcp.md](./docs/mcp.md) for complete parameter schemas, JSON-RPC examples, and client setup instructions.
@@ -153,6 +158,8 @@ Every layer assumes the remote host could eventually be inspected at rest and ke
 
 - **Offline Root CA**: `ca.key` never leaves your workstation. The VM holds only `ca.crt`, server TLS keys, and encrypted `vault.json`.
 - **Strict TLS 1.3 mTLS**: Nginx enforces `ssl_verify_client on` on `:8443` and forwards the verified client certificate PEM to the local daemon for SHA-256 fingerprint and revocation validation.
+- **Parallel Sessions (Configurable Concurrency)**: Tasks within the same session execute strictly sequentially to preserve turn context, while different projects and sessions run concurrently up to **7** active sessions by default (adjustable **1–16** in **Settings -> Parallel Sessions** or via `GET`/`PATCH /api/settings/concurrency` / `AGY_MAX_CONCURRENT_SESSIONS`). Includes a **Parallel Codex sessions** toggle (`allowConcurrentCodex`, default `true`) and persists settings in SQLite; increasing the limit immediately dispatches waiting cross-session tasks without restarting the daemon.
+- **Optional Two-Factor Authentication (TOTP) & Secure Recovery**: Enable RFC 6238 TOTP (**Google Authenticator**, **KeePassXC**, **KeePassDX**) from top-right **Settings -> Two-Factor Auth (Optional)** with local SVG QR generation, monotonic anti-replay, 5-strike exponential lockout, 10 scrypt-salted single-use recovery codes, and local break-glass CLI recovery. See [docs/security-2fa.md](./docs/security-2fa.md).
 - **No plaintext credentials on disk**: `GEMINI_API_KEY` is never written to disk, environment variables, `systemd` units, SQLite, or logs. Decryption happens strictly in volatile RAM while the queue is active and clears automatically when idle.
 
 ## Documentation
@@ -161,8 +168,10 @@ Full interactive architecture notes, an mTLS and MCP schema inspector, and opera
 
 - [Setup and Federation Guide](./docs/setup-guide.md): Illustrated step by step walkthrough covering workstation provisioning, cloud VM bootstrap, Cloudflare Tunnel and Passkey sign in, desktop MCP setup, and optional 3 node Windows and macOS federation with managed `agy` sessions.
 - [Zero-.p12 Auth and Cloudflare Tunnel Migration](./docs/auth-passkey-tunnel-migration.md): Architecture and 3 phase zero downtime rollout specification replacing client `.p12` profiles with WebAuthn Passkeys, Scoped Device Tokens, and RAM Vault v2.
+- [Step-by-Step User Guide (Annotated Screenshots)](./docs/user-guide.md): Illustrated walkthrough with annotated screenshots and pointer leader lines covering top-level General Chat (no project), active-session-first home grouping with collapsed empty projects, Token Usage and Estimated Cost pie chart analytics (`GET /api/usage`) with collapsible per-item breakdown, auto-scrolling project selection, Think Trace, Effort slider, Code Editor, optional 2FA setup/recovery, and local MCP repo/project automation.
+- [Two-Factor Authentication and Recovery Guide](./docs/security-2fa.md): Optional Google Authenticator and KeePassXC TOTP setup, threat model, scrypt recovery codes, REST API, and local Break-Glass recovery CLI.
 - [iPhone Native App Install Guide](./docs/iphone-install.md): Visual step-by-step walkthrough for [AltServer](https://altstore.io/) `.ipa` sideloading, one-time iOS Developer Mode setup, and 1 second encrypted QR pairing.
-- [MCP Specification](./docs/mcp.md): Streamable HTTP `/mcp` protocol, authentication headers, tool schemas, JSON-RPC examples, and local stdio bridge configuration.
+- [MCP Specification](./docs/mcp.md): Streamable HTTP `/mcp` protocol, authentication headers, tool schemas (including `workspace_add_repo`, `project_add`, `project_auto_sync`, `session_create`), JSON-RPC examples, and local stdio bridge configuration.
 - [Deployment Guide](./docs/deployment.md): Offline PKI and vault provisioning, hardened GCP `e2-micro` setup, Blue-Green zero-downtime reloads, and USB `.mobileconfig` fallback installation.
 
 ## Project Layout

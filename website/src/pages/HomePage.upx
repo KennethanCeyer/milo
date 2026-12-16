@@ -84,10 +84,10 @@ export func HomePage({ navigate, theme }) {
             <div className="container">
                 <div className="hero-grid">
                     <div>
-                        <p className="section-eyebrow">Uplift mTLS Edge | Antigravity & Codex Daemon</p>
+                        <p className="section-eyebrow">Uplift mTLS Edge | Multi-Agent Daemon</p>
                         <h1 className="hero-title">Always-on personal<br />agent daemon.</h1>
                         <p className="hero-desc">
-                            Milo runs Antigravity and Codex workloads strictly in sequence on a hardened host behind an Uplift mTLS web server, certificate-bound AES-256-GCM key vault, 10 tool Streamable HTTP MCP bridge, and monochrome iOS client.
+                            Milo runs Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider workloads in parallel across projects (and sequentially within each session) on a hardened host behind an Uplift mTLS web server, certificate-bound AES-256-GCM key vault, Streamable HTTP MCP bridge, and monochrome iOS client.
                         </p>
                         <div className="btn-row">
                             <a href="/playground" className="btn-primary" onClick={(e) => go(e, "/playground")}>
@@ -165,18 +165,18 @@ export func HomePage({ navigate, theme }) {
 
         <section className="section section-muted">
             <div className="container">
-                <p className="section-eyebrow">Dual Runtime & Security Posture</p>
-                <h2 className="section-title">Codex + Antigravity routing with fail-closed cryptography</h2>
+                <p className="section-eyebrow">Multi-Agent Runtime & Security Posture</p>
+                <h2 className="section-title">Multi-agent routing with fail-closed cryptography</h2>
                 <p className="section-lead">
-                    Switch models mid-session while keeping shared project context, per-model effort memory, and zero plaintext credentials on disk.
+                    Switch between Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider mid-session while keeping shared project context, per-model effort memory, and zero plaintext credentials on disk.
                 </p>
                 <div className="split-grid">
                     <div className="surface-block-bordered">
-                        <h3 className="feature-title">Codex & Antigravity Model Routing</h3>
+                        <h3 className="feature-title">Multi-Agent Model Routing</h3>
                         <div className="kv-list">
                             <div className="kv-row">
-                                <span className="kv-key">Model Discovery (GET /api/models)</span>
-                                <span className="kv-val">Queries Codex model/list and Gemini models.list with a 1 hour cache. Supports versioned models such as codex:gpt-6.3-astra and gemini-4-neon.</span>
+                                <span className="kv-key">Model Discovery (GET /api/models & /api/providers)</span>
+                                <span className="kv-val">Discovers available models and CLI readiness across Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider.</span>
                             </div>
                             <div className="kv-row">
                                 <span className="kv-key">Effort Persistence & Live Web Search</span>

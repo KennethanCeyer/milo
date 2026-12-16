@@ -100,26 +100,29 @@ try {
     {
         slug: "model-routing",
         group: "Agent Runtime",
-        title: "Codex & Antigravity Model Routing",
-        description: "Dual-provider execution supporting versioned Gemini 4+ and GPT 6.3+ models, dynamic model discovery, per-model effort memory, attachments, and sandboxed Codex threads.",
+        title: "Multi-Agent Model Routing",
+        description: "Unified multi-provider execution supporting Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider with dynamic model discovery, per-model effort memory, shared session context, and live cost tracking.",
         sections: [
             {
                 id: "model-discovery",
                 heading: "Dynamic Discovery & Effort Persistence",
-                body: "The authenticated GET /api/models endpoint queries Codex model/list and Gemini models.list with a 1 hour cache, and Refresh re-checks whenever the queue is idle. Each task stores its exact model and effort level, while the client remembers the last selected effort per model on each device. Codex reports effort levels directly; Gemini falls back to published thinking levels or Auto when capability metadata is absent.",
+                body: "The authenticated GET /api/models and GET /api/providers endpoints discover live models and readiness across Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider. Each task stores its exact model and effort level, while the client remembers the last selected effort per model on each device.",
                 table: {
                     headers: ["Model Value", "Provider", "Behavior"],
                     rows: [
-                        ["codex:gpt-6.3-astra", "Codex", "Routes to Codex CLI 0.177.4 app-server using the specified versioned model and effort."],
-                        ["codex", "Codex", "Legacy alias selecting the Codex CLI default model."],
-                        ["gemini-4-neon", "Antigravity", "Routes to the Gemini agent runner with thinking effort and workspace/Git tools."]
+                        ["gemini-4-neon", "Gemini", "Routes to the Gemini API runner with thinking effort and workspace/Git tools."],
+                        ["codex:gpt-6.3-astra", "Codex", "Routes to Codex CLI app-server using the specified versioned model and effort."],
+                        ["claude:claude-sonnet-4-6", "Claude Code", "Routes to Anthropic Claude Code CLI with stream-json thoughts, tools, and session resume."],
+                        ["opencode:anthropic/claude-sonnet-4-5", "OpenCode", "Routes to OpenCode CLI supporting 75+ LLM providers with live JSON event streaming."],
+                        ["gemini-cli:gemini-2.5-pro", "Gemini CLI", "Routes to Google Gemini CLI in the active project directory."],
+                        ["aider:claude-sonnet-4-5", "Aider", "Routes to Aider CLI for Git-native pair programming."]
                     ]
                 }
             },
             {
                 id: "shared-context-attachments",
                 heading: "Shared Context, Attachments & Live Web Search",
-                body: "Switching between Codex and Antigravity inside a session shares the same project working directory and the last 8 completed turns. The composer accepts up to 6 nonempty attachments totaling 10 MiB per request under the active project's milo-uploads directory. PNG, JPEG, and WebP images are supplied as visual input; Gemini also receives PDFs and short UTF-8 text inline, while other files are passed by workspace path. Enabling Settings -> Live web search opts requests into Codex live web search or Gemini Google Search, logging real search events in the activity fold."
+                body: "Switching between Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider inside a session shares the same project working directory and the last 8 completed turns. The composer accepts up to 6 nonempty attachments totaling 10 MiB per request under the active project's milo-uploads directory. Enabling Settings -> Live web search opts supported agents into live web search, logging real search events in the activity fold."
             },
             {
                 id: "codex-app-server-sandbox",

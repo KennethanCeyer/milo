@@ -34,7 +34,7 @@ export class CompletionPush {
     if (!subject) {
       const cert = new crypto.X509Certificate(fs.readFileSync(path.join(dataDir, 'certs/server.crt')));
       const host = cert.subjectAltName?.match(/(?:IP Address|DNS):([\w.-]+)/)?.[1];
-      if (!host) throw new Error('Set AGY_VAPID_SUBJECT to the public HTTPS origin.');
+      if (!host) throw new Error('Set MILO_VAPID_SUBJECT (or AGY_VAPID_SUBJECT) to the public HTTPS origin.');
       subject = 'https://' + host + ':8443/';
     }
     this.subject = subject;
