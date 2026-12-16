@@ -70,7 +70,8 @@ jobs:
           npm install
           npm run build
           test -f dist/index.html
-          test -f dist/favicon.svg
+          test -f dist/favicon.png
+          test -f dist/logo.png
           test -f dist/og-image.png
           test -f dist/sitemap.xml
       - name: Package Blue-Green release bundle
