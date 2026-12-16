@@ -2548,3 +2548,92 @@ button {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.status-tag.retrying {
+  background: color-mix(in srgb, var(--accent, #f59e0b) 18%, transparent);
+  color: var(--accent, #f59e0b);
+}
+
+.retry-backoff-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  margin-top: var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--accent, #f59e0b) 35%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent, #f59e0b) 8%, var(--bg-subtle));
+  font-size: var(--text-sm);
+}
+
+.retry-backoff-body {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.retry-backoff-detail {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.retry-backoff-btn {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.offline-outbox-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 8px 12px;
+  margin-bottom: var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--accent, #f59e0b) 40%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent, #f59e0b) 10%, var(--bg-surface));
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.offline-outbox-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.offline-outbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.offline-outbox-btn {
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.offline-outbox-btn.subtle {
+  padding: 4px 6px;
+  color: var(--text-secondary);
+}

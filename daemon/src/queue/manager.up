@@ -2,7 +2,7 @@ import { isCodex } from '../agent/models.js';
 import { EventEmitter } from 'node:events';
 import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
-import { formatReadableError, type AgentRunner } from '../agent/runner.js';
+import { formatReadableError, isTransientProviderError, type AgentRunner } from '../agent/runner.js';
 import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
 import type { JobWatchSnapshot } from '../agent/supervisor.js';
 
@@ -21,6 +21,12 @@ export interface QueueManagerOptions {
   autoLockOnDrain?: boolean;
   /** Maximum number of different sessions that can execute concurrently (default 7). Within a session tasks are strictly sequential. */
   maxConcurrentSessions?: number;
+  /** Initial backoff delay in ms before automatically retrying a task after a transient network/provider failure (default 5000ms). */
+  retryBaseDelayMs?: number;
+  /** Maximum backoff delay in ms between automatic task retries (default 300000ms = 5m). */
+  retryMaxDelayMs?: number;
+  /** Default maximum automatic retries per queued task for transient errors (default 20). */
+  defaultMaxTaskRetries?: number;
 }
 
 interface ActiveWorker {
@@ -46,8 +52,12 @@ export class QueueManager extends EventEmitter {
   private defaultThinkingBudget: number;
   private autoLockOnDrain: boolean;
   private maxConcurrentSessions: number;
+  private retryBaseDelayMs: number;
+  private retryMaxDelayMs: number;
+  private defaultMaxTaskRetries: number;
 
   private activeWorkers = new Map<string, ActiveWorker>();
+  private retryTimer: NodeJS.Timeout | null = null;
   private draining = false;
   private shuttingDownForRestart = false;
   private idleResolvers: Array<() => void> = [];
@@ -62,7 +72,11 @@ export class QueueManager extends EventEmitter {
     this.defaultThinkingBudget = opts.defaultThinkingBudget ?? 4096;
     this.autoLockOnDrain = opts.autoLockOnDrain ?? true;
     this.maxConcurrentSessions = Math.max(1, opts.maxConcurrentSessions ?? 7);
+    this.retryBaseDelayMs = Math.max(25.0, opts.retryBaseDelayMs ?? 5_000.0);
+    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000.0);
+    this.defaultMaxTaskRetries = Math.max(0.0, Math.min(100.0, opts.defaultMaxTaskRetries ?? 20.0));
     this.db.recoverInterruptedTasks();
+    this.scheduleRetryWakeup();
   }
 
   enqueue(input: {
@@ -75,10 +89,20 @@ export class QueueManager extends EventEmitter {
     notifyFingerprint?: string;
     liveSearch?: boolean;
     attachments?: TaskRecord['attachments'];
+    clientRequestId?: string;
+    maxRetries?: number;
   }): TaskRecord {
     const prompt = input.prompt.trim();
     if (!prompt) {
       throw new Error('Prompt cannot be empty');
+    }
+    const cleanReqId = input.clientRequestId?.trim() || undefined;
+    if (cleanReqId) {
+      const existing = this.db.getTaskByClientRequestId(cleanReqId);
+      if (existing) {
+        this.triggerWorker();
+        return existing;
+      }
     }
     if (input.sessionId) {
       const ses = this.db.getSession(input.sessionId);
@@ -98,7 +122,9 @@ export class QueueManager extends EventEmitter {
       liveSearch: input.liveSearch,
       attachments: input.attachments,
       thinkingBudget: input.thinkingBudget ?? this.defaultThinkingBudget,
-      clientCn: input.clientCn
+      clientCn: input.clientCn,
+      clientRequestId: cleanReqId,
+      maxRetries: input.maxRetries ?? this.defaultMaxTaskRetries
     });
     this.broadcast('queue_updated', { tasks: this.db.listTasks() });
     this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
@@ -161,7 +187,7 @@ export class QueueManager extends EventEmitter {
     return tasks;
   }
 
-  steer(taskId: string, content: string): SteeringRecord {
+  steer(taskId: string, content: string, clientRequestId?: string): SteeringRecord {
     const trimmed = content.trim();
     if (!trimmed) {
       throw new Error('Steering message cannot be empty');
@@ -173,15 +199,36 @@ export class QueueManager extends EventEmitter {
     if (task.status !== 'queued' && task.status !== 'running') {
       throw new Error(`Cannot steer a task in ${task.status} state`);
     }
-    const steering = this.db.addSteering(taskId, trimmed);
-    const ev = this.db.appendEvent(taskId, 'steering', {
-      steeringId: steering.id,
-      content: trimmed,
-      status: 'pending'
-    });
-    this.broadcast('task_event', { taskId, event: ev });
-    this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+    const priorSteerings = this.db.getAllSteerings(taskId);
+    const steering = this.db.addSteering(taskId, trimmed, clientRequestId);
+    const wasDuplicate = priorSteerings.some((s) => s.id === steering.id);
+    if (!wasDuplicate) {
+      const ev = this.db.appendEvent(taskId, 'steering', {
+        steeringId: steering.id,
+        content: trimmed,
+        status: 'pending'
+      });
+      this.broadcast('task_event', { taskId, event: ev });
+      this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+    }
     return steering;
+  }
+
+  retryNow(taskId: string): TaskRecord {
+    const task = this.db.getTask(taskId);
+    if (!task) {
+      throw new Error('Task not found');
+    }
+    if (task.status === 'running') {
+      return task;
+    }
+    if (task.status !== 'queued') {
+      throw new Error(`Task is in ${task.status} state and cannot be fast-retried`);
+    }
+    const updated = this.db.clearTaskRetryBackoff(taskId)!;
+    this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+    this.triggerWorker();
+    return this.db.getTask(taskId) ?? updated;
   }
 
   deleteOrCancel(taskId: string): { action: 'cancelled' | 'deleted'; taskId: string } {
@@ -220,6 +267,28 @@ export class QueueManager extends EventEmitter {
     return this.activeWorkers.size > 0;
   }
 
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleRetryWakeup(): void {
+    this.clearRetryTimer();
+    if (this.draining) return;
+    const soonest = this.db.getSoonestRetryAt();
+    if (!soonest) return;
+    const targetMs = Date.parse(soonest);
+    if (!Number.isFinite(targetMs)) return;
+    const delayMs = Math.max(25.0, Math.min(3_600_000.0, targetMs - Date.now()));
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.triggerWorker();
+    }, delayMs);
+    this.retryTimer.unref?.();
+  }
+
   triggerWorker(): void {
     if (this.draining || !this.vault.isUnlocked()) return;
 
@@ -239,11 +308,16 @@ export class QueueManager extends EventEmitter {
       };
       this.activeWorkers.set(next.id, worker);
       this.db.updateTaskStatus(next.id, 'running');
-      this.emitTaskEvent(next.id, 'status', { status: 'running' });
+      this.emitTaskEvent(next.id, 'status', {
+        status: 'running',
+        ...(next.retryCount > 0 ? { resumedAttempt: next.retryCount + 1 } : {})
+      });
       this.broadcast('queue_updated', { tasks: this.db.listTasks() });
 
       void this.runWorker(next, worker);
     }
+
+    this.scheduleRetryWakeup();
   }
 
   async waitForIdle(): Promise<void> {
@@ -256,6 +330,7 @@ export class QueueManager extends EventEmitter {
   async beginGracefulDrain(timeoutMs = 15_000): Promise<void> {
     this.draining = true;
     this.shuttingDownForRestart = true;
+    this.clearRetryTimer();
     for (const worker of this.activeWorkers.values()) {
       worker.controller.abort('DAEMON_SHUTDOWN');
     }
@@ -388,10 +463,31 @@ export class QueueManager extends EventEmitter {
           this.emitTaskEvent(task.id, 'status', { status: 'cancelled' });
         }
       } else {
-        this.db.deleteTaskCheckpoint(task.id);
         const message = formatReadableError(err);
-        this.db.updateTaskStatus(task.id, 'failed', message);
-        this.emitTaskEvent(task.id, 'status', { status: 'failed', error: message });
+        const transient = isTransientProviderError(err);
+        if (transient && current && current.status === 'running' && current.retryCount < current.maxRetries) {
+          # Keep task checkpoint intact and re-queue with exponential backoff so queued work survives long network outages.
+          const nextAttempt = current.retryCount + 1;
+          const exponent = Math.min(nextAttempt - 1, 10);
+          const delayMs = Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * Math.pow(2.0, float(exponent)));
+          const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+          const delaySec = Math.max(1.0, Math.round(delayMs / 1000.0));
+          this.db.scheduleTaskRetry(task.id, nextRetryAt, message);
+          this.emitTaskEvent(task.id, 'status', {
+            status: 'queued',
+            reason: 'retry_scheduled',
+            retryCount: nextAttempt,
+            maxRetries: current.maxRetries,
+            nextRetryAt,
+            delaySec,
+            error: message
+          });
+          this.scheduleRetryWakeup();
+        } else {
+          this.db.deleteTaskCheckpoint(task.id);
+          this.db.updateTaskStatus(task.id, 'failed', message);
+          this.emitTaskEvent(task.id, 'status', { status: 'failed', error: message });
+        }
       }
     }
   }

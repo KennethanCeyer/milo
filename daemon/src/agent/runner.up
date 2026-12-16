@@ -394,21 +394,59 @@ export func isTransientProviderError(err: unknown): boolean {
     parts.push(String(err));
   }
   const combined = parts.join(' ').toLowerCase();
+  # Non-retryable permanent auth, validation, or cancellation errors
+  if (
+    combined.includes('api_key_invalid') ||
+    combined.includes('invalid api key') ||
+    combined.includes('api key not valid') ||
+    combined.includes('codex login expired') ||
+    combined.includes('gemini is not connected') ||
+    combined.includes('codex is not connected') ||
+    combined.includes('install codex cli') ||
+    combined.includes('permission_denied') ||
+    combined.includes('permission denied') ||
+    combined.includes('unauthenticated') ||
+    combined.includes('invalid_argument') ||
+    combined.includes('cancelled') ||
+    /\b(401|403)\b/.test(combined)
+  ) {
+    return false;
+  }
   return (
     combined.includes('fetch failed') ||
     combined.includes('econnreset') ||
+    combined.includes('econnrefused') ||
     combined.includes('etimedout') ||
     combined.includes('eai_again') ||
     combined.includes('enotfound') ||
+    combined.includes('enetunreach') ||
+    combined.includes('ehostunreach') ||
     combined.includes('epipe') ||
+    combined.includes('eproto') ||
+    combined.includes('broken pipe') ||
     combined.includes('socket hang up') ||
+    combined.includes('other side closed') ||
+    combined.includes('premature close') ||
+    combined.includes('connection reset') ||
+    combined.includes('terminated') ||
     combined.includes('und_err_') ||
+    combined.includes('stream_stalled') ||
+    combined.includes('stream stalled') ||
     combined.includes('network') ||
     combined.includes('overloaded') ||
     combined.includes('unavailable') ||
     combined.includes('resource_exhausted') ||
     combined.includes('deadline exceeded') ||
-    /\b(429|500|502|503|504)\b/.test(combined)
+    combined.includes('bad gateway') ||
+    combined.includes('gateway timeout') ||
+    combined.includes('service unavailable') ||
+    combined.includes('rate limit') ||
+    combined.includes('too many requests') ||
+    combined.includes('temporarily') ||
+    combined.includes('try again') ||
+    combined.includes('codex disconnected before completion') ||
+    combined.includes('codex usage limit reached') ||
+    /\b(408|425|429|500|502|503|504)\b/.test(combined)
   );
 }
 
@@ -1149,6 +1187,7 @@ export class AgentRunner {
   private maxTurns: int;
   private maxRetries: int;
   private retryBaseDelayMs: number;
+  private streamInactivityTimeoutMs: number;
 
   constructor(options: {
     workspace: WorkspaceManager;
@@ -1158,6 +1197,8 @@ export class AgentRunner {
     maxTurns?: int;
     maxRetries?: int;
     retryBaseDelayMs?: number;
+    /** Maximum silence between stream chunks before treating the connection as half-open/stalled (default 90s; 0 disables). */
+    streamInactivityTimeoutMs?: number;
   }) {
     this.workspace = options.workspace;
     this.provider = options.provider ?? new GeminiModelProvider();
@@ -1165,6 +1206,7 @@ export class AgentRunner {
     this.maxTurns = options.maxTurns ?? 0;
     this.maxRetries = options.maxRetries ?? 4;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 2000.0;
+    this.streamInactivityTimeoutMs = options.streamInactivityTimeoutMs ?? 90_000.0;
   }
 
   private async streamTurnWithRetry(params: {
@@ -1180,20 +1222,57 @@ export class AgentRunner {
     callbacks: AgentRunCallbacks;
     hasPriorContent: boolean;
     projectDirectory?: string;
+    onPartialDisconnect?: (partialText: string) => void;
   }): Promise<{
     pendingCalls: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }>;
     modelRawParts: Array<Record<string, unknown>>;
     turnText: string;
+    lastAttemptText: string;
+    partialSavedToHistory: boolean;
   }> {
     let attempt = 0;
     let emittedSeparator = false;
+    let accumulatedText = '';
+    let partialSavedToHistory = false;
     while (true) {
       const pendingCalls: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }> = [];
       const modelRawParts: Array<Record<string, unknown>> = [];
       let turnText = '';
 
+      const attemptController = new AbortController();
+      let stalled = false;
+      const onParentAbort = () => attemptController.abort(params.signal.reason);
+      if (params.signal.aborted) {
+        throw new Error('CANCELLED');
+      }
+      params.signal.addEventListener('abort', onParentAbort, { once: true });
+
+      const inactivityMs = this.streamInactivityTimeoutMs;
+      let stallTimer: NodeJS.Timeout | null = null;
+      let onStallReject: ((err: Error) => void) | null = null;
+      const resetStallTimer = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        if (inactivityMs <= 0.0) return;
+        stallTimer = setTimeout(() => {
+          stalled = true;
+          const stallErr = new Error(`STREAM_STALLED: No response from model provider for ${Math.round(inactivityMs / 1000.0)}s`);
+          attemptController.abort('STREAM_STALLED');
+          onStallReject?.(stallErr);
+        }, inactivityMs);
+        stallTimer.unref?.();
+      };
+
+      const cleanupTimers = () => {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+        onStallReject = null;
+        params.signal.removeEventListener('abort', onParentAbort);
+      };
+
       try {
-        for await (const chunk of this.provider.streamTurn({
+        const iterable = this.provider.streamTurn({
           apiKey: params.apiKey,
           model: params.model,
           thinkingBudget: params.thinkingBudget,
@@ -1202,8 +1281,21 @@ export class AgentRunner {
           systemInstruction: params.systemInstruction,
           history: params.history,
           tools: params.tools,
-          signal: params.signal
-        })) {
+          signal: attemptController.signal
+        });
+        const iterator = iterable[Symbol.asyncIterator]();
+
+        while (true) {
+          resetStallTimer();
+          const nextPromise = inactivityMs > 0.0
+            ? new Promise<IteratorResult<StreamChunk>>((resolve, reject) => {
+                onStallReject = reject;
+                iterator.next().then(resolve, reject);
+              })
+            : iterator.next();
+          const step = await nextPromise;
+          if (step.done) break;
+          const chunk = step.value;
           if (params.signal.aborted) {
             throw new Error('CANCELLED');
           }
@@ -1221,7 +1313,7 @@ export class AgentRunner {
           } else if (chunk.kind === 'thought' && chunk.text) {
             params.callbacks.onThoughtDelta(chunk.text);
           } else if (chunk.kind === 'text' && chunk.text) {
-            if (params.hasPriorContent && !emittedSeparator && !turnText) {
+            if ((params.hasPriorContent || accumulatedText.length > 0) && !emittedSeparator && !turnText) {
               emittedSeparator = true;
               params.callbacks.onContentDelta('\n\n');
             }
@@ -1235,18 +1327,43 @@ export class AgentRunner {
             });
           }
         }
-        return { pendingCalls, modelRawParts, turnText };
+        cleanupTimers();
+        return {
+          pendingCalls,
+          modelRawParts,
+          turnText: accumulatedText ? `${accumulatedText}\n\n${turnText}`.trim() : turnText,
+          lastAttemptText: turnText,
+          partialSavedToHistory
+        };
       } catch (err) {
+        cleanupTimers();
         if (params.signal.aborted) throw new Error('CANCELLED');
-        const retryable = isTransientProviderError(err) && attempt < this.maxRetries && !turnText && pendingCalls.length === 0;
+        const effectiveErr = stalled
+          ? new Error(`STREAM_STALLED: No response from model provider for ${Math.round(inactivityMs / 1000.0)}s`)
+          : err;
+        const transient = isTransientProviderError(effectiveErr);
+
+        # Preserve any partial text already streamed before the network dropped so neither inline retries nor task-level retries repeat or lose output.
+        if (transient && turnText && pendingCalls.length === 0) {
+          accumulatedText = accumulatedText ? `${accumulatedText}\n\n${turnText}` : turnText;
+          partialSavedToHistory = true;
+          params.history.push({ role: 'model', text: turnText });
+          params.history.push({
+            role: 'user',
+            text: '[Milo system notice: The network connection dropped mid-response. Continue cleanly from the exact point where your previous output stopped without repeating text already emitted.]'
+          });
+          params.onPartialDisconnect?.(turnText);
+        }
+
+        const retryable = transient && attempt < this.maxRetries && pendingCalls.length === 0;
         if (!retryable) {
-          throw err;
+          throw effectiveErr;
         }
         attempt += 1;
         const delayMs = Math.min(30_000.0, this.retryBaseDelayMs * Math.pow(2.0, float(attempt - 1)));
-        const reason = formatReadableError(err);
+        const reason = formatReadableError(effectiveErr);
         params.callbacks.onThoughtDelta(
-          `\n[Connection interrupted: ${reason}. Retrying (${attempt}/${this.maxRetries}) in ${Math.round(delayMs / 1000.0)}s...]\n`
+          `\n[Connection interrupted: ${reason}. Retrying (${attempt}/${this.maxRetries}) in ${Math.max(1.0, Math.round(delayMs / 1000.0))}s...]\n`
         );
         const waitRes = await sleepAbortable(delayMs, params.signal);
         if (waitRes === 'aborted') throw new Error('CANCELLED');
@@ -1399,7 +1516,7 @@ export class AgentRunner {
         throw new Error('CANCELLED');
       }
 
-      const { pendingCalls, modelRawParts, turnText } = await this.streamTurnWithRetry({
+      const { pendingCalls, modelRawParts, turnText, lastAttemptText, partialSavedToHistory } = await this.streamTurnWithRetry({
         apiKey: params.apiKey,
         model: params.model,
         thinkingBudget: params.thinkingBudget,
@@ -1411,12 +1528,20 @@ export class AgentRunner {
         signal: params.signal,
         callbacks: params.callbacks,
         hasPriorContent: totalAssistantText.length > 0,
-        projectDirectory: params.projectDirectory
+        projectDirectory: params.projectDirectory,
+        onPartialDisconnect: (partial) => {
+          totalAssistantText += (totalAssistantText ? '\n\n' : '') + partial;
+          for (const ref of extractFileReferences(partial)) {
+            params.callbacks.onFileRef(ref);
+          }
+          persistCheckpoint();
+        }
       });
 
-      if (turnText) {
-        totalAssistantText += turnText;
-        for (const ref of extractFileReferences(turnText)) {
+      const newSegment = partialSavedToHistory ? lastAttemptText : turnText;
+      if (newSegment) {
+        totalAssistantText += (totalAssistantText && partialSavedToHistory ? '\n\n' : '') + newSegment;
+        for (const ref of extractFileReferences(newSegment)) {
           params.callbacks.onFileRef(ref);
         }
       }
@@ -1503,8 +1628,8 @@ export class AgentRunner {
 
       if (modelRawParts.length > 0) {
         history.push({ role: 'model', rawParts: modelRawParts });
-      } else if (turnText) {
-        history.push({ role: 'model', text: turnText });
+      } else if (newSegment) {
+        history.push({ role: 'model', text: newSegment });
       }
 
       const lateSteerings = params.callbacks.consumePendingSteerings();

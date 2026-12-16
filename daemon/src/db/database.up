@@ -37,6 +37,11 @@ export interface TaskRecord {
   thinkingBudget: number;
   effort?: string;
   clientCn: string;
+  clientRequestId?: string | null;
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAt: string | null;
+  lastError?: string | null;
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
@@ -420,7 +425,30 @@ export class DaemonDatabase {
     if (!cols.some((c) => c.name === 'session_id')) {
       this.db.exec(`ALTER TABLE tasks ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE`);
     }
+    if (!cols.some((c) => c.name === 'client_request_id')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN client_request_id TEXT`);
+    }
+    if (!cols.some((c) => c.name === 'retry_count')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!cols.some((c) => c.name === 'max_retries')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 20`);
+    }
+    if (!cols.some((c) => c.name === 'next_retry_at')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN next_retry_at TEXT`);
+    }
+    if (!cols.some((c) => c.name === 'last_error')) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN last_error TEXT`);
+    }
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)`);
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_req ON tasks(client_request_id) WHERE client_request_id IS NOT NULL`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_retry_due ON tasks(status, next_retry_at)`);
+
+    const steerCols = this.db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>;
+    if (!steerCols.some((c) => c.name === 'client_request_id')) {
+      this.db.exec(`ALTER TABLE steering_messages ADD COLUMN client_request_id TEXT`);
+    }
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_steering_client_req ON steering_messages(task_id, client_request_id) WHERE client_request_id IS NOT NULL`);
   }
 
   checkpointWal(): void {
@@ -581,7 +609,7 @@ export class DaemonDatabase {
   recoverInterruptedTasks(): number {
     const stmt = this.db.prepare(`
       UPDATE tasks
-      SET status = 'queued', started_at = NULL
+      SET status = 'queued', started_at = NULL, next_retry_at = NULL
       WHERE status = 'running'
     `);
     const info = stmt.run();
@@ -590,9 +618,48 @@ export class DaemonDatabase {
 
   pauseTaskForRestart(id: string): TaskRecord | null {
     this.db
-      .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, error = NULL WHERE id = ? AND status = 'running'`)
+      .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL WHERE id = ? AND status = 'running'`)
       .run(id);
     return this.getTask(id);
+  }
+
+  scheduleTaskRetry(id: string, nextRetryAt: string, lastError: string): TaskRecord | null {
+    this.db
+      .prepare(`
+        UPDATE tasks
+        SET status = 'queued',
+            started_at = NULL,
+            retry_count = retry_count + 1,
+            next_retry_at = ?,
+            last_error = ?,
+            error = NULL
+        WHERE id = ?
+      `)
+      .run(nextRetryAt, lastError, id);
+    return this.getTask(id);
+  }
+
+  clearTaskRetryBackoff(id: string): TaskRecord | null {
+    this.db
+      .prepare(`UPDATE tasks SET next_retry_at = NULL WHERE id = ? AND status = 'queued'`)
+      .run(id);
+    return this.getTask(id);
+  }
+
+  getSoonestRetryAt(): string | null {
+    const row = this.db
+      .prepare(`SELECT MIN(next_retry_at) AS soonest FROM tasks WHERE status = 'queued' AND next_retry_at IS NOT NULL`)
+      .get() as { soonest?: string | null } | undefined;
+    return row?.soonest ? String(row.soonest) : null;
+  }
+
+  getTaskByClientRequestId(clientRequestId: string): TaskRecord | null {
+    const clean = clientRequestId.trim();
+    if (!clean) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1`)
+      .get(clean) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
   }
 
   saveTaskCheckpoint(taskId: string, checkpoint: TaskCheckpoint): void {
@@ -675,7 +742,16 @@ export class DaemonDatabase {
     attachments?: TaskRecord['attachments'];
     clientCn: string;
     sessionId?: string | null;
+    clientRequestId?: string | null;
+    maxRetries?: number;
   }): TaskRecord {
+    const clientRequestId = input.clientRequestId && input.clientRequestId.trim()
+      ? input.clientRequestId.trim().slice(0, 128)
+      : null;
+    if (clientRequestId) {
+      const existing = this.getTaskByClientRequestId(clientRequestId);
+      if (existing) return existing!;
+    }
     const id = `tsk_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     const maxRow = this.db
@@ -683,13 +759,16 @@ export class DaemonDatabase {
       .get() as { max_pos: number };
     const position = Number(maxRow.max_pos) + 1.0;
     const sessionId = input.sessionId ?? null;
+    const maxRetries = typeof input.maxRetries === 'number' && Number.isFinite(input.maxRetries)
+      ? Math.max(0.0, Math.min(100.0, Math.trunc(input.maxRetries)))
+      : 20.0;
 
     this.db
       .prepare(`
-        INSERT INTO tasks (id, session_id, prompt, status, position, model, thinking_budget, effort, attachments, client_cn, created_at, notify_fp, live_search)
-        VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tasks (id, session_id, prompt, status, position, model, thinking_budget, effort, attachments, client_cn, client_request_id, retry_count, max_retries, next_retry_at, last_error, created_at, notify_fp, live_search)
+        VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?)
       `)
-      .run(id, sessionId, input.prompt, position, input.model, input.thinkingBudget, input.effort ?? null, input.attachments ? JSON.stringify(input.attachments) : null, input.clientCn, now, input.notifyFingerprint ?? null, input.liveSearch ? 1 : 0);
+      .run(id, sessionId, input.prompt, position, input.model, input.thinkingBudget, input.effort ?? null, input.attachments ? JSON.stringify(input.attachments) : null, input.clientCn, clientRequestId, maxRetries, now, input.notifyFingerprint ?? null, input.liveSearch ? 1 : 0);
 
     if (sessionId) {
       const ses = this.getSession(sessionId);
@@ -747,8 +826,9 @@ export class DaemonDatabase {
   }
 
   getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false): TaskRecord | null {
-    const clauses: string[] = [`status = 'queued'`];
-    const params: string[] = [];
+    const nowIso = new Date().toISOString();
+    const clauses: string[] = [`status = 'queued'`, `(next_retry_at IS NULL OR next_retry_at <= ?)`];
+    const params: string[] = [nowIso];
     if (excludeSessionKeys.length > 0) {
       const placeholders = excludeSessionKeys.map(() => '?').join(', ');
       clauses.push(`COALESCE(session_id, '__global__') NOT IN (${placeholders})`);
@@ -783,11 +863,15 @@ export class DaemonDatabase {
     const now = new Date().toISOString();
     if (status === 'running') {
       this.db
-        .prepare(`UPDATE tasks SET status = ?, started_at = ?, error = NULL WHERE id = ?`)
+        .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL WHERE id = ?`)
         .run(status, now, id);
-    } else if (status === 'completed' || status === 'failed' || status === 'cancelled') {
+    } else if (status === 'completed') {
       this.db
-        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, error = ? WHERE id = ?`)
+        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, last_error = NULL, error = ? WHERE id = ?`)
+        .run(status, now, error, id);
+    } else if (status === 'failed' || status === 'cancelled') {
+      this.db
+        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, error = ? WHERE id = ?`)
         .run(status, now, error, id);
     } else {
       this.db.prepare(`UPDATE tasks SET status = ?, error = ? WHERE id = ?`).run(status, error, id);
@@ -868,12 +952,19 @@ export class DaemonDatabase {
     }));
   }
 
-  addSteering(taskId: string, content: string): SteeringRecord {
+  addSteering(taskId: string, content: string, clientRequestId?: string | null): SteeringRecord {
+    const cleanReqId = clientRequestId && clientRequestId.trim() ? clientRequestId.trim().slice(0, 128) : null;
+    if (cleanReqId) {
+      const existing = this.db
+        .prepare(`SELECT * FROM steering_messages WHERE task_id = ? AND client_request_id = ? LIMIT 1`)
+        .get(taskId, cleanReqId) as Record<string, unknown> | undefined;
+      if (existing) return this.mapSteering(existing);
+    }
     const id = `str_${crypto.randomBytes(6).toString('hex')}`;
     const now = new Date().toISOString();
     this.db
-      .prepare(`INSERT INTO steering_messages (id, task_id, content, applied, created_at) VALUES (?, ?, ?, 0, ?)`)
-      .run(id, taskId, content, now);
+      .prepare(`INSERT INTO steering_messages (id, task_id, content, applied, created_at, client_request_id) VALUES (?, ?, ?, 0, ?, ?)`)
+      .run(id, taskId, content, now, cleanReqId);
     return { id, taskId, content, applied: false, createdAt: now, appliedAt: null };
   }
 
@@ -1438,6 +1529,11 @@ export class DaemonDatabase {
       attachments: r.attachments ? JSON.parse(String(r.attachments)) : undefined,
       effort: r.effort ? String(r.effort) : undefined,
       clientCn: String(r.client_cn),
+      clientRequestId: r.client_request_id ? String(r.client_request_id) : null,
+      retryCount: Number(r.retry_count ?? 0),
+      maxRetries: Number(r.max_retries ?? 20),
+      nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
       createdAt: String(r.created_at),
       startedAt: r.started_at ? String(r.started_at) : null,
       completedAt: r.completed_at ? String(r.completed_at) : null,

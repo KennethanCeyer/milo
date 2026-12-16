@@ -530,6 +530,28 @@ export class DaemonServer {
 
       if (pathname === '/api/queue' && method === 'POST') {
         const body = await readJsonBody(req, 15 * 1024 * 1024);
+        const headerIdemp = req.headers['x-idempotency-key'];
+        const clientRequestId =
+          typeof body.clientRequestId === 'string' && body.clientRequestId.trim()
+            ? body.clientRequestId.trim()
+            : typeof headerIdemp === 'string' && headerIdemp.trim()
+              ? headerIdemp.trim()
+              : undefined;
+        if (clientRequestId) {
+          const existing = this.opts.db.getTaskByClientRequestId(clientRequestId);
+          if (existing) {
+            if (!this.opts.vault.isUnlocked() && auth.unlockKey) {
+              try {
+                this.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
+              } catch {
+                # Ignore unlock error on idempotent readback
+              }
+            }
+            this.opts.queue.triggerWorker();
+            sendJson(res, 200, { task: existing, deduplicated: true });
+            return;
+          }
+        }
         if (typeof body.model === 'string') this.catalog.validate(body.model.trim(), body.effort);
         const locked = !this.opts.vault.isUnlocked();
         if (locked) {
@@ -557,7 +579,8 @@ export class DaemonServer {
             attachments: batch?.attachments,
             model: typeof body.model === 'string' ? body.model : undefined,
             effort: typeof body.effort === 'string' ? body.effort : undefined,
-            thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined
+            thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined,
+            clientRequestId
           });
         } catch (error) {
           if (locked) this.opts.vault.lock();
@@ -606,9 +629,32 @@ export class DaemonServer {
       if (steerMatch && method === 'POST') {
         const taskId = decodeURIComponent(steerMatch[1]);
         const body = await readJsonBody(req);
-        const steering = this.opts.queue.steer(taskId, String(body.message ?? ''));
+        const headerIdemp = req.headers['x-idempotency-key'];
+        const clientRequestId =
+          typeof body.clientRequestId === 'string' && body.clientRequestId.trim()
+            ? body.clientRequestId.trim()
+            : typeof headerIdemp === 'string' && headerIdemp.trim()
+              ? headerIdemp.trim()
+              : undefined;
+        const steering = this.opts.queue.steer(taskId, String(body.message ?? ''), clientRequestId);
         this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_steer', taskId);
         sendJson(res, 201, { steering });
+        return;
+      }
+
+      const retryNowMatch = /^\/api\/queue\/([^/]+)\/retry-now$/.exec(pathname);
+      if (retryNowMatch && method === 'POST') {
+        const taskId = decodeURIComponent(retryNowMatch[1]);
+        if (!this.opts.vault.isUnlocked()) {
+          if (!auth.unlockKey) {
+            sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required' });
+            return;
+          }
+          this.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
+        }
+        const task = this.opts.queue.retryNow(taskId);
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_retry_now', taskId);
+        sendJson(res, 200, { task });
         return;
       }
 

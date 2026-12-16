@@ -262,6 +262,11 @@ class MiloQueueRoutes {
     @post("/:id/steer")
     @apiSummary("Inject live steering instruction into a task")
     func steer(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Clears retry backoff on a queued task and retries execution immediately.
+    @post("/:id/retry-now")
+    @apiSummary("Immediately retry a queued task waiting in backoff")
+    func retryNow(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/files` route group for sandboxed workspace browsing and editing.

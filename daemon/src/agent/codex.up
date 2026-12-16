@@ -281,9 +281,9 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
               const parts: string[] = [];
               if (codexTools.length > 0) parts.push(`Completed tool actions before restart:\n${codexTools.slice(-25).join('\n')}`);
               if (priorOutput.trim()) parts.push(`Output already streamed before restart:\n${priorOutput.slice(-1500)}`);
-              resumeBlock = `[Milo system notice: The daemon restarted and resumed this task from turn ${turnCount}. Inspect the current workspace state and continue seamlessly without repeating completed work.\n${parts.join('\n\n')}]\n\n`;
+              resumeBlock = `[Milo system notice: This task is resuming from turn ${turnCount} after a restart or network recovery. Inspect the current workspace state and continue seamlessly without repeating completed work.\n${parts.join('\n\n')}]\n\n`;
             } else if (task.fallbackResumeSummary) {
-              resumeBlock = `[Milo system notice: A previous run of this task was interrupted by a daemon restart. Inspect the current workspace state and continue from where it left off without repeating completed work.\n${task.fallbackResumeSummary}]\n\n`;
+              resumeBlock = `[Milo system notice: A previous run of this task was interrupted by a restart or network drop. Inspect the current workspace state and continue from where it left off without repeating completed work.\n${task.fallbackResumeSummary}]\n\n`;
             }
             start(history + resumeBlock + context + [task.prompt, ...instructions].join('\n'), true);
           }
@@ -330,7 +330,7 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
         }
       }
     } finally {
-      if (signal.aborted && (output.trim() || codexTools.length > 0)) {
+      if (output.trim() || codexTools.length > 0) {
         persistCodexCheckpoint();
       }
       clearInterval(steeringTimer);

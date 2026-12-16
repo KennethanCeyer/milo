@@ -32,6 +32,11 @@ export interface TaskRecord {
   effort?: string;
   attachments?: { name: string; path: string; mime: string; size: number }[];
   clientCn: string;
+  clientRequestId?: string | null;
+  retryCount?: number;
+  maxRetries?: number;
+  nextRetryAt?: string | null;
+  lastError?: string | null;
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
@@ -216,6 +221,39 @@ export func setStoredServerUrl(url: string): void {
   }
 }
 
+export class ApiRequestError extends Error {
+  status?: number;
+  retryable: boolean;
+
+  constructor(message: string, opts?: { status?: number; retryable?: boolean }) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = opts?.status;
+    this.retryable = opts?.retryable ?? false;
+  }
+}
+
+export func isRetryableClientError(err: unknown): boolean {
+  if (err instanceof ApiRequestError) return err.retryable;
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes('failed to fetch') ||
+      msg.includes('networkerror') ||
+      msg.includes('network request failed') ||
+      msg.includes('load failed') ||
+      msg.includes('fetch failed') ||
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('http 502') ||
+      msg.includes('http 503') ||
+      msg.includes('http 504') ||
+      msg.includes('unavailable')
+    );
+  }
+  return false;
+}
+
 export class DaemonApiClient {
   private baseUrl: string;
   private unlockKey: string;
@@ -254,17 +292,34 @@ export class DaemonApiClient {
       ...(this.unlockKey ? { 'X-Client-Unlock-Key': this.unlockKey } : {}),
       ...((init?.headers as Record<string, string>) ?? {})
     };
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers,
-      credentials: 'same-origin'
-    });
-    const text = await res.text();
-    const parsed = text ? JSON.parse(text) : {};
-    if (!res.ok) {
-      throw new Error(parsed.error || `HTTP ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers,
+        credentials: 'same-origin'
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network connection lost';
+      throw new ApiRequestError(msg, { retryable: true });
     }
-    return parsed as T;
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { error: res.ok ? 'Invalid server response' : `HTTP ${res.status}` };
+      }
+    }
+    if (!res.ok) {
+      const retryable = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
+      throw new ApiRequestError(
+        typeof parsed.error === 'string' && parsed.error ? parsed.error : `HTTP ${res.status}`,
+        { status: res.status, retryable }
+      );
+    }
+    return parsed as unknown as T;
   }
 
   pushInfo(): Promise<{ publicKey: string; subscribed: boolean }> {
@@ -346,11 +401,13 @@ export class DaemonApiClient {
     sessionId?: string,
     effort?: string,
     attachments?: { name: string; data: string }[],
-    liveSearch?: boolean
-  ): Promise<{ task: TaskRecord }> {
+    liveSearch?: boolean,
+    clientRequestId?: string
+  ): Promise<{ task: TaskRecord; deduplicated?: boolean }> {
     return this.request('/api/queue', {
       method: 'POST',
-      body: JSON.stringify({ prompt, model, thinkingBudget, sessionId, effort, attachments, liveSearch })
+      headers: clientRequestId ? { 'X-Idempotency-Key': clientRequestId } : undefined,
+      body: JSON.stringify({ prompt, model, thinkingBudget, sessionId, effort, attachments, liveSearch, clientRequestId })
     });
   }
 
@@ -361,10 +418,17 @@ export class DaemonApiClient {
     });
   }
 
-  steerTask(taskId: string, message: string): Promise<{ steering: SteeringRecord }> {
+  steerTask(taskId: string, message: string, clientRequestId?: string): Promise<{ steering: SteeringRecord }> {
     return this.request(`/api/queue/${encodeURIComponent(taskId)}/steer`, {
       method: 'POST',
-      body: JSON.stringify({ message })
+      headers: clientRequestId ? { 'X-Idempotency-Key': clientRequestId } : undefined,
+      body: JSON.stringify({ message, clientRequestId })
+    });
+  }
+
+  retryTaskNow(taskId: string): Promise<{ task: TaskRecord }> {
+    return this.request(`/api/queue/${encodeURIComponent(taskId)}/retry-now`, {
+      method: 'POST'
     });
   }
 
@@ -508,35 +572,113 @@ export class DaemonApiClient {
     if (typeof EventSourceCtor === 'undefined') {
       return () => {};
     }
-    const es = new EventSourceCtor(`${this.baseUrl}/api/events`);
-    es.onopen = () => handlers.onConnectionChange?.(true);
-    es.onerror = () => handlers.onConnectionChange?.(false);
 
-    es.addEventListener('snapshot', (e) => {
-      handlers.onConnectionChange?.(true);
-      handlers.onSnapshot?.(JSON.parse((e as MessageEvent).data));
-    });
-    es.addEventListener('queue_updated', (e) => {
-      handlers.onQueueUpdated?.(JSON.parse((e as MessageEvent).data));
-    });
-    es.addEventListener('sessions_updated', (e) => {
-      handlers.onSessionsUpdated?.(JSON.parse((e as MessageEvent).data));
-    });
-    es.addEventListener('host_actions_updated', (e) => {
-      handlers.onHostActionsUpdated?.(JSON.parse((e as MessageEvent).data));
-    });
-    es.addEventListener('job_watches_updated', (e) => {
-      handlers.onJobWatchesUpdated?.(JSON.parse((e as MessageEvent).data));
-    });
-    es.addEventListener('task_event', (e) => {
-      handlers.onTaskEvent?.(JSON.parse((e as MessageEvent).data));
-    });
-    es.addEventListener('vault_status', (e) => {
-      handlers.onVaultStatus?.(JSON.parse((e as MessageEvent).data));
-    });
+    let disposed = false;
+    let currentEs: EventSource | null = null;
+    let reconnectTimer: number | undefined;
+    let reconnectAttempt = 0;
+
+    const clearReconnect = () => {
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+    };
+
+    const controller: { connect: () => void } = { connect: () => {} };
+    controller.connect = () => {
+      if (disposed) return;
+      clearReconnect();
+      if (currentEs) {
+        try { currentEs.close(); } catch { /* ignore */ }
+        currentEs = null;
+      }
+      const es = new EventSourceCtor(`${this.baseUrl}/api/events`) as unknown as EventSource;
+      currentEs = es;
+
+      es.onopen = () => {
+        if (disposed || currentEs !== es) return;
+        reconnectAttempt = 0;
+        handlers.onConnectionChange?.(true);
+      };
+      es.onerror = () => {
+        if (disposed || currentEs !== es) return;
+        handlers.onConnectionChange?.(false);
+        # Mobile WebViews and Safari often leave EventSource permanently CLOSED after a network switch.
+        if (es.readyState === 2) {
+          try { es.close(); } catch { /* ignore */ }
+          currentEs = null;
+          if (!disposed && reconnectTimer === undefined) {
+            reconnectAttempt += 1;
+            const delayMs = Math.min(15_000.0, 1000.0 * Math.pow(2.0, float(Math.min(reconnectAttempt - 1, 4))));
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = undefined;
+              controller.connect();
+            }, delayMs);
+          }
+        }
+      };
+
+      es.addEventListener('snapshot', (e) => {
+        if (disposed || currentEs !== es) return;
+        reconnectAttempt = 0;
+        handlers.onConnectionChange?.(true);
+        handlers.onSnapshot?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('queue_updated', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onQueueUpdated?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('sessions_updated', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onSessionsUpdated?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('host_actions_updated', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onHostActionsUpdated?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('job_watches_updated', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onJobWatchesUpdated?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('task_event', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onTaskEvent?.(JSON.parse((e as MessageEvent).data));
+      });
+      es.addEventListener('vault_status', (e) => {
+        if (disposed || currentEs !== es) return;
+        handlers.onVaultStatus?.(JSON.parse((e as MessageEvent).data));
+      });
+    };
+
+    const handleOnline = () => {
+      if (disposed) return;
+      if (!currentEs || currentEs.readyState === 2) {
+        reconnectAttempt = 0;
+        controller.connect();
+      }
+    };
+    const handleVisibility = () => {
+      if (disposed || document.visibilityState !== 'visible') return;
+      if (!currentEs || currentEs.readyState === 2) {
+        reconnectAttempt = 0;
+        controller.connect();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+    controller.connect();
 
     return () => {
-      es.close();
+      disposed = true;
+      clearReconnect();
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (currentEs) {
+        try { currentEs.close(); } catch { /* ignore */ }
+        currentEs = null;
+      }
     };
   }
 }
