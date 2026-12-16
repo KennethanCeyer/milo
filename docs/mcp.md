@@ -78,8 +78,10 @@ Submits a task to the persistent sequential queue. If the vault is locked, the d
 | --- | --- | --- | --- |
 | `prompt` | `string` | Yes | Instruction for the remote agent. |
 | `sessionId` | `string` | No | Session ID bound to a workspace project directory. Prior turns in the session are included as context. |
-| `model` | `string` | No | Gemini model identifier. Defaults to `gemini-4-neon`. |
+| `model` | `string` | No | Gemini or multi-agent model identifier. Defaults to `gemini-4-neon`. |
+| `effort` | `string` | No | Reasoning effort level (`low`, `medium`, `high`, `max`). |
 | `thinkingBudget` | `number` | No | Thinking token budget (`0` disables thinking output; default `4096`). |
+| `clientRequestId` | `string` | No | Optional idempotency key to prevent duplicate enqueueing. |
 
 Example call:
 
@@ -139,6 +141,20 @@ Cancels a `running` task by aborting its active stream (and advancing the queue 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `taskId` | `string` | Yes | Target task ID. |
+
+### `agent_requeue_task`
+
+Cancels a running task or deletes a queued task through the single-writer `QueueManager`, then immediately re-enqueues it with optional updated `model`, `effort`, `prompt`, `sessionId`, `thinkingBudget`, or `clientRequestId`.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `taskId` | `string` | Yes | Original task ID (`tsk_...`). |
+| `prompt` | `string` | No | Replacement prompt (defaults to original task prompt). |
+| `sessionId` | `string` | No | Replacement session ID (defaults to original session). |
+| `model` | `string` | No | Model override. |
+| `effort` | `string` | No | Effort override (e.g. `high`). |
+| `thinkingBudget` | `number` | No | Thinking token budget override. |
+| `clientRequestId` | `string` | No | Idempotency key for the re-enqueued task. |
 
 ### `workspace_list_files`
 
@@ -232,6 +248,7 @@ In addition to the core queue and workspace file tools, Milo exposes five dedica
 | `project_auto_sync` | none | `scanDir` (default `repos`), `maxDepth` (1-4, default `2`), `includeNonGit` (default `false`) | Scan workspace directories for Git repositories and automatically register every unregistered repository as a Milo project, broadcasting real-time `sessions_updated` SSE updates to mobile clients. |
 | `project_add` | `directory` | `name`, `createIfMissing` (default `false`) | Idempotently register a workspace directory as a Milo project (deriving `name` from the leaf folder if omitted). |
 | `project_list` | none | none | Return all currently registered Milo projects and their workspace directories. |
+| `session_list` | none | `project`, `limit` | List registered Milo sessions and projects with live running/queued task counts. |
 | `session_create` | none | `projectId`, `projectDirectory`, `title` | Create a new chat session bound to a project, auto-resolved from `projectDirectory`, or as a top-level **General (No Project)** session when omitted. |
 
 ### Example: Clone a Repository & Auto-Add All Projects

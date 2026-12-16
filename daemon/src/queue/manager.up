@@ -10,7 +10,13 @@ import {
 } from '../federation.js';
 import { buildTaskNotificationPreview, enrichTasksWithNotificationPreviews } from '../notificationSummary.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
-import { formatReadableError, isTransientProviderError, type AgentRunner } from '../agent/runner.js';
+import {
+  formatReadableError,
+  isTransientProviderError,
+  type AgentRunner,
+  type SessionQueueOrchestrator
+} from '../agent/runner.js';
+import { addOrGetProject } from '../mcp/projects.js';
 import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
 import type { JobWatchSnapshot } from '../agent/supervisor.js';
 import { estimateTokenCostUsd } from '../agent/usage.js';
@@ -508,6 +514,26 @@ export class QueueManager extends EventEmitter {
     }
   }
 
+  private createAgentQueueOrchestrator(): SessionQueueOrchestrator {
+    return {
+      listProjects: () => this.db.listProjects(),
+      listSessions: () => this.db.listSessions(),
+      addOrGetProject: (input) =>
+        addOrGetProject(
+          { db: this.db, workspace: this.runner.getWorkspace(), queue: this },
+          input
+        ),
+      createSession: (input) => this.db.createSession(input),
+      enqueue: (input) => this.enqueue(input),
+      listTasks: (limit, sessionId) => this.listTasks(limit, sessionId),
+      getTaskDetail: (taskId) => this.getTaskDetail(taskId),
+      deleteOrCancel: (taskId) => this.deleteOrCancel(taskId),
+      steer: (taskId, content, clientRequestId) => this.steer(taskId, content, clientRequestId),
+      reorder: (orderedIds, sessionId) => this.reorder(orderedIds, sessionId),
+      notifySessionsChanged: () => this.notifySessionsChanged()
+    };
+  }
+
   private async executeSingleTask(task: TaskRecord, controller: AbortController): Promise<void> {
     try {
       const provider = detectModelProvider(task.model);
@@ -539,6 +565,7 @@ export class QueueManager extends EventEmitter {
         clientCn: task.clientCn,
         notifyFingerprint: this.db.getTaskNotifyFingerprint(task.id),
         db: this.db,
+        queue: this.createAgentQueueOrchestrator(),
         onHostActionsChanged: () => this.notifyHostActionsChanged(),
         onJobWatchesChanged: () => this.notifyJobWatchesChanged(),
         priorTurns,

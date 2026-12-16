@@ -39,6 +39,7 @@ export const MCP_TOOLS = [
         liveSearch: { type: 'boolean', description: 'Allow live web search for current public information' },
         effort: { type: 'string', description: 'Reasoning level supported by the model, or auto' },
         thinkingBudget: { type: 'number', description: 'Optional thinking token budget' },
+        clientRequestId: { type: 'string', description: 'Optional idempotency key to prevent duplicate tasks' },
         executionTarget: { type: 'string', enum: ['local', 'federated'], description: 'Execution host target (local Cloud VM or federated remote node)' },
         hostName: { type: 'string', description: 'Display name of the execution host (e.g. Mac Studio, Windows PC, Cloud VM)' },
         hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Operating system of the execution host' },
@@ -352,6 +353,34 @@ export const MCP_TOOLS = [
     }
   },
   {
+    name: 'session_list',
+    description: 'List Milo sessions and projects with live running/queued task counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: 'Optional project name or directory substring filter' },
+        limit: { type: 'number', description: 'Maximum sessions to return (default 50, max 200)' }
+      }
+    }
+  },
+  {
+    name: 'agent_requeue_task',
+    description: 'Cancel a running task or delete a queued task and immediately re-enqueue it with optional updated model, effort, prompt, or sessionId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Original task ID (tsk_...)' },
+        prompt: { type: 'string', description: 'Optional replacement prompt (defaults to original task prompt)' },
+        sessionId: { type: 'string', description: 'Optional replacement sessionId (defaults to original task sessionId)' },
+        model: { type: 'string', description: 'Optional model override' },
+        effort: { type: 'string', description: 'Optional effort override (e.g. high)' },
+        thinkingBudget: { type: 'number', description: 'Optional thinking budget override' },
+        clientRequestId: { type: 'string', description: 'Optional idempotency key for the re-enqueued task' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
     name: 'session_create',
     description: 'Create a new Milo chat session bound to a project or as a top-level general session without a project.',
     inputSchema: {
@@ -518,6 +547,7 @@ export class McpHandler {
           liveSearch: args.liveSearch === true,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
           thinkingBudget: typeof args.thinkingBudget === 'number' ? args.thinkingBudget : undefined,
+          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined,
           executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
           hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
           hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
@@ -733,6 +763,54 @@ export class McpHandler {
             includeNonGit: args.includeNonGit === true
           }
         );
+      }
+      case 'session_list': {
+        if (!this.db) throw new Error('Sessions database is unavailable');
+        const filter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit)))
+          : 50.0;
+        const allSessions = this.db.listSessions();
+        const sessions = filter
+          ? allSessions.filter((s) =>
+              s.projectName.toLowerCase().includes(filter) ||
+              s.projectDirectory.toLowerCase().includes(filter) ||
+              s.title.toLowerCase().includes(filter)
+            )
+          : allSessions;
+        return { sessions: sessions.slice(0, int(limit)), projects: this.db.listProjects() };
+      }
+      case 'agent_requeue_task': {
+        this.unlockVaultForAuth(auth);
+        const taskId = String(args.taskId ?? '').trim();
+        if (!taskId) throw new Error('taskId is required');
+        const original = this.queue.getTaskDetail(taskId);
+        if (!original) throw new Error('Task not found');
+        const cancelled =
+          original.status === 'running' || original.status === 'queued'
+            ? this.queue.deleteOrCancel(taskId)
+            : { action: 'kept', taskId };
+        const requeued = this.queue.enqueue({
+          prompt: typeof args.prompt === 'string' && args.prompt.trim() ? args.prompt.trim() : original.prompt,
+          clientCn: auth.clientCn,
+          sessionId:
+            typeof args.sessionId === 'string' && args.sessionId.trim()
+              ? args.sessionId.trim()
+              : (original.sessionId ?? undefined),
+          model: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : original.model,
+          effort: typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : original.effort,
+          thinkingBudget:
+            typeof args.thinkingBudget === 'number' && Number.isFinite(args.thinkingBudget)
+              ? args.thinkingBudget
+              : original.thinkingBudget,
+          liveSearch: original.liveSearch,
+          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined,
+          executionTarget: original.executionTarget,
+          hostName: original.hostName,
+          hostOs: original.hostOs,
+          peerId: original.peerId
+        });
+        return { cancelled, task: requeued };
       }
       case 'session_create': {
         if (!this.db) throw new Error('Sessions database is unavailable');

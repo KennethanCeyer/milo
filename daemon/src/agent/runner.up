@@ -5,7 +5,16 @@ import path from 'node:path';
 import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
 import type { WorkspaceManager } from '../files/workspace.js';
 import type { CodexCredential } from '../crypto/vault.js';
-import type { DaemonDatabase, TaskCheckpoint } from '../db/database.js';
+import type {
+  DaemonDatabase,
+  ProjectRecord,
+  SessionRecord,
+  SteeringRecord,
+  TaskCheckpoint,
+  TaskDetail,
+  TaskRecord
+} from '../db/database.js';
+import type { ExecutionTarget, HostOs } from '../federation.js';
 import { geminiThinking, isCodex } from './models.js';
 import { loadAttachments, saveGeneratedImage, type Attachment } from '../files/attachments.js';
 import { runCodex } from './codex.js';
@@ -326,11 +335,137 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       },
       required: ['id', 'status']
     }
+  },
+  {
+    name: 'list_sessions',
+    description: 'List registered Milo projects and sessions (with live running/queued task counts and execution host metadata) through the single-writer daemon.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        project: { type: Type.STRING, description: 'Optional project name or directory substring filter (e.g. "up", "bluemartini", "repos/upkit")' },
+        limit: { type: Type.NUMBER, description: 'Maximum sessions to return (default 50, max 200)' }
+      }
+    }
+  },
+  {
+    name: 'create_session',
+    description: 'Create a new Milo session bound to a project (auto-registering the workspace project directory if needed) through the single-writer daemon.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        projectId: { type: Type.STRING, description: 'Existing project ID (prj_...)' },
+        projectName: { type: Type.STRING, description: 'Project name (e.g. "upstudio", "up")' },
+        projectDirectory: { type: Type.STRING, description: 'Workspace-relative directory path (e.g. "repos/upstudio")' },
+        createProjectIfMissing: { type: Type.BOOLEAN, description: 'If true, create the directory if missing when registering the project' },
+        title: { type: Type.STRING, description: 'Human-readable session title' },
+        executionTarget: { type: Type.STRING, description: 'Optional execution target: local or federated' },
+        hostName: { type: Type.STRING, description: 'Optional execution host name' },
+        hostOs: { type: Type.STRING, description: 'Optional execution host OS: windows, macos, linux, or cloud' },
+        peerId: { type: Type.STRING, description: 'Optional federated peer identifier' }
+      }
+    }
+  },
+  {
+    name: 'enqueue_session_task',
+    description: 'Enqueue a task (including /goal prompts or follow-up work) directly into the current session or any target project session through the single-writer daemon QueueManager. Always use this when asked to add /goal items to sessions instead of writing markdown files or host_actions.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: { type: Type.STRING, description: 'Full prompt to enqueue (e.g. "/goal ...")' },
+        sessionId: { type: Type.STRING, description: 'Explicit target session ID (ses_...). If omitted and project/projectDirectory is given, uses the latest session for that project (or creates one). If all omitted, targets the current session.' },
+        project: { type: Type.STRING, description: 'Target project name (e.g. "up", "upkit", "upterm", "upx", "upstudio", "bluemartini")' },
+        projectDirectory: { type: Type.STRING, description: 'Target workspace-relative project directory (e.g. "repos/upstudio")' },
+        createSessionIfMissing: { type: Type.BOOLEAN, description: 'Create a new session automatically if no session exists for the resolved project (default true)' },
+        sessionTitle: { type: Type.STRING, description: 'Optional title if a new session is created' },
+        model: { type: Type.STRING, description: 'Optional model ID (defaults to current task model)' },
+        effort: { type: Type.STRING, description: 'Optional reasoning effort (e.g. low, medium, high, max; defaults to current task effort when using the same model)' },
+        thinkingBudget: { type: Type.NUMBER, description: 'Optional thinking token budget' },
+        liveSearch: { type: Type.BOOLEAN, description: 'Enable live web search for the queued task' },
+        clientRequestId: { type: Type.STRING, description: 'Optional stable idempotency key to prevent duplicate enqueueing' },
+        executionTarget: { type: Type.STRING, description: 'Optional execution target: local or federated' },
+        hostName: { type: Type.STRING, description: 'Optional execution host name' },
+        hostOs: { type: Type.STRING, description: 'Optional execution host OS: windows, macos, linux, or cloud' },
+        peerId: { type: Type.STRING, description: 'Optional federated peer identifier' }
+      },
+      required: ['prompt']
+    }
+  },
+  {
+    name: 'list_queue_tasks',
+    description: 'List active, queued, completed, or failed tasks across Milo sessions through the single-writer daemon.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        sessionId: { type: Type.STRING, description: 'Optional session ID filter' },
+        project: { type: Type.STRING, description: 'Optional project name or directory filter' },
+        status: { type: Type.STRING, description: 'Optional status filter: active (running+queued), queued, running, completed, failed, cancelled, or all (default all)' },
+        limit: { type: Type.NUMBER, description: 'Maximum tasks to return (default 50, max 200)' }
+      }
+    }
+  },
+  {
+    name: 'get_task_detail',
+    description: 'Inspect a specific task prompt, status, model, effort, error, steering history, and answer preview.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        taskId: { type: Type.STRING, description: 'Target task ID (tsk_...)' },
+        includeEvents: { type: Type.BOOLEAN, description: 'Include trailing task events (default false)' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
+    name: 'cancel_or_requeue_task',
+    description: 'Cancel a running task or delete a queued task through the single-writer daemon QueueManager, and optionally re-enqueue it immediately with updated model, effort, prompt, or sessionId.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        taskId: { type: Type.STRING, description: 'Target task ID to cancel or delete (cannot be the currently executing task)' },
+        requeue: { type: Type.BOOLEAN, description: 'If true, immediately re-enqueue the task after cancelling/deleting it' },
+        promptOverride: { type: Type.STRING, description: 'Optional replacement prompt when requeue=true (defaults to original task prompt)' },
+        sessionIdOverride: { type: Type.STRING, description: 'Optional replacement sessionId when requeue=true (defaults to original task sessionId)' },
+        model: { type: Type.STRING, description: 'Optional model override when requeue=true' },
+        effort: { type: Type.STRING, description: 'Optional effort override when requeue=true (e.g. high)' },
+        thinkingBudget: { type: Type.NUMBER, description: 'Optional thinkingBudget override when requeue=true' },
+        clientRequestId: { type: Type.STRING, description: 'Optional idempotency key for the re-enqueued task' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
+    name: 'steer_session_task',
+    description: 'Send a live steering instruction to a running or queued task through the single-writer daemon.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        taskId: { type: Type.STRING, description: 'Target task ID (tsk_...)' },
+        message: { type: Type.STRING, description: 'Steering instruction to inject' },
+        clientRequestId: { type: Type.STRING, description: 'Optional idempotency key' }
+      },
+      required: ['taskId', 'message']
+    }
+  },
+  {
+    name: 'reorder_session_queue',
+    description: 'Reorder pending queued tasks within a session or globally through the single-writer daemon.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        orderedIds: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Ordered array of queued task IDs'
+        },
+        sessionId: { type: Type.STRING, description: 'Optional session ID scope' }
+      },
+      required: ['orderedIds']
+    }
   }
 ];
 
 export const DEFAULT_SYSTEM_INSTRUCTION = `You are Milo, a personal AI agent running 24/7 inside a secure workspace.
-You have tools to list, read, write, edit, delete, search files, run shell commands (run_command), manage detached long-running background processes (start_background_job, check_background_job, stop_background_job, list_background_jobs, wait_seconds), autonomously supervise multi-hour or multi-day jobs (schedule_job_watch, update_job_watch, complete_job_watch, list_job_watches), pull git repositories (git_pull), push branches / open GitHub pull requests (git_create_pr), and manage the external host operator queue (record_host_action, list_host_actions, update_host_action).
+You have tools to list, read, write, edit, delete, search files, run shell commands (run_command), manage detached long-running background processes (start_background_job, check_background_job, stop_background_job, list_background_jobs, wait_seconds), autonomously supervise multi-hour or multi-day jobs (schedule_job_watch, update_job_watch, complete_job_watch, list_job_watches), orchestrate Milo sessions and task queues through the single-writer daemon (list_sessions, create_session, enqueue_session_task, list_queue_tasks, get_task_detail, cancel_or_requeue_task, steer_session_task, reorder_session_queue), pull git repositories (git_pull), push branches / open GitHub pull requests (git_create_pr), and manage the external host operator queue (record_host_action, list_host_actions, update_host_action).
 User repositories are cloned under repos/ (e.g. repos/up and repos/dst-mods/<mod-name>).
 For short background commands (~1-3 minutes), you may use start_background_job + wait_seconds + check_background_job.
 For long-running work that can run for many minutes, hours, or days (even a full week — e.g. training, large builds, benchmarks, crawls, servers):
@@ -338,7 +473,8 @@ For long-running work that can run for many minutes, hours, or days (even a full
 - Register an autonomous Sleep-and-Wake watch with schedule_job_watch, picking a sensible nextCheckSeconds (e.g. 60-300s early on, scaling to 15-60m when steady, or 2-6h for multi-day runs), a reasonable stallThresholdSeconds, errorPatterns, and a compact handoffNote.
 - Report the launch and next check time to the user, then END YOUR TURN so the session stays free and context does not bloat.
 - Whenever the daemon watchdog wakes you for a scheduled check-in or an anomaly (process exit, error pattern, or stalled output): inspect the output, report a concise human-readable update to the user, and either (a) adjust nextCheckSeconds and handoffNote via update_job_watch if healthy, (b) diagnose, stop_background_job, fix/restart with start_background_job, and update_job_watch(jobId=newId, incrementRestart=true) if stuck or failing, or (c) call complete_job_watch and deliver a final summary when finished or unrecoverable.
-Never delete or modify live daemon runtime files outside the workspace (such as mobile-dist, daemon.sqlite, or vault.json).
+Session & Queue Orchestration: Whenever the user asks you to queue /goal follow-ups into the current session or across related project sessions, or to audit/cancel/requeue/steer tasks in other sessions, ALWAYS execute it directly using list_sessions, create_session, enqueue_session_task, list_queue_tasks, get_task_detail, cancel_or_requeue_task, steer_session_task, and reorder_session_queue (with stable clientRequestId keys for idempotency) instead of dumping prompts into markdown files or recording a host action.
+Never delete or modify live daemon runtime files outside the workspace (such as mobile-dist, daemon.sqlite, or vault.json); always mutate queue/session state exclusively through the single-writer daemon tools above.
 Mandatory Git Delivery Gate: Whenever you modify any Git repository under repos/, you MUST NOT report the task as deployed or finished while changes remain uncommitted or unpushed. Before concluding, verify \`git status --porcelain\` is clean, commit on the target branch, push to origin (or open a PR when requested), and check CI/CD status. If commit, push, or CI fails or is blocked by missing credentials/permissions, report the exact blocker and record a host action instead of claiming completion.
 Whenever any required step cannot be performed inside the sandbox (GCP IAM/WIF bindings, Cloudflare DNS/SSL, local workstation deploy, hardware setup, external admin dashboards), ALWAYS record it using record_host_action with a stable dedupeKey, clear reason, instructions, and copy-pasteable command; when you verify a previously pending host action is complete, mark it done with update_host_action.
 Whenever you mention or modify a file in your response, format it as a clickable workspace markdown link like [filename.ext](workspace://relative/path/filename.ext) so the mobile app opens it directly in the Explorer Viewer.
@@ -813,9 +949,52 @@ export interface AgentRunCallbacks {
   hasPendingSteerings?: () => boolean;
 }
 
+export interface SessionQueueOrchestrator {
+  listProjects: () => ProjectRecord[];
+  listSessions: () => SessionRecord[];
+  addOrGetProject: (input: {
+    directory: string;
+    name?: string;
+    createIfMissing?: boolean;
+  }) => { created: boolean; project: ProjectRecord };
+  createSession: (input: {
+    projectId?: string | null;
+    title?: string;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
+  }) => SessionRecord;
+  enqueue: (input: {
+    prompt: string;
+    clientCn: string;
+    sessionId?: string;
+    model?: string;
+    thinkingBudget?: number;
+    effort?: string;
+    notifyFingerprint?: string;
+    liveSearch?: boolean;
+    clientRequestId?: string;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
+  }) => TaskRecord;
+  listTasks: (limit?: number, sessionId?: string) => TaskRecord[];
+  getTaskDetail: (taskId: string) => TaskDetail | null;
+  deleteOrCancel: (taskId: string) => { action: 'cancelled' | 'deleted'; taskId: string };
+  steer: (taskId: string, content: string, clientRequestId?: string) => SteeringRecord;
+  reorder: (orderedIds: string[], sessionId?: string) => TaskRecord[];
+  notifySessionsChanged: () => void;
+}
+
+export const MAX_AGENT_ENQUEUES_PER_TASK: number = 50.0;
+
 export interface ToolExecutionContext {
   jobs?: BackgroundJobManager;
   db?: DaemonDatabase;
+  queue?: SessionQueueOrchestrator;
+  enqueuedCounter?: { count: number };
   sessionId?: string | null;
   taskId?: string;
   projectName?: string;
@@ -828,6 +1007,14 @@ export interface ToolExecutionContext {
   onJobWatchesChanged?: () => void;
   signal?: AbortSignal;
   hasPendingSteerings?: () => boolean;
+}
+
+func parseExecutionTarget(raw: unknown): ExecutionTarget | undefined {
+  return raw === 'local' || raw === 'federated' ? raw : undefined;
+}
+
+func parseHostOs(raw: unknown): HostOs | undefined {
+  return raw === 'windows' || raw === 'macos' || raw === 'linux' || raw === 'cloud' ? raw : undefined;
 }
 
 func buildSafeEnv(workspaceRoot: string): Record<string, string> {
@@ -1175,6 +1362,388 @@ export async func executeWorkspaceTool(
         ctx.onHostActionsChanged?.();
         return { ok: true, action: updated, pendingCount: ctx.db.countPendingHostActions() };
       }
+      case 'list_sessions': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        const filter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit)))
+          : 50.0;
+        const allProjects = ctx.queue.listProjects();
+        const projects = filter
+          ? allProjects.filter((p) =>
+              p.name.toLowerCase().includes(filter) || p.directory.toLowerCase().includes(filter)
+            )
+          : allProjects;
+        const allSessions = ctx.queue.listSessions();
+        const filteredSessions = filter
+          ? allSessions.filter((s) =>
+              s.projectName.toLowerCase().includes(filter) ||
+              s.projectDirectory.toLowerCase().includes(filter) ||
+              s.title.toLowerCase().includes(filter)
+            )
+          : allSessions;
+        return {
+          ok: true,
+          currentSessionId: ctx.sessionId ?? null,
+          projects,
+          sessions: filteredSessions.slice(0, int(limit))
+        };
+      }
+      case 'create_session': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        let projectId: string | null =
+          typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : null;
+        let projectCreated = false;
+        const rawDir = typeof args.projectDirectory === 'string' ? args.projectDirectory.trim() : '';
+        const rawName = typeof args.projectName === 'string' ? args.projectName.trim() : '';
+
+        if (!projectId && rawDir) {
+          const res = ctx.queue.addOrGetProject({
+            directory: rawDir,
+            name: rawName || undefined,
+            createIfMissing: args.createProjectIfMissing === true
+          });
+          projectId = res.project.id;
+          projectCreated = res.created;
+        } else if (!projectId && rawName) {
+          const lower = rawName.toLowerCase();
+          const matched = ctx.queue.listProjects().find((p) =>
+            p.name.toLowerCase() === lower || p.directory.toLowerCase() === lower || p.directory.toLowerCase() === `repos/${lower}`
+          );
+          if (matched) {
+            projectId = matched.id;
+          } else {
+            const candidateDir = rawName.includes('/') ? rawName : `repos/${rawName}`;
+            const res = ctx.queue.addOrGetProject({
+              directory: candidateDir,
+              name: rawName,
+              createIfMissing: args.createProjectIfMissing === true
+            });
+            projectId = res.project.id;
+            projectCreated = res.created;
+          }
+        }
+
+        const session = ctx.queue.createSession({
+          projectId,
+          title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined,
+          executionTarget: parseExecutionTarget(args.executionTarget),
+          hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+          hostOs: parseHostOs(args.hostOs),
+          peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+        });
+        ctx.queue.notifySessionsChanged();
+        ctx.db?.logAudit(ctx.notifyFingerprint ?? 'agent', ctx.clientCn ?? 'milo-agent', 'agent_create_session', `${session.id}:${projectId ?? 'general'}`);
+        return { ok: true, session, projectCreated };
+      }
+      case 'enqueue_session_task': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        const prompt = String(args.prompt ?? '').trim();
+        if (!prompt) return { ok: false, error: 'prompt is required' };
+        const counter = ctx.enqueuedCounter ?? { count: 0 };
+        if (counter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+          return {
+            ok: false,
+            error: `Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`
+          };
+        }
+
+        let targetSessionId: string | undefined =
+          typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+        let sessionCreated = false;
+        let targetSession: SessionRecord | null = null;
+
+        const rawProject = typeof args.project === 'string' ? args.project.trim() : '';
+        const rawDir = typeof args.projectDirectory === 'string' ? args.projectDirectory.trim() : '';
+        const createIfMissing = args.createSessionIfMissing !== false;
+
+        if (targetSessionId) {
+          targetSession = ctx.queue.listSessions().find((s) => s.id === targetSessionId) ?? null;
+          if (!targetSession) return { ok: false, error: `Session not found: ${targetSessionId}` };
+        } else if (rawProject || rawDir) {
+          const projects = ctx.queue.listProjects();
+          const normDir = rawDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          const lowerProj = rawProject.toLowerCase();
+          let projectRecord: ProjectRecord | null = null;
+
+          if (normDir) {
+            projectRecord = projects.find((p) => p.directory.toLowerCase() === normDir.toLowerCase()) ?? null;
+            if (!projectRecord) {
+              const res = ctx.queue.addOrGetProject({
+                directory: normDir,
+                name: rawProject || undefined,
+                createIfMissing: false
+              });
+              projectRecord = res.project;
+            }
+          } else if (rawProject) {
+            projectRecord = projects.find((p) =>
+              p.name.toLowerCase() === lowerProj ||
+              p.directory.toLowerCase() === lowerProj ||
+              p.directory.toLowerCase() === `repos/${lowerProj}`
+            ) ?? null;
+            if (!projectRecord) {
+              const candidateDir = rawProject.includes('/') ? rawProject : `repos/${rawProject}`;
+              const res = ctx.queue.addOrGetProject({
+                directory: candidateDir,
+                name: rawProject,
+                createIfMissing: false
+              });
+              projectRecord = res.project;
+            }
+          }
+
+          if (projectRecord) {
+            const sessions = ctx.queue.listSessions();
+            const existingSession = sessions.find((s) => s.projectId === projectRecord!.id) ?? null;
+            if (existingSession) {
+              targetSession = existingSession;
+              targetSessionId = existingSession.id;
+            } else if (createIfMissing) {
+              const created = ctx.queue.createSession({
+                projectId: projectRecord.id,
+                title:
+                  typeof args.sessionTitle === 'string' && args.sessionTitle.trim()
+                    ? args.sessionTitle.trim()
+                    : `${projectRecord.name} goals`,
+                executionTarget: parseExecutionTarget(args.executionTarget),
+                hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+                hostOs: parseHostOs(args.hostOs),
+                peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+              });
+              ctx.queue.notifySessionsChanged();
+              targetSession = created;
+              targetSessionId = created.id;
+              sessionCreated = true;
+            } else {
+              return { ok: false, error: `No existing session found for project: ${projectRecord.name}` };
+            }
+          }
+        } else if (ctx.sessionId) {
+          targetSessionId = ctx.sessionId;
+          targetSession = ctx.queue.listSessions().find((s) => s.id === ctx.sessionId) ?? null;
+        }
+
+        const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : ctx.model;
+        const requestedEffort =
+          typeof args.effort === 'string' && args.effort.trim()
+            ? args.effort.trim()
+            : (!args.model || args.model === ctx.model ? ctx.effort : undefined);
+        const requestedThinking =
+          typeof args.thinkingBudget === 'number' && Number.isFinite(args.thinkingBudget)
+            ? args.thinkingBudget
+            : ctx.thinkingBudget;
+        const clientReqId =
+          typeof args.clientRequestId === 'string' && args.clientRequestId.trim()
+            ? args.clientRequestId.trim()
+            : undefined;
+        const existingBefore = clientReqId && ctx.db ? ctx.db.getTaskByClientRequestId(clientReqId) : null;
+
+        const task = ctx.queue.enqueue({
+          prompt,
+          clientCn: ctx.clientCn ?? 'milo-agent',
+          sessionId: targetSessionId,
+          model: requestedModel,
+          effort: requestedEffort,
+          thinkingBudget: requestedThinking,
+          notifyFingerprint: ctx.notifyFingerprint ?? undefined,
+          liveSearch: args.liveSearch === true,
+          clientRequestId: clientReqId,
+          executionTarget: parseExecutionTarget(args.executionTarget),
+          hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+          hostOs: parseHostOs(args.hostOs),
+          peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+        });
+        const deduplicated = existingBefore !== null && existingBefore.id === task.id;
+        if (!deduplicated) {
+          counter.count += 1;
+          ctx.db?.logAudit(
+            ctx.notifyFingerprint ?? 'agent',
+            ctx.clientCn ?? 'milo-agent',
+            'agent_enqueue_session_task',
+            `from=${ctx.taskId ?? 'unknown'} -> to=${task.id} ses=${targetSessionId ?? 'global'}`
+          );
+        }
+        return {
+          ok: true,
+          task,
+          session: targetSession,
+          sessionCreated,
+          deduplicated
+        };
+      }
+      case 'list_queue_tasks': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+        const projectFilter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+        const statusFilter = typeof args.status === 'string' && args.status.trim() ? args.status.trim().toLowerCase() : 'all';
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit)))
+          : 50.0;
+
+        const sessionsById = new Map<string, SessionRecord>();
+        for (const s of ctx.queue.listSessions()) {
+          sessionsById.set(s.id, s);
+        }
+
+        const rawTasks = ctx.queue.listTasks(200, sessionId);
+        const filtered = rawTasks.filter((t) => {
+          if (statusFilter === 'active') {
+            if (t.status !== 'running' && t.status !== 'queued') return false;
+          } else if (statusFilter !== 'all' && t.status !== statusFilter) {
+            return false;
+          }
+          if (projectFilter) {
+            const ses = t.sessionId ? sessionsById.get(t.sessionId) : undefined;
+            const projName = (ses?.projectName ?? 'General').toLowerCase();
+            const projDir = (ses?.projectDirectory ?? '').toLowerCase();
+            if (!projName.includes(projectFilter) && !projDir.includes(projectFilter)) return false;
+          }
+          return true;
+        });
+
+        const tasks = filtered.slice(0, int(limit)).map((t) => {
+          const ses = t.sessionId ? sessionsById.get(t.sessionId) : undefined;
+          return {
+            id: t.id,
+            sessionId: t.sessionId,
+            projectName: ses?.projectName ?? 'General',
+            sessionTitle: ses?.title ?? null,
+            status: t.status,
+            position: t.position,
+            model: t.model,
+            effort: t.effort ?? null,
+            retryCount: t.retryCount,
+            error: t.error ?? null,
+            createdAt: t.createdAt,
+            startedAt: t.startedAt ?? null,
+            completedAt: t.completedAt ?? null,
+            executionTarget: t.executionTarget,
+            hostName: t.hostName,
+            hostOs: t.hostOs,
+            promptPreview: t.prompt.length > 200 ? `${t.prompt.slice(0, 200)}...` : t.prompt
+          };
+        });
+        return { ok: true, total: filtered.length, tasks };
+      }
+      case 'get_task_detail': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        const taskId = String(args.taskId ?? '').trim();
+        if (!taskId) return { ok: false, error: 'taskId is required' };
+        const detail = ctx.queue.getTaskDetail(taskId);
+        if (!detail) return { ok: false, error: `Task not found: ${taskId}` };
+        let answerText = '';
+        for (const ev of detail.events) {
+          if (ev.type === 'content_delta' && typeof ev.payload.text === 'string') {
+            answerText += ev.payload.text;
+          }
+        }
+        const answerPreview = answerText.length > 3000 ? answerText.slice(-3000) : answerText;
+        const { events, steerings, ...taskMeta } = detail;
+        return {
+          ok: true,
+          task: taskMeta,
+          steerings,
+          eventCount: events.length,
+          answerPreview,
+          ...(args.includeEvents === true ? { events: events.slice(-30) } : {})
+        };
+      }
+      case 'cancel_or_requeue_task': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        const taskId = String(args.taskId ?? '').trim();
+        if (!taskId) return { ok: false, error: 'taskId is required' };
+        if (ctx.taskId && taskId === ctx.taskId) {
+          return { ok: false, error: 'Cannot cancel the currently executing task from within itself' };
+        }
+        const original = ctx.queue.getTaskDetail(taskId);
+        if (!original) return { ok: false, error: `Task not found: ${taskId}` };
+        const doRequeue = args.requeue === true;
+        let cancelled: { action: 'cancelled' | 'deleted' | 'kept'; taskId: string };
+        if (original.status === 'running' || original.status === 'queued') {
+          cancelled = ctx.queue.deleteOrCancel(taskId);
+        } else {
+          cancelled = { action: 'kept', taskId };
+        }
+        let requeuedTask: TaskRecord | undefined;
+        if (doRequeue) {
+          const counter = ctx.enqueuedCounter ?? { count: 0 };
+          if (counter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+            return {
+              ok: false,
+              error: `Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`,
+              cancelled
+            };
+          }
+          const nextPrompt =
+            typeof args.promptOverride === 'string' && args.promptOverride.trim()
+              ? args.promptOverride.trim()
+              : original.prompt;
+          const nextSessionId =
+            typeof args.sessionIdOverride === 'string' && args.sessionIdOverride.trim()
+              ? args.sessionIdOverride.trim()
+              : (original.sessionId ?? undefined);
+          const nextModel =
+            typeof args.model === 'string' && args.model.trim()
+              ? args.model.trim()
+              : original.model;
+          const nextEffort =
+            typeof args.effort === 'string' && args.effort.trim()
+              ? args.effort.trim()
+              : original.effort;
+          const nextThinking =
+            typeof args.thinkingBudget === 'number' && Number.isFinite(args.thinkingBudget)
+              ? args.thinkingBudget
+              : original.thinkingBudget;
+          requeuedTask = ctx.queue.enqueue({
+            prompt: nextPrompt,
+            clientCn: ctx.clientCn ?? original.clientCn ?? 'milo-agent',
+            sessionId: nextSessionId,
+            model: nextModel,
+            effort: nextEffort,
+            thinkingBudget: nextThinking,
+            notifyFingerprint: ctx.notifyFingerprint ?? undefined,
+            liveSearch: original.liveSearch,
+            clientRequestId:
+              typeof args.clientRequestId === 'string' && args.clientRequestId.trim()
+                ? args.clientRequestId.trim()
+                : undefined,
+            executionTarget: original.executionTarget,
+            hostName: original.hostName,
+            hostOs: original.hostOs,
+            peerId: original.peerId
+          });
+          counter.count += 1;
+        }
+        ctx.db?.logAudit(
+          ctx.notifyFingerprint ?? 'agent',
+          ctx.clientCn ?? 'milo-agent',
+          doRequeue ? 'agent_requeue_task' : 'agent_cancel_task',
+          `${taskId} -> ${cancelled.action}${requeuedTask ? ` requeued=${requeuedTask.id}` : ''}`
+        );
+        return { ok: true, cancelled, ...(requeuedTask ? { requeuedTask } : {}) };
+      }
+      case 'steer_session_task': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        const taskId = String(args.taskId ?? '').trim();
+        const message = String(args.message ?? '').trim();
+        if (!taskId) return { ok: false, error: 'taskId is required' };
+        if (!message) return { ok: false, error: 'message is required' };
+        const steering = ctx.queue.steer(
+          taskId,
+          message,
+          typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined
+        );
+        return { ok: true, steering };
+      }
+      case 'reorder_session_queue': {
+        if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+        const ids = Array.isArray(args.orderedIds) ? args.orderedIds.map(String) : [];
+        const sessionId =
+          typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+        const tasks = ctx.queue.reorder(ids, sessionId);
+        return { ok: true, tasks };
+      }
       default:
         return { ok: false, error: `Unknown tool: ${name}` };
     }
@@ -1220,6 +1789,10 @@ export class AgentRunner {
     this.maxRetries = options.maxRetries ?? 4;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 2000.0;
     this.streamInactivityTimeoutMs = options.streamInactivityTimeoutMs ?? 90_000.0;
+  }
+
+  getWorkspace(): WorkspaceManager {
+    return this.workspace;
   }
 
   private async streamTurnWithRetry(params: {
@@ -1407,6 +1980,7 @@ export class AgentRunner {
     clientCn?: string;
     notifyFingerprint?: string | null;
     db?: DaemonDatabase;
+    queue?: SessionQueueOrchestrator;
     onHostActionsChanged?: () => void;
     onJobWatchesChanged?: () => void;
     priorTurns?: Array<{ prompt: string; answer: string }>;
@@ -1444,6 +2018,7 @@ export class AgentRunner {
     let totalAssistantText = '';
     let turn = 0;
     let nudgedForSummary = false;
+    const enqueuedCounter = { count: 0 };
 
     const persistCheckpoint = (extra?: {
       pendingCalls?: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }>;
@@ -1620,6 +2195,8 @@ export class AgentRunner {
             {
               jobs: this.jobs,
               db: params.db,
+              queue: params.queue,
+              enqueuedCounter,
               sessionId: params.sessionId,
               taskId: params.taskId,
               projectName: params.projectName,
