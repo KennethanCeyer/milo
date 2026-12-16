@@ -1252,7 +1252,7 @@ pre {
   .inspector-grid,
   .mcp-shell,
   .payload-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .stage-rail {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1272,10 +1272,10 @@ pre {
   .feature-grid,
   .state-meta-grid,
   .stage-rail {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .docs-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .docs-sidebar {
     position: static;
@@ -1362,4 +1362,18 @@ pre {
   color: var(--fg) !important;
   font-weight: 600;
   border-bottom-color: var(--fg) !important;
+}
+
+/* wrapup-v0.2.2 mobile responsiveness hardening */
+.hero-grid > *,
+.bento-grid > *,
+.install-cmd {
+  min-width: 0;
+}
+.ref-table-wrap,
+.table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
