@@ -37,7 +37,10 @@ export func PushSettings({ api }: { api: DaemonApiClient }) {
     if (!webSupported) return;
     const prepare = async () => {
       const info = await api.pushInfo();
-      await navigator.serviceWorker.register('/milo-push.js', { scope: '/', updateViaCache: 'none' });
+      const reg = await navigator.serviceWorker.register('/milo-push.js', { scope: '/', updateViaCache: 'none' });
+      if (reg && typeof reg.update === 'function') {
+        void reg.update().catch(() => {});
+      }
       const { pushManager } = await navigator.serviceWorker.ready;
       const sub = await pushManager.getSubscription();
       if (closed) return;

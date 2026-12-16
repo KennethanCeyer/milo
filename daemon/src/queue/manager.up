@@ -2,7 +2,7 @@ import { isCodex } from '../agent/models.js';
 import { detectModelProvider, validateModelId } from '../agent/providers.js';
 import { EventEmitter } from 'node:events';
 import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
-import { enrichTasksWithNotificationPreviews } from '../notificationSummary.js';
+import { buildTaskNotificationPreview, enrichTasksWithNotificationPreviews } from '../notificationSummary.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import { formatReadableError, isTransientProviderError, type AgentRunner } from '../agent/runner.js';
 import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
@@ -201,8 +201,16 @@ export class QueueManager extends EventEmitter {
     return task;
   }
 
-  listTasks(limit = 100, sessionId?: string): TaskRecord[] {
-    return enrichTasksWithNotificationPreviews(this.db, this.db.listTasks(limit, sessionId));
+  listTasks(limit = 100, sessionId?: string, includeRecentCompleted = 0): TaskRecord[] {
+    const base = this.db.listTasks(limit, sessionId);
+    if (!sessionId && includeRecentCompleted > 0) {
+      const seen = new Set(base.map((t) => t.id));
+      const extra = this.db.listRecentTerminalTasks(includeRecentCompleted).filter((t) => !seen.has(t.id));
+      if (extra.length > 0) {
+        return enrichTasksWithNotificationPreviews(this.db, [...base, ...extra]);
+      }
+    }
+    return enrichTasksWithNotificationPreviews(this.db, base);
   }
 
   notifySessionsChanged(): void {
@@ -596,7 +604,20 @@ export class QueueManager extends EventEmitter {
 
   private emitTaskEvent(taskId: string, type: TaskEventRecord['type'], payload: Record<string, unknown>): void {
     const ev = this.db.appendEvent(taskId, type, payload);
-    this.broadcast('task_event', { taskId, event: ev });
+    let broadcastEvent = ev;
+    if (type === 'status' && (payload.status === 'completed' || payload.status === 'failed')) {
+      const task = this.db.getTask(taskId);
+      if (task) {
+        const preview = buildTaskNotificationPreview(this.db, { ...task, status: payload.status });
+        if (preview) {
+          broadcastEvent = {
+            ...ev,
+            payload: { ...ev.payload, notificationPreview: preview }
+          };
+        }
+      }
+    }
+    this.broadcast('task_event', { taskId, event: broadcastEvent });
     if (type === 'status' && (payload.status === 'completed' || payload.status === 'failed')) {
       this.emit('settled', taskId, payload.status);
     }

@@ -737,7 +737,10 @@ final class MiloNotificationManager: NSObject, UNUserNotificationCenterDelegate 
             return
         }
         comps.path = "/api/queue"
-        comps.queryItems = [URLQueryItem(name: "limit", value: "30")]
+        comps.queryItems = [
+            URLQueryItem(name: "limit", value: "30"),
+            URLQueryItem(name: "includeRecentCompleted", value: "20")
+        ]
         guard let queueURL = comps.url else {
             task.setTaskCompleted(success: false)
             return
@@ -1240,7 +1243,7 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if let target = MiloMtlsStore.shared.launchURL {
             hideSetupOverlay()
             var req = URLRequest(url: target)
-            req.cachePolicy = .useProtocolCachePolicy
+            req.cachePolicy = .reloadIgnoringLocalCacheData
             webView.load(req)
         } else {
             dismissSplashCover()

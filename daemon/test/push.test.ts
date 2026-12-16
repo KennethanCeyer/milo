@@ -9,6 +9,7 @@ import { createEncryptedVault, RuntimeKeyVault } from '../src/crypto/vault.js';
 import { CompletionPush } from '../src/push.js';
 import { SecurityMonitor } from '../src/securityMonitor.js';
 import { buildNotificationPreview, buildTaskNotificationPreview } from '../src/notificationSummary.js';
+import { QueueManager } from '../src/queue/manager.js';
 
 it('scopes encrypted notifications to the requesting certificate, includes rich summary and media, and drops expired endpoints', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-notify-'));
@@ -172,5 +173,69 @@ it('pushes visual security alerts for federation attacks, sensitive file blocks,
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('includes recent completed previews past queued backlog and attaches notificationPreview on terminal SSE status events', async () => {
+  const fingerprint = 'c'.repeat(64);
+  const { vault, clientUnlockKeys } = createEncryptedVault('test-key', [{ label: 'phone', fingerprint }]);
+  const runtime = new RuntimeKeyVault(vault);
+  runtime.unlock(fingerprint, clientUnlockKeys.phone);
+  const db = new DaemonDatabase(':memory:');
+  try {
+    const fakeRunner = {
+      runTask: vi.fn(async (opts: { callbacks: { onContentDelta: (text: string) => void } }) => {
+        opts.callbacks.onContentDelta('Rendered release chart ![chart](charts/final.png) cleanly.');
+      })
+    };
+    const queue = new QueueManager({
+      db,
+      vault: runtime,
+      runner: fakeRunner as never,
+      maxConcurrentSessions: 1
+    });
+
+    const terminalStatusEvents: Array<Record<string, unknown>> = [];
+    queue.on('stream', (pkt: { event: string; data: Record<string, unknown> }) => {
+      if (pkt.event === 'task_event') {
+        const ev = pkt.data.event as { type?: string; payload?: Record<string, unknown> } | undefined;
+        if (ev?.type === 'status' && ev.payload?.status === 'completed') {
+          terminalStatusEvents.push(ev.payload);
+        }
+      }
+    });
+
+    const first = queue.enqueue({
+      prompt: 'Generate release chart',
+      model: 'gemini-2.5-flash',
+      clientCn: 'phone'
+    });
+    await queue.waitForIdle();
+
+    // Verify terminal SSE status event already includes notificationPreview (no race with queue_updated)
+    expect(terminalStatusEvents.length).toBe(1);
+    const ssePreview = terminalStatusEvents[0].notificationPreview as { title: string; body: string; mediaKind?: string; mediaPath?: string } | undefined;
+    expect(ssePreview).toBeDefined();
+    expect(ssePreview?.title).toBe('Generate release chart');
+    expect(ssePreview?.body).toContain('Rendered release chart');
+    expect(ssePreview?.mediaKind).toBe('image');
+    expect(ssePreview?.mediaPath).toBe('charts/final.png');
+
+    // Fill queue with 5 queued tasks so limit=3 alone would hide the completed task
+    runtime.lock();
+    for (let i = 0; i < 5; i += 1) {
+      queue.enqueue({ prompt: `Queued job ${i}`, model: 'gemini-2.5-flash', clientCn: 'phone' });
+    }
+    const withoutExtra = queue.listTasks(3);
+    expect(withoutExtra.some((t) => t.id === first.id)).toBe(false);
+
+    const withExtra = queue.listTasks(3, undefined, 5);
+    const found = withExtra.find((t) => t.id === first.id);
+    expect(found).toBeDefined();
+    expect(found?.notificationPreview?.title).toBe('Generate release chart');
+    expect(found?.notificationPreview?.body).toContain('Rendered release chart');
+    expect(found?.notificationPreview?.mediaKind).toBe('image');
+  } finally {
+    db.close();
   }
 });

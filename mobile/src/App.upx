@@ -357,6 +357,10 @@ export func App({ apiClient }: AppProps) {
         setTasks((prev) => prev.map((task) => {
           if (task.id !== taskId) return task;
           if (!allowRequeue && STATUS_RANK[task.status] >= STATUS_RANK[status]) return task;
+          const incomingPreview =
+            event.payload.notificationPreview && typeof event.payload.notificationPreview === 'object'
+              ? (event.payload.notificationPreview as TaskRecord['notificationPreview'])
+              : task.notificationPreview;
           return {
             ...task,
             status,
@@ -372,7 +376,8 @@ export func App({ apiClient }: AppProps) {
               : (status === 'completed' ? null : task.lastError),
             error: status === 'failed' && typeof event.payload.error === 'string'
               ? event.payload.error
-              : (allowRequeue ? null : task.error)
+              : (allowRequeue ? null : task.error),
+            notificationPreview: incomingPreview
           };
         }));
       }

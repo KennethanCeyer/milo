@@ -1722,8 +1722,11 @@ export class DaemonServer {
       if (pathname === '/api/queue' && method === 'GET') {
         const limit = Number(url.searchParams.get('limit') ?? '100');
         const sessionId = url.searchParams.get('sessionId') ?? undefined;
+        const recentCompletedRaw = Number(url.searchParams.get('includeRecentCompleted') ?? '0');
+        const includeRecentCompleted =
+          Number.isFinite(recentCompletedRaw) && recentCompletedRaw > 0.0 ? recentCompletedRaw : 0.0;
         sendJson(res, 200, {
-          tasks: this.opts.queue.listTasks(Number.isFinite(limit) ? limit : 100, sessionId),
+          tasks: this.opts.queue.listTasks(Number.isFinite(limit) ? limit : 100.0, sessionId, includeRecentCompleted),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
           concurrency: this.opts.queue.getConcurrencyConfig(),
