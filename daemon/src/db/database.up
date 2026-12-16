@@ -142,6 +142,121 @@ export interface UpdateHostActionPatch {
   project?: string;
 }
 
+export type JobWatchStatus = 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export interface JobWatchRecord {
+  id: string;
+  jobId: string;
+  sessionId: string | null;
+  model: string;
+  thinkingBudget: number;
+  effort?: string;
+  clientCn: string;
+  notifyFingerprint: string | null;
+  label: string;
+  goal: string;
+  handoffNote: string;
+  status: JobWatchStatus;
+  checkIntervalSec: number;
+  nextCheckAt: string;
+  stallThresholdSec: number;
+  errorPatterns: string[];
+  maxRestarts: number;
+  restartCount: number;
+  checkCount: number;
+  lastCheckedAt: string | null;
+  lastLogBytes: number;
+  lastWakeReason: string | null;
+  activeTaskId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface CreateJobWatchInput {
+  jobId: string;
+  sessionId?: string | null;
+  model: string;
+  thinkingBudget?: number;
+  effort?: string;
+  clientCn?: string;
+  notifyFingerprint?: string | null;
+  label?: string;
+  goal: string;
+  handoffNote?: string;
+  checkIntervalSec: number;
+  stallThresholdSec?: number;
+  errorPatterns?: string[];
+  maxRestarts?: number;
+  initialLogBytes?: number;
+}
+
+export interface UpdateJobWatchPatch {
+  jobId?: string;
+  label?: string;
+  goal?: string;
+  handoffNote?: string;
+  status?: string;
+  checkIntervalSec?: number;
+  nextCheckAt?: string;
+  stallThresholdSec?: number;
+  errorPatterns?: string[];
+  maxRestarts?: number;
+  restartCount?: number;
+  incrementRestart?: boolean;
+  checkCount?: number;
+  incrementCheck?: boolean;
+  lastCheckedAt?: string | null;
+  lastLogBytes?: number;
+  lastWakeReason?: string | null;
+  activeTaskId?: string | null;
+}
+
+export const DEFAULT_WATCH_ERROR_PATTERNS: string[] = [
+  'FATAL',
+  'Traceback (most recent call last)',
+  'CUDA out of memory',
+  'OutOfMemoryError',
+  'Segmentation fault',
+  'SIGSEGV',
+  'panic:',
+  'UnhandledPromiseRejection'
+];
+
+func normalizeJobWatchStatus(raw?: string): JobWatchStatus {
+  const clean = (raw ?? 'active').trim().toLowerCase();
+  if (clean === 'active') return 'active';
+  if (clean === 'paused') return 'paused';
+  if (clean === 'completed') return 'completed';
+  if (clean === 'failed') return 'failed';
+  if (clean === 'cancelled') return 'cancelled';
+  throw new Error(`Invalid job watch status: ${raw ?? ''}`);
+}
+
+func clampCheckIntervalSec(raw: number): number {
+  if (!Number.isFinite(raw)) return 300.0;
+  return Math.max(15.0, Math.min(86_400.0, Math.round(raw)));
+}
+
+func clampStallThresholdSec(raw?: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) return 1800.0;
+  if (raw <= 0.0) return 0.0;
+  return Math.max(30.0, Math.min(604_800.0, Math.round(raw)));
+}
+
+func sanitizeErrorPatterns(patterns?: string[]): string[] {
+  if (!Array.isArray(patterns)) return [...DEFAULT_WATCH_ERROR_PATTERNS];
+  const cleaned: string[] = [];
+  for (const p of patterns) {
+    const s = String(p ?? '').trim();
+    if (s && s.length <= 120 && !cleaned.includes(s)) {
+      cleaned.push(s);
+    }
+    if (cleaned.length >= 25) break;
+  }
+  return cleaned;
+}
+
 func normalizeHostActionPriority(raw?: string): HostActionPriority {
   const clean = (raw ?? 'normal').trim().toLowerCase();
   if (clean === 'critical') return 'critical';
@@ -262,6 +377,37 @@ export class DaemonDatabase {
         checkpoint_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS job_watches (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+        model TEXT NOT NULL,
+        thinking_budget INTEGER NOT NULL DEFAULT 4096,
+        effort TEXT,
+        client_cn TEXT NOT NULL DEFAULT 'supervisor',
+        notify_fp TEXT,
+        label TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        handoff_note TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        check_interval_sec INTEGER NOT NULL DEFAULT 300,
+        next_check_at TEXT NOT NULL,
+        stall_threshold_sec INTEGER NOT NULL DEFAULT 1800,
+        error_patterns_json TEXT NOT NULL DEFAULT '[]',
+        max_restarts INTEGER NOT NULL DEFAULT 3,
+        restart_count INTEGER NOT NULL DEFAULT 0,
+        check_count INTEGER NOT NULL DEFAULT 0,
+        last_checked_at TEXT,
+        last_log_bytes INTEGER NOT NULL DEFAULT 0,
+        last_wake_reason TEXT,
+        active_task_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_job_watches_status_next ON job_watches(status, next_check_at);
     `);
 
     # Safe migration for existing databases created before session_id existed
@@ -302,6 +448,11 @@ export class DaemonDatabase {
   notificationTarget(id: string) {
     return this.db.prepare('SELECT notify_fp AS fingerprint, session_id AS sessionId FROM tasks WHERE id = ? AND notify_fp IS NOT NULL')
       .get(id) as { fingerprint: string; sessionId: string | null } | undefined;
+  }
+
+  getTaskNotifyFingerprint(id: string): string | null {
+    const row = this.db.prepare('SELECT notify_fp FROM tasks WHERE id = ?').get(id) as { notify_fp?: string | null } | undefined;
+    return row?.notify_fp ? String(row.notify_fp) : null;
   }
 
   pushSubscription(fp: string): import('web-push').PushSubscription | undefined {
@@ -969,6 +1120,264 @@ export class DaemonDatabase {
       imported += 1;
     }
     return imported;
+  }
+
+  # ---- Job Watches (Sleep-and-Wake Long-Running Job Supervisor) ----
+
+  createJobWatch(input: CreateJobWatchInput): JobWatchRecord {
+    const jobId = input.jobId.trim();
+    const goal = input.goal.trim();
+    if (!jobId) throw new Error('jobId is required');
+    if (!goal) throw new Error('goal is required');
+
+    const id = `wat_${crypto.randomBytes(6).toString('hex')}`;
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const sessionId = this.resolveExistingSessionId(input.sessionId);
+    const model = input.model.trim() || 'gemini-4-neon';
+    const thinkingBudget = typeof input.thinkingBudget === 'number' && Number.isFinite(input.thinkingBudget)
+      ? Math.max(0.0, Math.round(input.thinkingBudget))
+      : 4096.0;
+    const effort = input.effort && input.effort.trim() ? input.effort.trim() : null;
+    const clientCn = (input.clientCn ?? 'supervisor').trim() || 'supervisor';
+    const notifyFp = input.notifyFingerprint && input.notifyFingerprint.trim() ? input.notifyFingerprint.trim() : null;
+    const label = (input.label ?? '').trim() || goal.slice(0, 60);
+    const handoffNote = (input.handoffNote ?? '').trim();
+    const checkIntervalSec = clampCheckIntervalSec(input.checkIntervalSec);
+    const nextCheckAt = new Date(nowMs + checkIntervalSec * 1000.0).toISOString();
+    const stallThresholdSec = clampStallThresholdSec(input.stallThresholdSec);
+    const errorPatterns = sanitizeErrorPatterns(input.errorPatterns);
+    const maxRestarts = typeof input.maxRestarts === 'number' && Number.isFinite(input.maxRestarts)
+      ? Math.max(0.0, Math.min(20.0, Math.round(input.maxRestarts)))
+      : 3.0;
+    const initialLogBytes = typeof input.initialLogBytes === 'number' && Number.isFinite(input.initialLogBytes) && input.initialLogBytes >= 0.0
+      ? Math.round(input.initialLogBytes)
+      : 0.0;
+
+    this.db
+      .prepare(`
+        INSERT INTO job_watches (
+          id, job_id, session_id, model, thinking_budget, effort, client_cn, notify_fp,
+          label, goal, handoff_note, status, check_interval_sec, next_check_at,
+          stall_threshold_sec, error_patterns_json, max_restarts, restart_count,
+          check_count, last_checked_at, last_log_bytes, last_wake_reason, active_task_id,
+          created_at, updated_at, completed_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, 0, NULL, ?, NULL, NULL, ?, ?, NULL)
+      `)
+      .run(
+        id,
+        jobId,
+        sessionId,
+        model,
+        thinkingBudget,
+        effort,
+        clientCn,
+        notifyFp,
+        label,
+        goal,
+        handoffNote,
+        checkIntervalSec,
+        nextCheckAt,
+        stallThresholdSec,
+        JSON.stringify(errorPatterns),
+        maxRestarts,
+        initialLogBytes,
+        now,
+        now
+      );
+    return this.getJobWatch(id)!;
+  }
+
+  getJobWatch(id: string): JobWatchRecord | null {
+    const row = this.db.prepare(`SELECT * FROM job_watches WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapJobWatch(row) : null;
+  }
+
+  findActiveWatchByJobId(jobId: string): JobWatchRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM job_watches WHERE job_id = ? AND status IN ('active', 'paused') ORDER BY updated_at DESC LIMIT 1`)
+      .get(jobId) as Record<string, unknown> | undefined;
+    return row ? this.mapJobWatch(row) : null;
+  }
+
+  listJobWatches(filter?: { status?: string; sessionId?: string; limit?: number }): JobWatchRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.status && filter.status !== 'all') {
+      if (filter.status === 'open') {
+        clauses.push(`status IN ('active', 'paused')`);
+      } else {
+        clauses.push(`status = ?`);
+        params.push(String(normalizeJobWatchStatus(filter.status)));
+      }
+    }
+    if (filter?.sessionId && filter.sessionId.trim()) {
+      clauses.push(`session_id = ?`);
+      params.push(filter.sessionId.trim());
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
+      ? Math.max(1.0, Math.min(200.0, Math.trunc(filter.limit)))
+      : 100.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM job_watches
+        ${where}
+        ORDER BY
+          CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END ASC,
+          next_check_at ASC,
+          updated_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapJobWatch(r));
+  }
+
+  updateJobWatch(id: string, patch: UpdateJobWatchPatch): JobWatchRecord | null {
+    const existing = this.getJobWatch(id);
+    if (!existing) return null;
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const jobId = patch.jobId !== undefined ? (patch.jobId.trim() || existing.jobId) : existing.jobId;
+    const label = patch.label !== undefined ? (patch.label.trim() || existing.label) : existing.label;
+    const goal = patch.goal !== undefined ? (patch.goal.trim() || existing.goal) : existing.goal;
+    const handoffNote = patch.handoffNote !== undefined ? patch.handoffNote.trim() : existing.handoffNote;
+    const status = patch.status !== undefined ? normalizeJobWatchStatus(patch.status) : existing.status;
+    const checkIntervalSec = patch.checkIntervalSec !== undefined
+      ? clampCheckIntervalSec(patch.checkIntervalSec)
+      : existing.checkIntervalSec;
+    const nextCheckAt = patch.nextCheckAt !== undefined
+      ? patch.nextCheckAt
+      : patch.checkIntervalSec !== undefined
+        ? new Date(nowMs + checkIntervalSec * 1000.0).toISOString()
+        : existing.nextCheckAt;
+    const stallThresholdSec = patch.stallThresholdSec !== undefined
+      ? clampStallThresholdSec(patch.stallThresholdSec)
+      : existing.stallThresholdSec;
+    const errorPatterns = patch.errorPatterns !== undefined
+      ? sanitizeErrorPatterns(patch.errorPatterns)
+      : existing.errorPatterns;
+    const maxRestarts = patch.maxRestarts !== undefined && Number.isFinite(patch.maxRestarts)
+      ? Math.max(0.0, Math.min(20.0, Math.round(patch.maxRestarts)))
+      : existing.maxRestarts;
+    const restartCount = patch.restartCount !== undefined
+      ? Math.max(0.0, Math.round(patch.restartCount))
+      : existing.restartCount + (patch.incrementRestart ? 1.0 : 0.0);
+    const checkCount = patch.checkCount !== undefined
+      ? Math.max(0.0, Math.round(patch.checkCount))
+      : existing.checkCount + (patch.incrementCheck ? 1.0 : 0.0);
+    const lastCheckedAt = patch.lastCheckedAt !== undefined ? patch.lastCheckedAt : existing.lastCheckedAt;
+    const lastLogBytes = patch.lastLogBytes !== undefined && Number.isFinite(patch.lastLogBytes)
+      ? Math.max(0.0, Math.round(patch.lastLogBytes))
+      : existing.lastLogBytes;
+    const lastWakeReason = patch.lastWakeReason !== undefined ? patch.lastWakeReason : existing.lastWakeReason;
+    const activeTaskId = patch.activeTaskId !== undefined ? patch.activeTaskId : existing.activeTaskId;
+    const isTerminal = status === 'completed' || status === 'failed' || status === 'cancelled';
+    const completedAt = isTerminal ? (existing.completedAt ?? now) : null;
+
+    this.db
+      .prepare(`
+        UPDATE job_watches
+        SET job_id = ?,
+            label = ?,
+            goal = ?,
+            handoff_note = ?,
+            status = ?,
+            check_interval_sec = ?,
+            next_check_at = ?,
+            stall_threshold_sec = ?,
+            error_patterns_json = ?,
+            max_restarts = ?,
+            restart_count = ?,
+            check_count = ?,
+            last_checked_at = ?,
+            last_log_bytes = ?,
+            last_wake_reason = ?,
+            active_task_id = ?,
+            updated_at = ?,
+            completed_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        jobId,
+        label,
+        goal,
+        handoffNote,
+        status,
+        checkIntervalSec,
+        nextCheckAt,
+        stallThresholdSec,
+        JSON.stringify(errorPatterns),
+        maxRestarts,
+        restartCount,
+        checkCount,
+        lastCheckedAt,
+        lastLogBytes,
+        lastWakeReason,
+        isTerminal ? null : activeTaskId,
+        now,
+        completedAt,
+        id
+      );
+    return this.getJobWatch(id);
+  }
+
+  deleteJobWatch(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM job_watches WHERE id = ?`).run(id);
+    return Number(info.changes) > 0.0;
+  }
+
+  countActiveJobWatches(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM job_watches WHERE status = 'active'`)
+      .get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  private mapJobWatch(r: Record<string, unknown>): JobWatchRecord {
+    let errorPatterns: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.error_patterns_json ?? '[]'));
+      if (Array.isArray(parsed)) {
+        errorPatterns = parsed.map(String);
+      }
+    } catch {
+      errorPatterns = [];
+    }
+    return {
+      id: String(r.id),
+      jobId: String(r.job_id),
+      sessionId: r.session_id ? String(r.session_id) : null,
+      model: String(r.model),
+      thinkingBudget: Number(r.thinking_budget ?? 4096),
+      effort: r.effort ? String(r.effort) : undefined,
+      clientCn: String(r.client_cn ?? 'supervisor'),
+      notifyFingerprint: r.notify_fp ? String(r.notify_fp) : null,
+      label: String(r.label),
+      goal: String(r.goal),
+      handoffNote: String(r.handoff_note ?? ''),
+      status: normalizeJobWatchStatus(String(r.status ?? 'active')),
+      checkIntervalSec: Number(r.check_interval_sec ?? 300),
+      nextCheckAt: String(r.next_check_at),
+      stallThresholdSec: Number(r.stall_threshold_sec ?? 1800),
+      errorPatterns,
+      maxRestarts: Number(r.max_restarts ?? 3),
+      restartCount: Number(r.restart_count ?? 0),
+      checkCount: Number(r.check_count ?? 0),
+      lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
+      lastLogBytes: Number(r.last_log_bytes ?? 0),
+      lastWakeReason: r.last_wake_reason ? String(r.last_wake_reason) : null,
+      activeTaskId: r.active_task_id ? String(r.active_task_id) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      completedAt: r.completed_at ? String(r.completed_at) : null
+    };
   }
 
   private mapHostAction(r: Record<string, unknown>): HostActionRecord {

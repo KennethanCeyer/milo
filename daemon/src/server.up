@@ -11,6 +11,8 @@ import type { DaemonDatabase } from './db/database.js';
 import type { WorkspaceManager } from './files/workspace.js';
 import { ktexToPng } from './files/ktex.js';
 import type { QueueManager, DaemonStreamEvent } from './queue/manager.js';
+import type { BackgroundJobManager } from './agent/jobs.js';
+import type { JobSupervisor } from './agent/supervisor.js';
 import { McpHandler, type JsonRpcRequest } from './mcp/handler.js';
 
 export interface DaemonServerOptions {
@@ -18,6 +20,8 @@ export interface DaemonServerOptions {
   vault: RuntimeKeyVault;
   workspace: WorkspaceManager;
   queue: QueueManager;
+  jobs?: BackgroundJobManager;
+  supervisor?: JobSupervisor;
   push?: import('./push.js').CompletionPush;
   /** Direct mTLS mode (when not behind Nginx mTLS proxy) */
   tls?: {
@@ -114,7 +118,9 @@ export class DaemonServer {
       queue: opts.queue,
       workspace: opts.workspace,
       vault: opts.vault,
-      db: opts.db
+      db: opts.db,
+      jobs: opts.jobs,
+      supervisor: opts.supervisor
     });
 
     const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -354,6 +360,7 @@ export class DaemonServer {
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
           pendingHostActions: this.opts.db.countPendingHostActions(),
+          activeJobWatches: this.opts.db.countActiveJobWatches(),
           clients: this.opts.vault.listClients()
         });
         return;
@@ -367,6 +374,7 @@ export class DaemonServer {
         this.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
         this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_unlock', 'unlocked');
         this.opts.queue.triggerWorker();
+        void this.opts.supervisor?.tick();
         sendJson(res, 200, { vault: this.opts.vault.getStatus() });
         return;
       }
@@ -394,6 +402,7 @@ export class DaemonServer {
           sessions: this.opts.db.listSessions(),
           tasks: this.opts.queue.listTasks(100),
           hostActions: this.opts.db.listHostActions({ limit: 200 }),
+          jobWatches: this.opts.queue.listJobWatchSnapshots({ status: 'all', limit: 100 }),
           vault: this.opts.vault.getStatus(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds()
@@ -754,6 +763,122 @@ export class DaemonServer {
           this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_delete', actionId);
           this.opts.queue.notifyHostActionsChanged();
           sendJson(res, 200, { deleted: actionId, pendingCount: this.opts.db.countPendingHostActions() });
+          return;
+        }
+      }
+
+      # Background Jobs API
+      if (pathname === '/api/jobs' && method === 'GET') {
+        const list = this.opts.jobs ? this.opts.jobs.listJobs() : [];
+        sendJson(res, 200, { jobs: list });
+        return;
+      }
+
+      const jobStopMatch = /^\/api\/jobs\/([^/]+)\/stop$/.exec(pathname);
+      if (jobStopMatch && method === 'POST') {
+        const jobId = decodeURIComponent(jobStopMatch[1]);
+        if (!this.opts.jobs) {
+          sendJson(res, 503, { error: 'Background job manager unavailable' });
+          return;
+        }
+        const stopped = await this.opts.jobs.stopJob(jobId);
+        if (!stopped) {
+          sendJson(res, 404, { error: 'Background job not found' });
+          return;
+        }
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_stop', jobId);
+        this.opts.queue.notifyJobWatchesChanged();
+        sendJson(res, 200, { job: stopped });
+        return;
+      }
+
+      const jobDetailMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+      if (jobDetailMatch && method === 'GET') {
+        const jobId = decodeURIComponent(jobDetailMatch[1]);
+        if (!this.opts.jobs) {
+          sendJson(res, 503, { error: 'Background job manager unavailable' });
+          return;
+        }
+        const tailParam = url.searchParams.get('tailLines');
+        const tailLines = tailParam && Number.isFinite(Number(tailParam)) ? int(Number(tailParam)) : 80;
+        const job = this.opts.jobs.inspectJob(jobId, tailLines);
+        if (!job) {
+          sendJson(res, 404, { error: 'Background job not found' });
+          return;
+        }
+        sendJson(res, 200, { job });
+        return;
+      }
+
+      # Autonomous Long-Running Job Watches API
+      if (pathname === '/api/job-watches' && method === 'GET') {
+        const statusParam = url.searchParams.get('status') ?? 'all';
+        const sessionParam = url.searchParams.get('sessionId') ?? undefined;
+        const watches = this.opts.supervisor
+          ? this.opts.supervisor.listEnrichedWatches({ status: statusParam, sessionId: sessionParam, limit: 100 })
+          : this.opts.queue.listJobWatchSnapshots({ status: statusParam, sessionId: sessionParam, limit: 100 });
+        sendJson(res, 200, { watches, activeCount: this.opts.db.countActiveJobWatches() });
+        return;
+      }
+
+      const watchCheckNowMatch = /^\/api\/job-watches\/([^/]+)\/check-now$/.exec(pathname);
+      if (watchCheckNowMatch && method === 'POST') {
+        const watchId = decodeURIComponent(watchCheckNowMatch[1]);
+        if (!this.opts.supervisor) {
+          sendJson(res, 503, { error: 'Job supervisor unavailable' });
+          return;
+        }
+        if (!this.opts.vault.isUnlocked()) {
+          if (!auth.unlockKey) {
+            sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required' });
+            return;
+          }
+          this.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
+        }
+        const result = this.opts.supervisor.triggerCheckNow(watchId);
+        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_check_now', `${watchId}:${result.taskId}`);
+        sendJson(res, 200, { ...result, activeCount: this.opts.db.countActiveJobWatches() });
+        return;
+      }
+
+      const watchMatch = /^\/api\/job-watches\/([^/]+)$/.exec(pathname);
+      if (watchMatch) {
+        const watchId = decodeURIComponent(watchMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const existing = this.opts.db.getJobWatch(watchId);
+          if (!existing) {
+            sendJson(res, 404, { error: 'Job watch not found' });
+            return;
+          }
+          if (body.stopJob === true && this.opts.jobs) {
+            await this.opts.jobs.stopJob(existing.jobId);
+          }
+          const updated = this.opts.db.updateJobWatch(watchId, {
+            status: typeof body.status === 'string' ? body.status : undefined,
+            checkIntervalSec: typeof body.checkIntervalSec === 'number' ? body.checkIntervalSec : undefined,
+            stallThresholdSec: typeof body.stallThresholdSec === 'number' ? body.stallThresholdSec : undefined,
+            handoffNote: typeof body.handoffNote === 'string' ? body.handoffNote : undefined,
+            label: typeof body.label === 'string' ? body.label : undefined
+          });
+          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_update', `${watchId}:${updated?.status ?? ''}`);
+          this.opts.queue.notifyJobWatchesChanged();
+          sendJson(res, 200, { watch: updated, activeCount: this.opts.db.countActiveJobWatches() });
+          return;
+        }
+        if (method === 'DELETE') {
+          const existing = this.opts.db.getJobWatch(watchId);
+          if (!existing) {
+            sendJson(res, 404, { error: 'Job watch not found' });
+            return;
+          }
+          if (url.searchParams.get('stopJob') === '1' && this.opts.jobs) {
+            await this.opts.jobs.stopJob(existing.jobId);
+          }
+          this.opts.db.deleteJobWatch(watchId);
+          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_delete', watchId);
+          this.opts.queue.notifyJobWatchesChanged();
+          sendJson(res, 200, { deleted: watchId, activeCount: this.opts.db.countActiveJobWatches() });
           return;
         }
       }

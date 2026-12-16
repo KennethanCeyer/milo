@@ -7,6 +7,7 @@ import {
   DaemonApiClient,
   type DaemonStatusResponse,
   type HostActionRecord,
+  type JobWatchSnapshot,
   type ProjectRecord,
   type SessionRecord,
   type TaskRecord,
@@ -19,6 +20,7 @@ import { AgentPicker } from './components/AgentPicker';
 import { EffortLevelBars, EffortSlider } from './components/EffortSlider';
 import { ExplorerView } from './components/ExplorerView';
 import { HostActionsSheet } from './components/HostActionsSheet';
+import { JobWatchesSheet } from './components/JobWatchesSheet';
 import { InlineQueueSheet } from './components/InlineQueueSheet';
 import { NewSessionSheet } from './components/NewSessionSheet';
 import { SessionsHomeView } from './components/SessionsHomeView';
@@ -77,6 +79,7 @@ export func App({ apiClient }: AppProps) {
 
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [hostActions, setHostActions] = useState<HostActionRecord[]>([]);
+  const [jobWatches, setJobWatches] = useState<JobWatchSnapshot[]>([]);
   const [connected, setConnected] = useState<boolean | null>(null);
   const lastStreamAt = useRef(0.0);
   const queueRevision = useRef(0);
@@ -108,6 +111,7 @@ export func App({ apiClient }: AppProps) {
   const [showJump, setShowJump] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hostActionsOpen, setHostActionsOpen] = useState(false);
+  const [jobWatchesOpen, setJobWatchesOpen] = useState(false);
   const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionProjectId, setNewSessionProjectId] = useState<string | null>(null);
@@ -149,16 +153,18 @@ export func App({ apiClient }: AppProps) {
   const refreshAll = async () => {
     const revision = queueRevision.current;
     try {
-      const [st, sesRes, q, ha] = await Promise.all([
+      const [st, sesRes, q, ha, jw] = await Promise.all([
         api.getStatus(),
         api.listSessions(),
         api.listQueue(),
-        api.listHostActions('all').catch(() => null)
+        api.listHostActions('all').catch(() => null),
+        api.listJobWatches('all').catch(() => null)
       ]);
       setStatus(st);
       setProjects(sesRes.projects);
       setSessions(sesRes.sessions);
       if (ha) setHostActions(ha.actions);
+      if (jw) setJobWatches(jw.watches);
       if (queueRevision.current === revision) setTasks(q.tasks);
       reconcile();
     } catch {
@@ -176,6 +182,7 @@ export func App({ apiClient }: AppProps) {
         if (snap.projects) setProjects(snap.projects);
         if (snap.sessions) setSessions(snap.sessions);
         if (snap.hostActions) setHostActions(snap.hostActions);
+        if (snap.jobWatches) setJobWatches(snap.jobWatches);
         setTasks(snap.tasks);
         setStatus((prev) => (prev ? { ...prev, vault: snap.vault, activeTaskId: snap.activeTaskId, activeTaskIds: snap.activeTaskIds } : prev));
         reconcile();
@@ -186,6 +193,9 @@ export func App({ apiClient }: AppProps) {
       },
       onHostActionsUpdated: ({ actions: nextActions }) => {
         setHostActions(nextActions);
+      },
+      onJobWatchesUpdated: ({ watches: nextWatches }) => {
+        setJobWatches(nextWatches);
       },
       onQueueUpdated: ({ tasks: nextTasks }) => {
         queueRevision.current++;
@@ -219,6 +229,7 @@ export func App({ apiClient }: AppProps) {
       if (typeof sessionId !== 'string' || !/^ses_[a-z0-9_-]+$/i.test(sessionId)) return;
       setSettingsOpen(false);
       setHostActionsOpen(false);
+      setJobWatchesOpen(false);
       setQueueSheetOpen(false);
       setNewSessionOpen(false);
       setActiveSessionId(sessionId);
@@ -538,6 +549,18 @@ export func App({ apiClient }: AppProps) {
               </TapButton>
             </>
           )}
+          <TapButton
+            type="button"
+            className={jobWatches.some((w) => w.status === 'active') ? 'action-pill accent' : 'icon-btn'}
+            aria-label="Long-running jobs"
+            data-testid="job-watches-btn"
+            onClick={() => setJobWatchesOpen(true)}
+          >
+            <i className="ri-pulse-line" aria-hidden="true" />
+            {jobWatches.filter((w) => w.status === 'active').length > 0 ? (
+              <span className="mono">{jobWatches.filter((w) => w.status === 'active').length}</span>
+            ) : null}
+          </TapButton>
           <TapButton
             type="button"
             className={hostActions.some((a) => a.status === 'pending') ? 'action-pill accent' : 'icon-btn'}
@@ -904,6 +927,29 @@ export func App({ apiClient }: AppProps) {
         onCopyCommand={(cmd) => {
           void navigator.clipboard?.writeText(cmd);
           showToast('Command copied');
+        }}
+      />
+
+      <JobWatchesSheet
+        open={jobWatchesOpen}
+        watches={jobWatches}
+        onClose={() => setJobWatchesOpen(false)}
+        onCheckNow={async (watchId) => {
+          await api.triggerJobWatchCheckNow(watchId);
+          const refreshed = await api.listJobWatches('all').catch(() => null);
+          if (refreshed) setJobWatches(refreshed.watches);
+          showToast('Check-in triggered');
+        }}
+        onUpdateWatch={async (watchId, patch) => {
+          await api.updateJobWatch(watchId, patch);
+          const refreshed = await api.listJobWatches('all').catch(() => null);
+          if (refreshed) setJobWatches(refreshed.watches);
+          showToast(patch.stopJob ? 'Job stopped & watch cancelled' : patch.status === 'paused' ? 'Watch paused' : 'Watch updated');
+        }}
+        onOpenSession={(sessionId) => {
+          setJobWatchesOpen(false);
+          setActiveSessionId(sessionId);
+          setTab('sessions');
         }}
       />
 

@@ -77,6 +77,63 @@ export interface DaemonStatusResponse {
   activeTaskId: string | null;
   activeTaskIds?: string[];
   pendingHostActions?: number;
+  activeJobWatches?: number;
+}
+
+export type BackgroundJobStatus = 'running' | 'exited' | 'stopped';
+
+export interface BackgroundJobInspection {
+  id: string;
+  label: string;
+  command: string;
+  cwd: string;
+  pid: number;
+  status: BackgroundJobStatus;
+  startedAt: string;
+  endedAt: string | null;
+  exitCode: number | null;
+  signal: string | null;
+  logPath: string;
+  alive: boolean;
+  elapsedSec: number;
+  logBytes: number;
+  lastOutputAt: string | null;
+  silentSec: number;
+  rssMb: number | null;
+  tail: string;
+}
+
+export type JobWatchStatus = 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export interface JobWatchSnapshot {
+  id: string;
+  jobId: string;
+  sessionId: string | null;
+  model: string;
+  thinkingBudget: number;
+  effort?: string;
+  clientCn: string;
+  notifyFingerprint: string | null;
+  label: string;
+  goal: string;
+  handoffNote: string;
+  status: JobWatchStatus;
+  checkIntervalSec: number;
+  nextCheckAt: string;
+  stallThresholdSec: number;
+  errorPatterns: string[];
+  maxRestarts: number;
+  restartCount: number;
+  checkCount: number;
+  lastCheckedAt: string | null;
+  lastLogBytes: number;
+  lastWakeReason: string | null;
+  activeTaskId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  job: BackgroundJobInspection | null;
+  nextCheckInSec: number | null;
 }
 
 export type HostActionStatus = 'pending' | 'done' | 'dismissed';
@@ -392,12 +449,49 @@ export class DaemonApiClient {
     });
   }
 
+  listJobs(): Promise<{ jobs: BackgroundJobInspection[] }> {
+    return this.request('/api/jobs');
+  }
+
+  stopJob(jobId: string): Promise<{ job: BackgroundJobInspection }> {
+    return this.request(`/api/jobs/${encodeURIComponent(jobId)}/stop`, {
+      method: 'POST'
+    });
+  }
+
+  listJobWatches(status: JobWatchStatus | 'open' | 'all' = 'all'): Promise<{ watches: JobWatchSnapshot[]; activeCount: number }> {
+    return this.request(`/api/job-watches?status=${encodeURIComponent(status)}`);
+  }
+
+  triggerJobWatchCheckNow(watchId: string): Promise<{ watch: JobWatchSnapshot; taskId: string; activeCount: number }> {
+    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}/check-now`, {
+      method: 'POST'
+    });
+  }
+
+  updateJobWatch(
+    watchId: string,
+    patch: { status?: JobWatchStatus; checkIntervalSec?: number; stallThresholdSec?: number; handoffNote?: string; stopJob?: boolean }
+  ): Promise<{ watch: JobWatchSnapshot; activeCount: number }> {
+    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch)
+    });
+  }
+
+  deleteJobWatch(watchId: string, stopJob = false): Promise<{ deleted: string; activeCount: number }> {
+    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}${stopJob ? '?stopJob=1' : ''}`, {
+      method: 'DELETE'
+    });
+  }
+
   subscribeEvents(handlers: {
     onSnapshot?: (data: {
       projects?: ProjectRecord[];
       sessions?: SessionRecord[];
       tasks: TaskRecord[];
       hostActions?: HostActionRecord[];
+      jobWatches?: JobWatchSnapshot[];
       vault: VaultStatus;
       activeTaskId: string | null;
       activeTaskIds?: string[];
@@ -405,6 +499,7 @@ export class DaemonApiClient {
     onQueueUpdated?: (data: { tasks: TaskRecord[] }) => void;
     onSessionsUpdated?: (data: { projects: ProjectRecord[]; sessions: SessionRecord[] }) => void;
     onHostActionsUpdated?: (data: { actions: HostActionRecord[]; pendingCount: number }) => void;
+    onJobWatchesUpdated?: (data: { watches: JobWatchSnapshot[]; activeCount: number }) => void;
     onTaskEvent?: (data: { taskId: string; event: TaskEventRecord }) => void;
     onVaultStatus?: (data: VaultStatus) => void;
     onConnectionChange?: (connected: boolean) => void;
@@ -429,6 +524,9 @@ export class DaemonApiClient {
     });
     es.addEventListener('host_actions_updated', (e) => {
       handlers.onHostActionsUpdated?.(JSON.parse((e as MessageEvent).data));
+    });
+    es.addEventListener('job_watches_updated', (e) => {
+      handlers.onJobWatchesUpdated?.(JSON.parse((e as MessageEvent).data));
     });
     es.addEventListener('task_event', (e) => {
       handlers.onTaskEvent?.(JSON.parse((e as MessageEvent).data));

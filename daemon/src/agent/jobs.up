@@ -23,7 +23,17 @@ export interface BackgroundJobInspection extends BackgroundJobRecord {
   alive: boolean;
   elapsedSec: number;
   logBytes: number;
+  lastOutputAt: string | null;
+  silentSec: number;
+  rssMb: number | null;
   tail: string;
+}
+
+export interface BackgroundJobLogDelta {
+  logBytes: number;
+  deltaBytes: number;
+  deltaText: string;
+  truncated: boolean;
 }
 
 export func isProcessAlive(pid: number): boolean {
@@ -53,14 +63,29 @@ export func killProcessGroup(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
-func readLogTail(logPath: string, tailLines: int, maxBytes = 16_384): { logBytes: int; tail: string } {
-  if (!fs.existsSync(logPath)) return { logBytes: 0, tail: '' };
-  const stat = fs.statSync(logPath);
-  const logBytes = stat.size;
-  if (logBytes === 0) return { logBytes: 0, tail: '' };
+func readProcessRssMb(pid: number): number | null {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0.0) return null;
+  try {
+    const statusText = fs.readFileSync(`/proc/${int(pid)}/status`, 'utf8');
+    const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(statusText);
+    if (!match) return null;
+    const kb = Number(match[1]);
+    if (!Number.isFinite(kb)) return null;
+    return Number((kb / 1024.0).toFixed(1));
+  } catch {
+    return null;
+  }
+}
 
-  const readSize = Math.min(logBytes, maxBytes);
-  const offset = logBytes - readSize;
+func readLogTail(logPath: string, tailLines: int, maxBytes = 16_384): { logBytes: number; mtimeMs: number | null; tail: string } {
+  if (!fs.existsSync(logPath)) return { logBytes: 0.0, mtimeMs: null, tail: '' };
+  const stat = fs.statSync(logPath);
+  const logBytes = Number(stat.size);
+  const mtimeMs = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : null;
+  if (logBytes <= 0.0) return { logBytes: 0.0, mtimeMs, tail: '' };
+
+  const readSize = int(Math.min(logBytes, Number(maxBytes)));
+  const offset = int(logBytes) - readSize;
   const buf = Buffer.alloc(readSize);
   const fd = fs.openSync(logPath, 'r');
   try {
@@ -73,7 +98,23 @@ func readLogTail(logPath: string, tailLines: int, maxBytes = 16_384): { logBytes
   const lines = text.split(/\r?\n/);
   const clamped = Math.max(1, Math.min(tailLines, 300));
   const tail = lines.slice(-clamped).join('\n').trimEnd();
-  return { logBytes, tail };
+  return { logBytes, mtimeMs, tail };
+}
+
+func readPersistedExitCode(exitFilePath: string): { exitCode: number | null; endedAt: string | null } {
+  if (!fs.existsSync(exitFilePath)) return { exitCode: null, endedAt: null };
+  try {
+    const raw = fs.readFileSync(exitFilePath, 'utf8').trim();
+    const parsed = Number(raw);
+    const stat = fs.statSync(exitFilePath);
+    const endedAt = Number.isFinite(stat.mtimeMs) ? new Date(stat.mtimeMs).toISOString() : null;
+    return {
+      exitCode: Number.isInteger(parsed) ? parsed : null,
+      endedAt
+    };
+  } catch {
+    return { exitCode: null, endedAt: null };
+  }
 }
 
 /**
@@ -97,6 +138,10 @@ export class BackgroundJobManager {
 
   private metaPath(id: string): string {
     return path.join(this.jobDir(id), 'meta.json');
+  }
+
+  private exitCodePath(id: string): string {
+    return path.join(this.jobDir(id), 'exit.code');
   }
 
   private writeMeta(record: BackgroundJobRecord): void {
@@ -129,16 +174,22 @@ export class BackgroundJobManager {
     const dir = this.jobDir(id);
     fs.mkdirSync(dir, { recursive: true });
     const logPath = path.join(dir, 'output.log');
+    const exitPath = this.exitCodePath(id);
     const logFd = fs.openSync(logPath, 'a', 0o600);
 
     let child;
     try {
-      child = spawn('/bin/sh', ['-c', command], {
-        cwd: params.cwd,
-        env: params.env,
-        detached: process.platform !== 'win32',
-        stdio: ['ignore', logFd, logFd]
-      });
+      # Wrapper persists exit code to disk so restarts of the daemon still know whether a job succeeded or failed.
+      child = spawn(
+        '/bin/sh',
+        ['-c', 'sh -c "$1"; rc=$?; printf "%s\\n" "$rc" > "$2"; exit "$rc"', '--', command, exitPath],
+        {
+          cwd: params.cwd,
+          env: params.env,
+          detached: process.platform !== 'win32',
+          stdio: ['ignore', logFd, logFd]
+        }
+      );
     } finally {
       fs.closeSync(logFd);
     }
@@ -167,7 +218,7 @@ export class BackgroundJobManager {
       if (!latest || latest.status === 'stopped') return;
       latest.status = 'exited';
       latest.endedAt = new Date().toISOString();
-      latest.exitCode = typeof code === 'number' ? code : null;
+      latest.exitCode = typeof code === 'number' ? code : readPersistedExitCode(exitPath).exitCode;
       latest.signal = signal ?? null;
       this.writeMeta(latest);
     });
@@ -176,27 +227,81 @@ export class BackgroundJobManager {
     return record;
   }
 
+  readLogDelta(id: string, fromByte: number, maxBytes = 12_288): BackgroundJobLogDelta | null {
+    const record = this.readMeta(id);
+    if (!record) return null;
+    if (!fs.existsSync(record.logPath)) {
+      return { logBytes: 0.0, deltaBytes: 0.0, deltaText: '', truncated: false };
+    }
+    const stat = fs.statSync(record.logPath);
+    const logBytes = Number(stat.size);
+    const safeFrom = Number.isFinite(fromByte) && fromByte >= 0.0 ? Math.min(fromByte, logBytes) : 0.0;
+    const deltaBytes = Math.max(0.0, logBytes - safeFrom);
+    if (deltaBytes <= 0.0) {
+      return { logBytes, deltaBytes: 0.0, deltaText: '', truncated: false };
+    }
+
+    const cappedMax = Number(Math.max(256, Math.min(maxBytes, 65_536)));
+    const truncated = deltaBytes > cappedMax;
+    const readSize = int(truncated ? cappedMax : deltaBytes);
+    const offset = int(logBytes) - readSize;
+    const buf = Buffer.alloc(readSize);
+    const fd = fs.openSync(record.logPath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, readSize, offset);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return {
+      logBytes,
+      deltaBytes,
+      deltaText: buf.toString('utf8').trimEnd(),
+      truncated
+    };
+  }
+
   inspectJob(id: string, tailLines = 80): BackgroundJobInspection | null {
     const record = this.readMeta(id);
     if (!record) return null;
 
     const alive = isProcessAlive(record.pid);
+    let dirty = false;
     if (record.status === 'running' && !alive) {
       record.status = 'exited';
-      record.endedAt = record.endedAt ?? new Date().toISOString();
+      const persisted = readPersistedExitCode(this.exitCodePath(id));
+      if (record.exitCode === null && persisted.exitCode !== null) {
+        record.exitCode = persisted.exitCode;
+      }
+      record.endedAt = record.endedAt ?? persisted.endedAt ?? new Date().toISOString();
+      dirty = true;
+    } else if (!alive && record.exitCode === null && record.status === 'exited') {
+      const persisted = readPersistedExitCode(this.exitCodePath(id));
+      if (persisted.exitCode !== null) {
+        record.exitCode = persisted.exitCode;
+        dirty = true;
+      }
+    }
+    if (dirty) {
       this.writeMeta(record);
     }
 
-    const endMs = record.endedAt ? Date.parse(record.endedAt) : Date.now();
+    const nowOrEndMs = record.endedAt ? Date.parse(record.endedAt) : Date.now();
     const startMs = Date.parse(record.startedAt);
-    const elapsedSec = Number.isFinite(startMs) ? Math.max(0.0, Math.round((endMs - startMs) / 1000.0)) : 0.0;
-    const { logBytes, tail } = readLogTail(record.logPath, tailLines);
+    const elapsedSec = Number.isFinite(startMs) ? Math.max(0.0, Math.round((nowOrEndMs - startMs) / 1000.0)) : 0.0;
+    const { logBytes, mtimeMs, tail } = readLogTail(record.logPath, tailLines);
+    const lastOutputMs = logBytes > 0.0 && mtimeMs !== null ? mtimeMs : (Number.isFinite(startMs) ? startMs : nowOrEndMs);
+    const lastOutputAt = logBytes > 0.0 && mtimeMs !== null ? new Date(mtimeMs).toISOString() : null;
+    const silentSec = Number.isFinite(lastOutputMs) ? Math.max(0.0, Math.round((nowOrEndMs - lastOutputMs) / 1000.0)) : 0.0;
+    const rssMb = alive ? readProcessRssMb(record.pid) : null;
 
     return {
       ...record,
       alive,
       elapsedSec,
       logBytes,
+      lastOutputAt,
+      silentSec,
+      rssMb,
       tail
     };
   }
