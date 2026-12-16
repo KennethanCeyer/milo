@@ -148,8 +148,7 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
             <i className="ri-refresh-line spin" aria-hidden="true" />
             <div>
               <strong>
-                Connection interrupted · Auto-retrying ({task.retryCount}/{task.maxRetries ?? 20})
-                {retryInSec > 0.0 ? ` in ${retryInSec}s` : ' shortly'}
+                {`Connection interrupted - Auto-retrying (${task.retryCount}/${task.maxRetries ?? 20})${retryInSec > 0.0 ? ` in ${retryInSec}s` : ' shortly'}`}
               </strong>
               {task.lastError && <div className="retry-backoff-detail">{task.lastError}</div>}
             </div>

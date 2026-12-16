@@ -845,8 +845,8 @@ export func App({ apiClient }: AppProps) {
                 <div className="offline-outbox-text">
                   <i className="ri-cloud-off-line" aria-hidden="true" />
                   <span>
-                    <strong>{sessionOutbox.length} queued locally</strong> · Waiting to sync:{' '}
-                    {sessionOutbox[0].prompt.slice(0, 60)}
+                    <strong>{sessionOutbox.length} queued locally</strong>
+                    {` - Waiting to sync: ${sessionOutbox[0].prompt.slice(0, 60)}`}
                   </span>
                 </div>
                 <div className="offline-outbox-actions">
