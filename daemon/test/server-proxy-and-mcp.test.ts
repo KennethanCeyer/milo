@@ -594,6 +594,7 @@ describe('Proxy mTLS Server, SSE, MCP full tool suite, and GeminiModelProvider',
       fs.mkdirSync(emptyStatic, { recursive: true });
       fs.mkdirSync(fallbackStatic, { recursive: true });
       fs.writeFileSync(path.join(fallbackStatic, 'index.html'), '<html>fallback-ok</html>');
+      fs.writeFileSync(path.join(fallbackStatic, 'app.js.map'), '{"version":3,"file":"app.js","sources":[],"mappings":""}');
 
       const server = new DaemonServer({
         db,
@@ -603,7 +604,7 @@ describe('Proxy mTLS Server, SSE, MCP full tool suite, and GeminiModelProvider',
         trustedProxySecret: 'sec',
         staticDir: emptyStatic,
         fallbackStaticDir: fallbackStatic,
-        rateLimitPerMinute: 3
+        rateLimitPerMinute: 4
       });
       const { port } = await server.listen(0, '127.0.0.1');
       const headers = {
@@ -623,6 +624,9 @@ describe('Proxy mTLS Server, SSE, MCP full tool suite, and GeminiModelProvider',
         const notModified = await httpReq({ port, method: 'GET', path: '/', headers: { ...headers, 'If-None-Match': etag } });
         expect(notModified.status).toBe(304);
         expect(notModified.text).toBe('');
+        const mapAsset = await httpReq({ port, method: 'GET', path: '/app.js.map', headers });
+        expect(mapAsset.status).toBe(200);
+        expect(String(mapAsset.headers['content-type'] ?? '')).toContain('application/json');
         expect((await httpReq({ port, method: 'GET', path: '/api/status', headers })).status).toBe(200);
         expect((await httpReq({ port, method: 'GET', path: '/api/status', headers })).status).toBe(429);
       } finally {

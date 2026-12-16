@@ -111,6 +111,12 @@ func driveMiloE2eClient(port: int, cancelHandle: int, secret: str, etagClientFp:
         .assertHeaderContains("Cache-Control", "immutable")
         .assertBodyContains("console.log('milo')")
 
+    cli.get("/assets/app.js.map")
+        .assertOk()
+        .assertHeaderContains("content-type", "application/json")
+        .assertHeaderContains("Cache-Control", "immutable")
+        .assertBodyContains("\"version\":3")
+
     cli.get("/sessions/proj-42")
         .assertOk()
         .assertBodyContains("MILO_SPA_SHELL")
@@ -396,6 +402,7 @@ test "live milo uplift server e2e with uplift TestClient and mock stubs/spies" {
     file.mkdirAll(spaDir + "/assets")
     file.writeAll(spaDir + "/index.html", "<!doctype html><html><body>MILO_SPA_SHELL</body></html>")
     file.writeAll(spaDir + "/assets/app.js", "console.log('milo');")
+    file.writeAll(spaDir + "/assets/app.js.map", "{\"version\":3,\"file\":\"app.js\",\"sources\":[],\"mappings\":\"\"}")
 
     # Configure deterministic stubs for health probe and upstream backend routes
     mock.stubOnce("milo.health.upstream", "down")
