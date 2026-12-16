@@ -814,4 +814,21 @@ test "milo uplift proxy real health probe, 502 error paths, and in-process upstr
     assertEq(down et, 1)
     appEmpty.release()
     mock.resetAll()
+
+    # 7. Internal Blue-Green RAM Vault handoff routes require X-Proxy-Secret (no client cert)
+    mock.stub("milo.health.upstream", "ok")
+    mock.stub("milo.upstream", "200|{\"unlocked\":true}")
+    cfgH = MiloServerConfig("127.0.0.1", 0, 1)
+    cfgH.trustedProxySecret = "handoff-sec"
+    appH = buildMiloApp(cfgH)
+    rHealth = appH.handle(TestRequest("GET", "/internal/health").toHttpRequest())
+    assertEq(rHealth.statusCode, 200)
+    assertTrue(rHealth.body.contains("\"supportsVaultHandoff\":true"))
+    assertEq(appH.handle(TestRequest("POST", "/internal/handoff/export").toHttpRequest()).statusCode, 403)
+    rExp = appH.handle(TestRequest("POST", "/internal/handoff/export").header("X-Proxy-Secret", "handoff-sec").toHttpRequest())
+    assertEq(rExp.statusCode, 200)
+    rImp = appH.handle(TestRequest("POST", "/internal/handoff/import").header("X-Proxy-Secret", "handoff-sec").jsonBody("{\"envelope\":null}").toHttpRequest())
+    assertEq(rImp.statusCode, 200)
+    appH.release()
+    mock.resetAll()
 }

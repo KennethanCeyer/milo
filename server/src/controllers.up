@@ -120,8 +120,19 @@ class MiloInternalRoutes {
         upSec = 0
         if startedMs > 0 { upSec = (time.nowMs() - startedMs) / 1000 }
         rssMb = os.rssBytes() / 1048576
-        c.status(stCode).json("{\"status\":\"" + stLabel + "\",\"server\":\"uplift\",\"uptimeSec\":" + str(upSec) + ",\"staticOk\":" + str(staticOk) + ",\"upstreamOk\":" + str(upstreamOk) + ",\"rssMb\":" + str(rssMb) + "}")
+        supportsHandoff = upstreamOk && c.config("proxySecret", "") != ""
+        c.status(stCode).json("{\"status\":\"" + stLabel + "\",\"server\":\"uplift\",\"uptimeSec\":" + str(upSec) + ",\"staticOk\":" + str(staticOk) + ",\"upstreamOk\":" + str(upstreamOk) + ",\"supportsVaultHandoff\":" + str(supportsHandoff) + ",\"rssMb\":" + str(rssMb) + "}")
     }
+
+    ## Loopback-only AEAD-sealed RAM Vault handoff export for zero-lock Blue-Green cutovers.
+    @post("/handoff/export")
+    @apiSummary("Export AEAD-sealed RAM Vault handoff envelope over loopback")
+    func handoffExport(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Loopback-only AEAD-sealed RAM Vault handoff import for zero-lock Blue-Green cutovers.
+    @post("/handoff/import")
+    @apiSummary("Import AEAD-sealed RAM Vault handoff envelope over loopback")
+    func handoffImport(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Root `/api` route group inherited by all Milo API sub-groups.

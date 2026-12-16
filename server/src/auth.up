@@ -58,6 +58,12 @@ func miloAuthGuard(c: Context) -> nil {
         return
     }
 
+    if (c.path() == "/internal/handoff/export" || c.path() == "/internal/handoff/import") && c.method() == "POST" {
+        c.setLocal("auth.mode", "internal")
+        c.setLocal("client.key", "internal:handoff")
+        return
+    }
+
     tunnelHdr = c.header("x-milo-tunnel").trim().toLower()
     if tunnelHdr == "cloudflare" {
         # Fail-Closed Tunnel Invariant: never trust X-Client-Cert-* headers on Cloudflare Tunnel traffic.

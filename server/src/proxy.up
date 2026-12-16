@@ -63,7 +63,7 @@ func buildUpstreamWireRequest(c: Context) -> str {
     )
     if authMode == "tunnel" {
         sb.append("X-Milo-Tunnel: cloudflare\r\n")
-    } else {
+    } else if authMode != "internal" {
         sb.append(
             "X-Client-Cert-Verify: SUCCESS\r\n" +
             "X-Client-Cert-Fingerprint: " + c.local("auth.fingerprint", "") + "\r\n" +
