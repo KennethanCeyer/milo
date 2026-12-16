@@ -118,4 +118,23 @@ describe('RuntimeKeyVault & Envelope Encryption', () => {
     expect(() => loadVaultFile(badPath)).toThrow(/Corrupt or unsupported/);
     fs.rmSync(tmp, { recursive: true, force: true });
   });
+
+  it('provisions and unlocks a provider-agnostic vault without GEMINI_API_KEY', () => {
+    const fp = 'a'.repeat(64);
+    const { vault, clientUnlockKeys } = createEncryptedVault(
+      '',
+      [{ label: 'pc-mcp', fingerprint: fp }],
+      { anthropic: 'sk-ant-test-key-0001', openai: 'sk-openai-test-key-0002' }
+    );
+    const runtime = new RuntimeKeyVault(vault);
+    runtime.unlock(fp, clientUnlockKeys['pc-mcp']);
+    expect(runtime.isUnlocked()).toBe(true);
+    expect(runtime.getProviderKeys()).toEqual({
+      anthropic: 'sk-ant-test-key-0001',
+      openai: 'sk-openai-test-key-0002'
+    });
+    expect(() => runtime.getDecryptedKey()).toThrow(/No Gemini API key configured/);
+    runtime.lock();
+    expect(runtime.isUnlocked()).toBe(false);
+  });
 });

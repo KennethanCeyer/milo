@@ -5,7 +5,7 @@ export const VAULT_SCENARIOS = [
     {
         id: "valid",
         label: "Valid Offline-CA Cert",
-        summary: "Standard Gemini API task submission using a workstation certificate signed by the offline private Root CA.",
+        summary: "Standard multi-agent task submission using a workstation certificate signed by the offline private Root CA.",
         haltedAt: -1,
         stages: [
             {
@@ -14,7 +14,7 @@ export const VAULT_SCENARIOS = [
                 title: "TLS 1.3 Mutual Authentication & Proxy Handoff",
                 status: "VERIFIED",
                 denied: false,
-                description: "Nginx terminates TLS 1.3 on :8443 with ssl_verify_client on against /var/lib/agy-daemon/certs/ca.crt. After validating the certificate chain, Nginx forwards X-Client-Cert-Verify: SUCCESS, the URL-encoded certificate PEM, and the internal X-Proxy-Secret to the Uplift web server, which verifies the secret in constant time with crypto.constEq.",
+                description: "Nginx terminates TLS 1.3 on :8443 with ssl_verify_client on against /var/lib/milo/certs/ca.crt. After validating the certificate chain, Nginx forwards X-Client-Cert-Verify: SUCCESS, the URL-encoded certificate PEM, and the internal X-Proxy-Secret to the Uplift web server, which verifies the secret in constant time with crypto.constEq.",
                 meta: [
                     { label: "TLS Handshake", value: "TLSv1.3 / ssl_verify_client=on" },
                     { label: "Proxy Auth", value: "crypto.constEq(x-proxy-secret) = ok" },
@@ -62,11 +62,11 @@ const dek = aesGcmDecrypt(kek, {
                 title: "Volatile Buffer Decryption (No Disk Persistence)",
                 status: "UNLOCKED",
                 denied: false,
-                description: "Using the unwrapped DEK, the daemon decrypts encryptedApiKey with AES-256-GCM and verifies the domain-separated AAD agy-vault:gemini-api-key:v1. The resulting GEMINI_API_KEY stays strictly inside RuntimeKeyVault.activeKeyBuf in volatile RAM. It is never written to disk, SQLite, environment variables, systemd units, or logs.",
+                description: "Using the unwrapped DEK, the daemon decrypts provider credentials with AES-256-GCM (encryptedProviderKeys under AAD milo:provider-keys:v1 and optional primary key slot). Decrypted secrets stay strictly inside RuntimeKeyVault volatile RAM buffers and are never written to disk, SQLite, environment variables, systemd units, or logs.",
                 meta: [
                     { label: "Cipher", value: "AES-256-GCM (12B IV, 16B tag)" },
-                    { label: "Credential AAD", value: "agy-vault:gemini-api-key:v1" },
-                    { label: "RAM Buffer", value: "activeKeyBuf = Buffer(39 bytes)" },
+                    { label: "Credential AAD", value: "milo:provider-keys:v1" },
+                    { label: "RAM Buffers", value: "providerKeysBuf / activeKeyBuf" },
                     { label: "Disk / Env Exposure", value: "0 bytes (RAM-only)" }
                 ],
                 traceTitle: "vault.getStatus() snapshot",
@@ -286,7 +286,7 @@ No task enqueued; connection closed with HTTP 403.`
                 title: "Derived Codex Session Key Separation",
                 status: "DERIVED",
                 denied: false,
-                description: "After unwrapping the vault DEK using the client's certificate-bound KEK, RuntimeKeyVault derives an isolated 32 byte Codex session key via HKDF-SHA256 with info milo:codex-session:v1. The per-job session key copy can re-encrypt rotated Codex tokens even if the main vault later locks, but cannot decrypt GEMINI_API_KEY.",
+                description: "After unwrapping the vault DEK using the client's certificate-bound KEK, RuntimeKeyVault derives an isolated 32 byte Codex session key via HKDF-SHA256 with info milo:codex-session:v1. The per-job session key copy can re-encrypt rotated tokens even if the main vault later locks, without exposing any other provider keys.",
                 meta: [
                     { label: "Primary KEK Info", value: "agy-vault:dek-wrap:v1" },
                     { label: "Session Key Info", value: "milo:codex-session:v1" },
@@ -344,7 +344,7 @@ func sessionKey(dek: Buffer): Buffer {
   "provider": "codex",
   "model": "codex:gpt-6.3-astra",
   "effort": "high",
-  "codexHome": "/run/user/agy-daemon/milo-codex-ephemeral",
+  "codexHome": "/run/user/milo-daemon/milo-codex-ephemeral",
   "tmpfsVerified": true,
   "tokenRefreshWatcher": "active"
 }`

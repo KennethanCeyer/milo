@@ -72,14 +72,15 @@ Milo connects **iOS**, **macOS**, **Windows**, and **Linux** around one encrypte
 
 ### 1. Build and Provision Locally
 
-Run provisioning on a trusted workstation so `ca.key` never touches the remote server.
+Run provisioning on a trusted workstation so `ca.key` never touches the remote server. Pass any provider keys you use (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`), or omit them all if you use CLI logins (`claude`, `codex`, `opencode`, `aider`):
 
 ```bash
 npm install
 npm run build
 
-GEMINI_API_KEY="<your-gemini-api-key>" node daemon/dist/cli/provision.js \
-  --out "$HOME/.agy-remote" \
+# Example with optional provider keys (all keys are optional for CLI-authenticated agents)
+ANTHROPIC_API_KEY="<optional>" OPENAI_API_KEY="<optional>" node daemon/dist/cli/provision.js \
+  --out "$HOME/.milo" \
   --host "<server-ip>" \
   --port 8443 \
   --icon mobile/public/icon-192.png
@@ -98,11 +99,11 @@ Point your desktop AI client at the local stdio bridge (`mcp-bridge/`), which fo
       "command": "node",
       "args": ["/path/to/milo/mcp-bridge/dist/index.js"],
       "env": {
-        "AGY_REMOTE_URL": "https://<server-ip>:8443",
-        "AGY_CA_CERT": "/path/to/.agy-remote/ca/ca.crt",
-        "AGY_CLIENT_CERT": "/path/to/.agy-remote/clients/pc-mcp.crt",
-        "AGY_CLIENT_KEY": "/path/to/.agy-remote/clients/pc-mcp.key",
-        "AGY_UNLOCK_KEY_FILE": "/path/to/.agy-remote/clients/pc-mcp.unlock"
+        "MILO_REMOTE_URL": "https://<server-ip>:8443",
+        "MILO_CA_CERT": "/path/to/.milo/ca/ca.crt",
+        "MILO_CLIENT_CERT": "/path/to/.milo/clients/pc-mcp.crt",
+        "MILO_CLIENT_KEY": "/path/to/.milo/clients/pc-mcp.key",
+        "MILO_UNLOCK_KEY_FILE": "/path/to/.milo/clients/pc-mcp.unlock"
       }
     }
   }
@@ -129,7 +130,7 @@ See the [iPhone Native App Install Guide](./docs/iphone-install.md) for Develope
 
 | Feature | Details |
 | --- | --- |
-| **Multi-Agent Routing** | Discovers models and CLI readiness across Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider via `GET /api/models` and `GET /api/providers`. Switching models mid-session preserves the active project directory and the 8 most recent completed turns. |
+| **Multi-Agent Routing** | Runs Claude Code, Codex, OpenCode, Aider, Gemini CLI, and Gemini API through one unified queue (`GET /api/providers`, `GET /api/models`). Switching agents mid-session preserves the active project directory and the 8 most recent completed turns. |
 | **Parallel Sessions** | Tasks inside one session execute sequentially to preserve turn context, while different projects and sessions run concurrently (default 7, adjustable 1 to 16 via **Settings -> Parallel Sessions** or `/api/settings/concurrency`). |
 | **Final-Response Push Alerts** | Dispatches notifications only when a queued task finishes or fails, with a concise title, answer summary, and optional image, video, or audio media previews (native iOS Notification Service Extension and Web Push VAPID). |
 | **Workspace Editor and Analytics** | Mobile CodeMirror 6 editor with syntax highlighting (`up`, `.ll`, TypeScript, Go, Rust, Python, Shell, YAML, TOML), HTTP `206` audio/video streaming, KTEX `.tex` decoding, and token usage / cost pie chart analytics (`GET /api/usage`). |

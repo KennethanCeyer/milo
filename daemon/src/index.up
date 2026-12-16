@@ -14,7 +14,10 @@ import { UpliftEdgeProcess, resolveUpliftServerBinary } from './uplift-edge.js';
 import { getEnvFirst } from './agent/providers.js';
 
 async func main(): Promise<void> {
-  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR'], '/var/lib/agy-daemon')!;
+  const defaultDataDir = fs.existsSync('/var/lib/milo')
+    ? '/var/lib/milo'
+    : (fs.existsSync('/var/lib/agy-daemon') ? '/var/lib/agy-daemon' : '/var/lib/milo');
+  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR'], defaultDataDir)!;
   const vaultPath = getEnvFirst(['MILO_VAULT_PATH', 'AGY_VAULT_PATH'], path.join(dataDir, 'vault.json'))!;
   const dbPath = getEnvFirst(['MILO_DB_PATH', 'AGY_DB_PATH'], path.join(dataDir, 'daemon.sqlite'))!;
   const workspaceDir = getEnvFirst(['MILO_WORKSPACE_DIR', 'AGY_WORKSPACE_DIR'], path.join(dataDir, 'workspace'))!;
@@ -53,7 +56,7 @@ async func main(): Promise<void> {
     maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7,
     allowConcurrentCodex
   });
-  const supervisorTickMs = Number(process.env.AGY_SUPERVISOR_TICK_MS ?? '10000');
+  const supervisorTickMs = Number(getEnvFirst(['MILO_SUPERVISOR_TICK_MS', 'AGY_SUPERVISOR_TICK_MS'], '10000'));
   const supervisor = new JobSupervisor({
     db,
     jobs,

@@ -27,11 +27,12 @@ func main(): void {
     .filter(Boolean);
   const iconPath = getArg('--icon');
 
-  const apiKey = process.env.GEMINI_API_KEY ?? process.env.GEMINI_KEY;
-  if (!apiKey) {
-    console.error('Error: GEMINI_API_KEY (or GEMINI_KEY) environment variable must be set when provisioning.');
-    process.exit(1);
-  }
+  const apiKey = (process.env.GEMINI_API_KEY ?? process.env.GEMINI_KEY ?? '').trim();
+  const providerKeys: Record<string, string> = {};
+  if (process.env.ANTHROPIC_API_KEY?.trim()) providerKeys.anthropic = process.env.ANTHROPIC_API_KEY.trim();
+  if (process.env.OPENAI_API_KEY?.trim()) providerKeys.openai = process.env.OPENAI_API_KEY.trim();
+  if (process.env.OPENROUTER_API_KEY?.trim()) providerKeys.openrouter = process.env.OPENROUTER_API_KEY.trim();
+  if (process.env.DEEPSEEK_API_KEY?.trim()) providerKeys.deepseek = process.env.DEEPSEEK_API_KEY.trim();
 
   const caDir = path.join(outDir, 'ca');
   const serverDir = path.join(outDir, 'server');
@@ -46,7 +47,7 @@ func main(): void {
   const { vault, clientUnlockKeys } = createEncryptedVault(apiKey, [
     { label: 'pc-mcp', fingerprint: pcClient.fingerprint },
     { label: 'iphone', fingerprint: iphoneClient.fingerprint }
-  ]);
+  ], providerKeys);
 
   const vaultPath = path.join(serverDir, 'vault.json');
   saveVaultFile(vaultPath, vault);

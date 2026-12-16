@@ -9,7 +9,7 @@ Every request to `/mcp` passes through two security layers before reaching `McpH
 1. **TLS 1.3 mutual TLS (mTLS)**: Nginx listens on `:8443` with `ssl_verify_client on` and validates the client certificate against the private Root CA (`/var/lib/agy-daemon/certs/ca.crt`). Connections without a signed client certificate fail during the TLS handshake.
 2. **Certificate fingerprint and vault unlock**: Nginx forwards the URL-encoded client certificate in `X-Client-Cert-Pem` alongside an internal shared proxy secret (`X-Proxy-Secret`). The daemon parses the X.509 certificate, verifies its SHA-256 fingerprint against `vault.json`, and checks that the client has not been revoked.
 
-Requests that need to decrypt `GEMINI_API_KEY` (specifically `agent_enqueue_task` when the vault is locked) must also include the client's device-held unlock key:
+Requests that need to unlock encrypted provider credentials in RAM (specifically `agent_enqueue_task` when the vault is locked) must also include the client's device-held unlock key:
 
 ```http
 POST /mcp HTTP/1.1
@@ -175,9 +175,9 @@ Inspects the Steamworks SDK redistributables, Linux `steamcmd` executable, cache
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `appId` | `string` | No | Steam AppID (defaults to `AGY_STEAM_APP_ID`). |
-| `account` | `string` | No | Steam builder account name (defaults to `AGY_STEAM_ACCOUNT`). |
-| `repo` | `string` | No | GitHub repository slug (defaults to `AGY_STEAM_REPO`). |
+| `appId` | `string` | No | Steam AppID (defaults to `MILO_STEAM_APP_ID`). |
+| `account` | `string` | No | Steam builder account name (defaults to `MILO_STEAM_ACCOUNT`). |
+| `repo` | `string` | No | GitHub repository slug (defaults to `MILO_STEAM_REPO`). |
 | `querySteamworks` | `boolean` | No | Query live Steamworks branches and depots via `steamcmd` (default `true`). |
 
 ### `steam_list_runs`
@@ -186,7 +186,7 @@ Lists recent GitHub Actions runs for the `Steam Distribution` workflow (`databas
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `repo` | `string` | No | GitHub repository slug (defaults to `AGY_STEAM_REPO`). |
+| `repo` | `string` | No | GitHub repository slug (defaults to `MILO_STEAM_REPO`). |
 | `workflow` | `string` | No | Workflow filename (default `steam-distribution.yml`). |
 | `limit` | `number` | No | Maximum runs to return (default `10`, max `30`). |
 
@@ -196,7 +196,7 @@ Triggers the GitHub Actions `Steam Distribution` workflow via `workflow_dispatch
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `repo` | `string` | No | GitHub repository slug (defaults to `AGY_STEAM_REPO`). |
+| `repo` | `string` | No | GitHub repository slug (defaults to `MILO_STEAM_REPO`). |
 | `workflow` | `string` | No | Workflow filename (default `steam-distribution.yml`). |
 | `ref` | `string` | No | Git branch or tag to build (default `main`). |
 | `deployToInternal` | `boolean` | No | Upload and SetLive on the private `internal` branch (default `false`). |
@@ -210,13 +210,15 @@ Most desktop MCP clients communicate over newline-delimited JSON-RPC on `stdin`/
 
 | Variable | Description |
 | --- | --- |
-| `AGY_REMOTE_URL` | Base URL of the Milo daemon, such as `https://<server-ip>:8443`. |
-| `AGY_CA_CERT` | Path to the local private Root CA certificate (`ca.crt`). |
-| `AGY_CLIENT_CERT` | Path to the PC client certificate (`pc-mcp.crt`). |
-| `AGY_CLIENT_KEY` | Path to the PC client private key (`pc-mcp.key`). |
-| `AGY_UNLOCK_KEY_FILE` | Path to the PC's certificate-bound unlock key (`pc-mcp.unlock`). |
-| `AGY_2FA_TOKEN` | *(Optional)* Verified 2FA session token forwarded as `X-Milo-2FA-Token` when 2FA is enabled with MCP enforcement. |
-| `AGY_2FA_CODE` | *(Optional)* Single-use 6-digit TOTP or recovery code forwarded as `X-Milo-2FA-Code`. |
+| `MILO_REMOTE_URL` | Base URL of the Milo daemon, such as `https://<server-ip>:8443`. |
+| `MILO_CA_CERT` | Path to the local private Root CA certificate (`ca.crt`). |
+| `MILO_CLIENT_CERT` | Path to the PC client certificate (`pc-mcp.crt`). |
+| `MILO_CLIENT_KEY` | Path to the PC client private key (`pc-mcp.key`). |
+| `MILO_UNLOCK_KEY_FILE` | Path to the PC's certificate-bound unlock key (`pc-mcp.unlock`). |
+| `MILO_2FA_TOKEN` | *(Optional)* Verified 2FA session token forwarded as `X-Milo-2FA-Token` when 2FA is enabled with MCP enforcement. |
+| `MILO_2FA_CODE` | *(Optional)* Single-use 6-digit TOTP or recovery code forwarded as `X-Milo-2FA-Code`. |
+
+*(Legacy `AGY_*` variable names remain supported as automatic fallbacks.)*
 
 ## Repository & Project Automation Tools
 
@@ -277,11 +279,11 @@ Add an entry to `~/.gemini/config/mcp_config.json` (or your MCP client's server 
       "args": ["/path/to/milo/mcp-bridge/dist/index.js"],
       "disabled": false,
       "env": {
-        "AGY_REMOTE_URL": "https://<server-ip>:8443",
-        "AGY_CA_CERT": "/home/<user>/.agy-remote/ca/ca.crt",
-        "AGY_CLIENT_CERT": "/home/<user>/.agy-remote/clients/pc-mcp.crt",
-        "AGY_CLIENT_KEY": "/home/<user>/.agy-remote/clients/pc-mcp.key",
-        "AGY_UNLOCK_KEY_FILE": "/home/<user>/.agy-remote/clients/pc-mcp.unlock"
+        "MILO_REMOTE_URL": "https://<server-ip>:8443",
+        "MILO_CA_CERT": "/home/<user>/.milo/ca/ca.crt",
+        "MILO_CLIENT_CERT": "/home/<user>/.milo/clients/pc-mcp.crt",
+        "MILO_CLIENT_KEY": "/home/<user>/.milo/clients/pc-mcp.key",
+        "MILO_UNLOCK_KEY_FILE": "/home/<user>/.milo/clients/pc-mcp.unlock"
       }
     }
   }
@@ -292,11 +294,11 @@ You can verify the bridge directly from a shell:
 
 ```bash
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' | \
-  AGY_REMOTE_URL="https://<server-ip>:8443" \
-  AGY_CA_CERT="$HOME/.agy-remote/ca/ca.crt" \
-  AGY_CLIENT_CERT="$HOME/.agy-remote/clients/pc-mcp.crt" \
-  AGY_CLIENT_KEY="$HOME/.agy-remote/clients/pc-mcp.key" \
-  AGY_UNLOCK_KEY_FILE="$HOME/.agy-remote/clients/pc-mcp.unlock" \
+  MILO_REMOTE_URL="https://<server-ip>:8443" \
+  MILO_CA_CERT="$HOME/.milo/ca/ca.crt" \
+  MILO_CLIENT_CERT="$HOME/.milo/clients/pc-mcp.crt" \
+  MILO_CLIENT_KEY="$HOME/.milo/clients/pc-mcp.key" \
+  MILO_UNLOCK_KEY_FILE="$HOME/.milo/clients/pc-mcp.unlock" \
   node mcp-bridge/dist/index.js
 ```
 

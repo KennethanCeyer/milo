@@ -259,8 +259,8 @@ function listBaseCacheEntries(baseCacheRoot: string): Array<{
     }
     const dir = path.join(baseCacheRoot, ent.name);
     const st = fs.statSync(dir);
-    const appSlug = process.env.AGY_STEAM_APP_SLUG ?? 'app';
-    const packerBin = process.env.AGY_STEAM_PACKER_BIN ?? 'packer';
+    const appSlug = process.env.MILO_STEAM_APP_SLUG ?? process.env.AGY_STEAM_APP_SLUG ?? 'app';
+    const packerBin = process.env.MILO_STEAM_PACKER_BIN ?? process.env.AGY_STEAM_PACKER_BIN ?? 'packer';
     results.push({
       nativeHash: ent.name,
       updatedAt: st.mtime.toISOString(),
@@ -282,7 +282,7 @@ function assertSafeIdentifier(value: string, pattern: RegExp, label: string): st
   return trimmed;
 }
 
-function readLatestSteamPipeUpload(sdkRoot: string, appId: string, appSlug = process.env.AGY_STEAM_APP_SLUG ?? 'app'): Record<string, unknown> | null {
+function readLatestSteamPipeUpload(sdkRoot: string, appId: string, appSlug = process.env.MILO_STEAM_APP_SLUG ?? process.env.AGY_STEAM_APP_SLUG ?? 'app'): Record<string, unknown> | null {
   const logPath = path.join(sdkRoot, 'tools', 'ContentBuilder', 'output', appSlug, `app_build_${appId}.log`);
   if (!fs.existsSync(logPath)) {
     return null;

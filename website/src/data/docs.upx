@@ -56,7 +56,7 @@ func miloAuthGuard(c: Context) -> nil {
         slug: "vault",
         group: "Security",
         title: "Certificate-Bound Key Vault",
-        description: "Zero-plaintext-on-disk credential encryption binding GEMINI_API_KEY and optional Codex sessions to individual client certificate SHA-256 fingerprints.",
+        description: "Zero-plaintext-on-disk credential encryption binding multi-agent provider API keys (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek) and CLI sessions to individual client certificate SHA-256 fingerprints.",
         sections: [
             {
                 id: "offline-pki-boundary",
@@ -66,15 +66,15 @@ func miloAuthGuard(c: Context) -> nil {
             {
                 id: "hkdf-aes-gcm",
                 heading: "HKDF-SHA256 DEK Wrap & AES-256-GCM AADs",
-                body: "Offline provisioning generates a random 32 byte DEK, encrypts GEMINI_API_KEY with AES-256-GCM (12 byte IV, 16 byte authentication tag, AAD agy-vault:gemini-api-key:v1), and wraps that DEK independently for each authorized certificate using a KEK derived from the client unlock key and SHA-256 fingerprint.",
+                body: "Offline provisioning generates a random 32 byte DEK, encrypts optional multi-agent provider secrets with AES-256-GCM (12 byte IV, 16 byte authentication tag), and wraps that DEK independently for each authorized certificate using a KEK derived from the client unlock key and SHA-256 fingerprint.",
                 table: {
                     headers: ["Primitive / Domain", "Parameter", "Purpose"],
                     rows: [
                         ["KEK Derivation", "HKDF-SHA256, info=agy-vault:dek-wrap:v1", "Derives a 32 byte KEK from the 32 byte unlock key salted with the 32 byte SHA-256 cert fingerprint."],
                         ["Wrapped DEK", "AES-256-GCM, AAD=<64-hex-fp>", "Binds each wrapped DEK cryptographically to one non-revoked client certificate."],
-                        ["Gemini Secret", "AES-256-GCM, AAD=agy-vault:gemini-api-key:v1", "Encrypts GEMINI_API_KEY at rest inside vault.json."],
-                        ["Codex Server Session", "HKDF info & AAD=milo:codex-session:v1", "Derives an isolated 32 byte session sub-key that cannot decrypt Gemini credentials."],
-                        ["Legacy Codex Import", "AES-256-GCM, AAD=milo:codex-access:v1", "Optional fallback for environments without a dedicated server device login."]
+                        ["Provider API Keys", "AES-256-GCM, AAD=milo:provider-keys:v1", "Encrypts optional Anthropic, OpenAI, OpenRouter, DeepSeek, and other provider keys at rest inside vault.json."],
+                        ["Primary API Slot", "AES-256-GCM, AAD=agy-vault:gemini-api-key:v1", "Optional backwards-compatible Gemini API key slot (may be empty for CLI-only or non-Gemini setups)."],
+                        ["Codex Server Session", "HKDF info & AAD=milo:codex-session:v1", "Derives an isolated 32 byte session sub-key separated from other provider credentials."]
                     ]
                 }
             },
@@ -173,7 +173,7 @@ try {
             {
                 id: "web-push-vapid",
                 heading: "Minimal-Metadata Web Push & USB Profile Bundling",
-                body: "Under Settings -> Response notifications, an iOS 16.4+ Home Screen Web App binds one Web Push subscription per client certificate. Completion and failure alerts carry only task ID, session ID, and status | never prompt or answer contents. Preserve push-vapid.json in the private daemon data directory across upgrades and configure AGY_VAPID_SUBJECT for custom origins. For USB provisioning, milo-iphone.mobileconfig bundles ca.crt, the iPhone .p12 mTLS identity, and a Home Screen Web Clip carrying #pair=<unlockKey>, which is persisted to localStorage and scrubbed from the URL on first launch."
+                body: "Under Settings -> Response notifications, the native iOS app and iOS 16.4+ Home Screen Web App bind push alerts per client certificate. Notifications fire only when a queued task finishes or fails, with a concise title, answer summary, and optional image, video, or audio preview. Preserve push-vapid.json in the private daemon data directory across upgrades and configure MILO_VAPID_SUBJECT for custom origins."
             }
         ]
     },
@@ -205,11 +205,11 @@ try {
                 codeTitle: "mcp-bridge verification command (placeholders)",
                 codeLang: "bash",
                 code: `printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\\n' | \\
-  AGY_REMOTE_URL="https://<server-ip>:8443" \\
-  AGY_CA_CERT="$HOME/.agy-remote/ca/ca.crt" \\
-  AGY_CLIENT_CERT="$HOME/.agy-remote/clients/pc-mcp.crt" \\
-  AGY_CLIENT_KEY="$HOME/.agy-remote/clients/pc-mcp.key" \\
-  AGY_UNLOCK_KEY_FILE="$HOME/.agy-remote/clients/pc-mcp.unlock" \\
+  MILO_REMOTE_URL="https://<server-ip>:8443" \\
+  MILO_CA_CERT="$HOME/.milo/ca/ca.crt" \\
+  MILO_CLIENT_CERT="$HOME/.milo/clients/pc-mcp.crt" \\
+  MILO_CLIENT_KEY="$HOME/.milo/clients/pc-mcp.key" \\
+  MILO_UNLOCK_KEY_FILE="$HOME/.milo/clients/pc-mcp.unlock" \\
   node mcp-bridge/dist/index.js`
             }
         ]

@@ -105,26 +105,43 @@ export interface EnrollResult {
 }
 
 /**
- * Offline vault creation: encrypts GEMINI_API_KEY using a fresh random DEK
+ * Offline vault creation: encrypts optional provider API keys using a fresh random DEK
  * and wraps the DEK for each initial authorized client certificate.
- * Plaintext key and client unlock keys are NEVER written into the vault file.
+ * Plaintext keys and client unlock keys are NEVER written into the vault file.
  */
 export func createEncryptedVault(
   apiKey: string,
-  clients: Array<{ label: string; fingerprint: string }>
+  clients: Array<{ label: string; fingerprint: string }>,
+  providerKeys?: Record<string, string>
 ): { vault: VaultFile; clientUnlockKeys: Record<string, string> } {
-  if (!apiKey || apiKey.trim().length < 8) {
-    throw new Error('API key must be a non-empty secret');
+  const cleanApiKey = (apiKey ?? '').trim();
+  const cleanProviders: Record<string, string> = {};
+  if (providerKeys) {
+    for (const [k, v] of Object.entries(providerKeys)) {
+      const ck = k.trim().toLowerCase();
+      const cv = (v ?? '').trim();
+      if (/^[a-z0-9_-]{2,32}$/.test(ck) && cv.length >= 8) {
+        cleanProviders[ck] = cv;
+      }
+    }
+  }
+  if (cleanApiKey.length > 0 && cleanApiKey.length < 8) {
+    throw new Error('API key must be at least 8 characters when provided');
   }
   if (clients.length === 0) {
     throw new Error('At least one authorized client certificate is required');
   }
 
   const dek = crypto.randomBytes(32);
-  const plaintext = Buffer.from(apiKey.trim(), 'utf8');
+  const plaintext = Buffer.from(cleanApiKey, 'utf8');
+  const hasProviders = Object.keys(cleanProviders).length > 0;
+  const providerPlaintext = hasProviders ? Buffer.from(JSON.stringify(cleanProviders), 'utf8') : Buffer.alloc(0);
 
   try {
     const encryptedApiKey = aesGcmEncrypt(dek, plaintext, API_KEY_AAD);
+    const encryptedProviderKeys = hasProviders
+      ? aesGcmEncrypt(dek, providerPlaintext, PROVIDER_KEYS_AAD)
+      : undefined;
     const wrappedDeks: Record<string, WrappedDekEntry> = {};
     const clientUnlockKeys: Record<string, string> = {};
 
@@ -150,19 +167,25 @@ export func createEncryptedVault(
       }
     }
 
+    const vaultFile: VaultFile = {
+      version: 1,
+      algorithm: 'aes-256-gcm',
+      kdf: 'hkdf-sha256',
+      encryptedApiKey,
+      wrappedDeks
+    };
+    if (encryptedProviderKeys) {
+      vaultFile.encryptedProviderKeys = encryptedProviderKeys;
+    }
+
     return {
-      vault: {
-        version: 1,
-        algorithm: 'aes-256-gcm',
-        kdf: 'hkdf-sha256',
-        encryptedApiKey,
-        wrappedDeks
-      },
+      vault: vaultFile,
       clientUnlockKeys
     };
   } finally {
     dek.fill(0);
     plaintext.fill(0);
+    providerPlaintext.fill(0);
   }
 }
 
@@ -420,12 +443,15 @@ export class RuntimeKeyVault {
   }
 
   isUnlocked(): boolean {
-    return this.activeKeyBuf !== null && this.activeKeyBuf.length > 0;
+    return this.unlockedByFingerprint !== null && this.activeKeyBuf !== null;
   }
 
   getDecryptedKey(): string {
-    if (!this.activeKeyBuf) {
+    if (!this.isUnlocked()) {
       throw new Error('Vault is locked: an authorized client certificate with unlock key is required');
+    }
+    if (!this.activeKeyBuf || this.activeKeyBuf.length === 0) {
+      throw new Error('No Gemini API key configured in vault. Configure GEMINI_API_KEY or switch to another agent provider (Codex, Claude Code, OpenCode, Aider).');
     }
     return this.activeKeyBuf.toString('utf8');
   }
