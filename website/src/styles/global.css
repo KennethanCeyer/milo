@@ -1184,34 +1184,9 @@ pre {
   font-weight: 600;
 }
 
-.docs-toc {
-  position: sticky;
-  top: calc(var(--header-height) + var(--space-6));
-  padding-left: var(--space-4);
-  border-left: 1px solid var(--border-subtle);
-}
 
-.docs-toc-title {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-tertiary);
-  margin: 0 0 var(--space-3) 0;
-}
 
-.docs-toc-link {
-  display: block;
-  padding: 4px 0;
-  font-size: 13px;
-  color: var(--text-secondary);
-  transition: color 0.15s ease;
-}
 
-.docs-toc-link:hover {
-  color: var(--text-primary);
-}
 
 /* Operations Notice */
 .ops-notice {

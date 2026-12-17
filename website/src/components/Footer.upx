@@ -27,7 +27,7 @@ export func Footer({ navigate }) {
             { label: "Docs", href: "/docs" },
             { label: "GitHub", href: "https://github.com/KennethanCeyer/milo", external: true }
         ]}
-        ecosystemSites={ECOSYSTEM_SITES}
+        ecosystemCurrent="milo"
         ecosystemLabel="Ecosystem"
         navigate={navigate}
     />
