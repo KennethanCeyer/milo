@@ -20,7 +20,7 @@ Gather these accounts and tools on your primary workstation before running the c
 
 | Component | Minimum requirement | Where it runs |
 | :--- | :--- | :--- |
-| Primary workstation | macOS, Linux, or Windows with WSL2, Node.js 20 or newer, Git, and `gcloud` CLI | Local |
+| Primary workstation | macOS, Linux, or Windows with WSL2, standalone `up v0.3.0`, `uptrans`, Node.js 24, Git, and `gcloud` CLI | Local |
 | Cloud host | Ubuntu 24.04 LTS VM on GCP (`e2-micro` for light queues or `e2-standard-4` for parallel builds) | Cloud |
 | Domain | A hostname managed on Cloudflare, such as `milo.example.com` | Edge DNS |
 | Model credential | Any combination of Claude Code, Codex, OpenCode, Aider, Gemini CLI, or provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) | Encrypted in vault or CLI login |
@@ -30,9 +30,10 @@ Once those prerequisites are ready, you can build Milo locally and generate the 
 
 ## Step 1 Build and provision on your workstation
 
-Clone the repository and build the daemon, edge server, web client, and MCP bridge on your trusted workstation.
+Install standalone `up v0.3.0` (pinned in `upkg.toml`, with embedded LLVM/lld and no external Zig/C compiler required), clone the repository, and build the daemon, edge server, web client, and MCP bridge on your trusted workstation.
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.3.0/install.sh | UP_VERSION=0.3.0 sh
 git clone https://github.com/KennethanCeyer/milo.git
 cd milo
 npm install

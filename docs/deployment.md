@@ -4,7 +4,7 @@ This guide covers building Milo, generating the offline PKI and encrypted key va
 
 ## Prerequisites
 
-- Local machine with Node.js 24+, OpenSSL, `gcloud` CLI authenticated against your GCP project, and `gh` CLI (if you want the remote agent to pull private repositories or open pull requests).
+- Local machine with standalone `up v0.3.0` (`curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.3.0/install.sh | UP_VERSION=0.3.0 sh`, pinned in `upkg.toml`, no external Zig/C toolchain required), `uptrans`, Node.js 24+, OpenSSL, `gcloud` CLI authenticated against your GCP project, and `gh` CLI (if you want the remote agent to pull private repositories or open pull requests).
 - Optional provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) set in your local shell during initial vault provisioning, or omit them all for CLI-authenticated agents (`claude`, `codex`, `opencode`, `aider`). Plaintext keys are never written to the server.
 - For USB iPhone profile deployment: Python 3 with `pymobiledevice3` installed on the host connected to the iPhone.
 

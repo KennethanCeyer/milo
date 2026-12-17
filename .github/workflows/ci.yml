@@ -13,6 +13,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  UP_VERSION: "0.3.0"
+  UPTRANS_VERSION: "0.2.0"
+
 jobs:
   test-and-audit:
     runs-on: ubuntu-24.04
@@ -21,47 +25,33 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install Zig 0.13.0
-        run: |
-          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
-          curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz \
-            | tar -xJ -C "$HOME/.local/opt"
-          ln -sf "$HOME/.local/opt/zig-linux-x86_64-0.13.0/zig" "$HOME/.local/bin/zig"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/zig" version
-      - name: Install up compiler and build native uptrans (-O3)
+      - name: Install standalone up v0.3.0
         run: |
           set -euo pipefail
-          rm -rf /tmp/up-toolchain
-          git clone --depth 1 https://github.com/KennethanCeyer/up.git /tmp/up-toolchain
-          git clone --depth 1 https://github.com/KennethanCeyer/upx.git /tmp/up-toolchain/upx
-          git clone --depth 1 https://github.com/KennethanCeyer/uptrans.git /tmp/up-toolchain/uptrans
-
-          cd /tmp/up-toolchain
-          sh ./install.sh
-          export UP_RUNTIME_DIR="$PWD/runtime"
-          up build -O2 --no-cache -o /tmp/up-stage1 src/main.up
-          /tmp/up-stage1 build -O2 --no-cache -o /tmp/up-stage2 src/main.up
-          mv -f /tmp/up-stage2 "$HOME/.local/bin/up"
-          chmod +x "$HOME/.local/bin/up"
-          rm -rf "$HOME/.local/share/up/runtime" "$HOME/.local/share/up/docs"
-          mkdir -p "$HOME/.local/share/up"
-          cp -R runtime "$HOME/.local/share/up/runtime"
-          cp -R docs "$HOME/.local/share/up/docs"
-          up version
-
-          cd /tmp/up-toolchain/uptrans
-          UP_PATH=src:plugins/dts:plugins/jsx:plugins/js_interop:plugins/web_assets:../upx/src:../src \
-            up build -O3 --no-cache -o "$HOME/.local/bin/uptrans" src/main.up
+          curl -fsSL "https://raw.githubusercontent.com/KennethanCeyer/up/v${UP_VERSION}/install.sh" | UP_VERSION="${UP_VERSION}" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/up" version --verbose
+          "$HOME/.local/bin/up" env
+          "$HOME/.local/bin/up" pin
+      - name: Install prebuilt uptrans v0.2.0
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/KennethanCeyer/uptrans/releases/download/v${UPTRANS_VERSION}/uptrans-linux-x86_64" \
+            -o "$HOME/.local/bin/uptrans"
+          chmod +x "$HOME/.local/bin/uptrans"
           echo "UPTRANS_BIN=$HOME/.local/bin/uptrans" >> "$GITHUB_ENV"
           "$HOME/.local/bin/uptrans" version
-
-          rm -rf /tmp/up-toolchain /tmp/up-stage1
       - name: Fetch sibling uplift dependency
         run: git clone --depth 1 --branch main https://github.com/KennethanCeyer/uplift.git ../uplift
       - run: npm install
+      - name: Lint native up sources and tests
+        run: |
+          npm run lint:server
+          up lint mobile/ios/src/ mobile/ios/tests/ mobile/ios/scripts/
       - run: npm run build
       - run: npm run test:coverage
+      - run: npm run test:ios-core
       - name: Run infra/gcp Blue-Green deploy & rollback tests
         run: bash infra/gcp/test-deploy-release.sh
       - name: Build milo.uplang.dev website

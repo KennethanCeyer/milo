@@ -6,6 +6,7 @@ import file
 import net
 import time
 import cancel
+import HttpRequest from uplift.protocol.http_parser
 import HttpResponse from uplift.protocol.http_codec
 import Context from uplift.app.context
 import TestRequest, TestClient from uplift.testing.testing

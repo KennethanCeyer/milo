@@ -29,22 +29,11 @@ func resolveRepoRoot() -> str {
 
 func splitWs(line: str) -> List<str> {
     tokens: List<str> = []
-    cur = ""
-    i = 0
-    while i < len(line) {
-        ch = line.slice(i, i + 1)
-        if ch == " " || ch == "\t" || ch == "\r" {
-            if len(cur) > 0 {
-                tokens.push(cur)
-                cur = ""
-            }
-        } else {
-            cur = cur + ch
+    parts = line.replace("\t", " ").replace("\r", " ").split(" ")
+    for p in parts {
+        if len(p) > 0 {
+            tokens.push(p)
         }
-        i += 1
-    }
-    if len(cur) > 0 {
-        tokens.push(cur)
     }
     return tokens
 }
@@ -71,9 +60,9 @@ func detectUsbIphone() -> UsbDevice {
                 for dl in dlines {
                     trimmed = dl.trim()
                     if trimmed.contains("udid:") {
-                        pos = trimmed.indexOf("udid:")
-                        if pos >= 0 {
-                            dev.udid = trimmed.slice(pos + 5, len(trimmed)).trim()
+                        udidParts = trimmed.split("udid:")
+                        if len(udidParts) >= 2 {
+                            dev.udid = udidParts[1].trim()
                             break
                         }
                     }
@@ -98,9 +87,9 @@ func detectSigningTeam() -> str {
     for part in parts {
         p = part.trim()
         if p.startsWith("OU=") || p.startsWith("OU =") {
-            eq = p.indexOf("=")
-            if eq >= 0 {
-                return p.slice(eq + 1, len(p)).trim()
+            eqParts = p.split("=")
+            if len(eqParts) >= 2 {
+                return eqParts[1].trim()
             }
         }
     }
