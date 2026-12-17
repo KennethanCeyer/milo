@@ -47,6 +47,12 @@ const { AgentRunner } = await import(path.join(miloRoot, 'daemon/dist/agent/runn
 const { QueueManager } = await import(path.join(miloRoot, 'daemon/dist/queue/manager.js'));
 const { DaemonServer } = await import(path.join(miloRoot, 'daemon/dist/server.js'));
 
+function embedWoffFont(family, weight, relPath) {
+  const full = path.join(miloRoot, relPath);
+  if (!fs.existsSync(full)) return '';
+  const b64 = fs.readFileSync(full).toString('base64');
+  return `@font-face { font-family: '${family}'; font-weight: ${weight}; src: url('data:font/woff;base64,${b64}') format('woff'); }`;
+}
 function embedWoff2Font(family, weight, relPath) {
   const abs = path.join(miloRoot, relPath);
   if (!fs.existsSync(abs)) return '';
@@ -55,6 +61,9 @@ function embedWoff2Font(family, weight, relPath) {
 }
 
 const fontFacesCss = [
+  embedWoffFont('Gilroy', '400', 'mobile/public/fonts/Gilroy-Regular.woff'),
+  embedWoffFont('Gilroy', '500 600', 'mobile/public/fonts/Gilroy-Medium.woff'),
+  embedWoffFont('Gilroy', '700 800', 'mobile/public/fonts/Gilroy-Bold.woff'),
   embedWoff2Font('Roboto Mono', 400, 'node_modules/@fontsource/roboto-mono/files/roboto-mono-latin-400-normal.woff2'),
   embedWoff2Font('Roboto Mono', 500, 'node_modules/@fontsource/roboto-mono/files/roboto-mono-latin-500-normal.woff2'),
   embedWoff2Font('Roboto Mono', 700, 'node_modules/@fontsource/roboto-mono/files/roboto-mono-latin-700-normal.woff2')
@@ -230,7 +239,7 @@ async function renderAnnotatedShot(browser, opts) {
         height: ${canvasH}px;
         background: #09090B;
         color: #FAFAFA;
-        font-family: 'Liberation Sans', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+        font-family: 'Gilroy', 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif;
         -webkit-font-smoothing: antialiased;
         overflow: hidden;
       }

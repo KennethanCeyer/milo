@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 432" width="920" height="432" role="img" aria-label="Milo live cross-OS federation across iOS, macOS, Windows, and Linux">
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700&amp;family=Roboto+Mono:wght@400;500;600&amp;display=swap');
-  .sans { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif; }
+  @import url('https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@400;500;600&amp;display=swap');
+  .sans { font-family: 'Gilroy', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif; }
   .mono { font-family: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   @keyframes hubRing {
     0%, 100% { transform: scale(1); opacity: 0.32; }

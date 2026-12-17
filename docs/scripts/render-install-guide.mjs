@@ -59,11 +59,25 @@ const mockQrSvg = `
   </g>
 </svg>`;
 
+
+function embedWoffFont(family, weight, relPath) {
+  const full = path.join(repoRoot, relPath);
+  if (!fs.existsSync(full)) return "";
+  const b64 = fs.readFileSync(full).toString("base64");
+  return `@font-face { font-family: '${family}'; font-weight: ${weight}; font-style: normal; src: url('data:font/woff;base64,${b64}') format('woff'); }`;
+}
+const gilroyFacesCss = [
+  embedWoffFont("Gilroy", "400", "mobile/public/fonts/Gilroy-Regular.woff"),
+  embedWoffFont("Gilroy", "500 600", "mobile/public/fonts/Gilroy-Medium.woff"),
+  embedWoffFont("Gilroy", "700 800", "mobile/public/fonts/Gilroy-Bold.woff"),
+].filter(Boolean).join("\n");
+
 const sharedCss = `
+  ${gilroyFacesCss}
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     background: #000000;
-    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: "Gilroy", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     color: #FFFFFF;
     -webkit-font-smoothing: antialiased;
     width: 960px;
