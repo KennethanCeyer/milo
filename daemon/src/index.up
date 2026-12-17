@@ -56,7 +56,19 @@ async func main(): Promise<void> {
     console.warn('Host actions seed import skipped:', err instanceof Error ? err.message : String(err));
   }
   const jobs = new BackgroundJobManager(jobsDir);
-  const runner = new AgentRunner({ workspace, jobs });
+  const streamInactivityTimeoutRaw = Number(getEnvFirst(['MILO_STREAM_INACTIVITY_TIMEOUT_MS', 'AGY_STREAM_INACTIVITY_TIMEOUT_MS'], '180000'));
+  const failoverModelsRaw = getEnvFirst(['MILO_FAILOVER_MODELS', 'AGY_FAILOVER_MODELS']);
+  const failoverModels = failoverModelsRaw
+    ? failoverModelsRaw.split(',').map((m) => m.trim()).filter(Boolean)
+    : undefined;
+  const runner = new AgentRunner({
+    workspace,
+    jobs,
+    streamInactivityTimeoutMs: Number.isFinite(streamInactivityTimeoutRaw) && streamInactivityTimeoutRaw >= 0.0
+      ? streamInactivityTimeoutRaw
+      : 180_000.0,
+    failoverModels
+  });
   const queue = new QueueManager({
     db,
     vault,

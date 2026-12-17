@@ -1084,6 +1084,19 @@ export class DaemonDatabase {
     return this.getTask(id);
   }
 
+  updateTaskModel(id: string, model: string, effort?: string): TaskRecord | null {
+    if (effort !== undefined) {
+      this.db
+        .prepare(`UPDATE tasks SET model = ?, effort = ? WHERE id = ?`)
+        .run(model, effort, id);
+    } else {
+      this.db
+        .prepare(`UPDATE tasks SET model = ? WHERE id = ?`)
+        .run(model, id);
+    }
+    return this.getTask(id);
+  }
+
   getSoonestRetryAt(): string | null {
     const row = this.db
       .prepare(`SELECT MIN(next_retry_at) AS soonest FROM tasks WHERE status = 'queued' AND next_retry_at IS NOT NULL`)

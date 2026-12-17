@@ -573,6 +573,18 @@ export func isTransientProviderError(err: unknown): boolean {
     combined.includes('und_err_') ||
     combined.includes('stream_stalled') ||
     combined.includes('stream stalled') ||
+    combined.includes('timed out') ||
+    combined.includes('timeout') ||
+    combined.includes('aborterror') ||
+    combined.includes('the operation was aborted') ||
+    combined.includes('econnaborted') ||
+    combined.includes('socket closed') ||
+    combined.includes('rst_stream') ||
+    combined.includes('goaway') ||
+    combined.includes('http2') ||
+    combined.includes('stream error') ||
+    combined.includes('unexpected end of json') ||
+    combined.includes('empty response') ||
     combined.includes('network') ||
     combined.includes('overloaded') ||
     combined.includes('unavailable') ||
@@ -589,6 +601,53 @@ export func isTransientProviderError(err: unknown): boolean {
     combined.includes('codex usage limit reached') ||
     /\b(408|425|429|500|502|503|504)\b/.test(combined)
   );
+}
+
+export func isModelUnavailableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('model unavailable') ||
+    lower.includes('is not found for api version') ||
+    lower.includes('does not exist') ||
+    /\b404\b/.test(lower)
+  );
+}
+
+export func stepDownThinkingEffort(effort?: string): string | undefined {
+  if (!effort) return undefined;
+  const norm = effort.trim().toLowerCase();
+  if (norm === 'xhigh' || norm === 'max') return 'high';
+  if (norm === 'high') return 'medium';
+  if (norm === 'medium') return 'low';
+  return effort;
+}
+
+export func resolveFailoverModels(primaryModel: string, configuredFailovers?: string[]): string[] {
+  const normalizedPrimary = primaryModel.trim();
+  const explicitRaw = configuredFailovers && configuredFailovers.length > 0
+    ? configuredFailovers
+    : (process.env.MILO_FAILOVER_MODELS ?? '').split(',');
+  const explicit = explicitRaw
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0 && m !== normalizedPrimary);
+  if (explicit.length > 0) {
+    return Array.from(new Set(explicit));
+  }
+  const bare = normalizedPrimary.startsWith('gemini:')
+    ? normalizedPrimary.slice('gemini:'.length)
+    : normalizedPrimary;
+  if (!bare.startsWith('gemini-')) {
+    return [];
+  }
+  const defaults = bare === 'gemini-4-neon'
+    ? ['gemini-4-hydrogen', 'gemini-3.1-pro-preview', 'gemini-2.5-pro']
+    : bare === 'gemini-4-hydrogen'
+      ? ['gemini-4-neon', 'gemini-3.1-pro-preview', 'gemini-2.5-pro']
+      : ['gemini-4-neon', 'gemini-2.5-pro'];
+  return defaults.filter((m) => m !== bare);
 }
 
 async func sleepAbortable(ms: number, signal: AbortSignal, wakeCheck?: () => boolean): Promise<'elapsed' | 'aborted' | 'woken'> {
@@ -1770,6 +1829,7 @@ export class AgentRunner {
   private maxRetries: int;
   private retryBaseDelayMs: number;
   private streamInactivityTimeoutMs: number;
+  private failoverModels?: string[];
 
   constructor(options: {
     workspace: WorkspaceManager;
@@ -1779,8 +1839,10 @@ export class AgentRunner {
     maxTurns?: int;
     maxRetries?: int;
     retryBaseDelayMs?: number;
-    /** Maximum silence between stream chunks before treating the connection as half-open/stalled (default 90s; 0 disables). */
+    /** Maximum silence between stream chunks before treating the connection as half-open/stalled (default 180s; 0 disables). */
     streamInactivityTimeoutMs?: number;
+    /** Optional ordered failover model list used when the primary model repeatedly stalls or returns transient provider errors. */
+    failoverModels?: string[];
   }) {
     this.workspace = options.workspace;
     this.provider = options.provider ?? new GeminiModelProvider();
@@ -1788,7 +1850,8 @@ export class AgentRunner {
     this.maxTurns = options.maxTurns ?? 0;
     this.maxRetries = options.maxRetries ?? 4;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 2000.0;
-    this.streamInactivityTimeoutMs = options.streamInactivityTimeoutMs ?? 90_000.0;
+    this.streamInactivityTimeoutMs = options.streamInactivityTimeoutMs ?? 180_000.0;
+    this.failoverModels = options.failoverModels;
   }
 
   getWorkspace(): WorkspaceManager {
@@ -1820,6 +1883,13 @@ export class AgentRunner {
     let emittedSeparator = false;
     let accumulatedText = '';
     let partialSavedToHistory = false;
+    let activeModel = params.model;
+    let activeEffort = params.effort;
+    let consecutiveStalls = 0;
+    let stallHintInjected = false;
+    const failoverCandidates = resolveFailoverModels(params.model, this.failoverModels);
+    let failoverIndex = 0;
+
     while (true) {
       const pendingCalls: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }> = [];
       const modelRawParts: Array<Record<string, unknown>> = [];
@@ -1833,7 +1903,11 @@ export class AgentRunner {
       }
       params.signal.addEventListener('abort', onParentAbort, { once: true });
 
-      const inactivityMs = this.streamInactivityTimeoutMs;
+      const baseInactivityMs = this.streamInactivityTimeoutMs;
+      const stallScale = consecutiveStalls === 0 ? 1.0 : (consecutiveStalls === 1 ? 1.5 : 2.0);
+      const inactivityMs = baseInactivityMs > 0.0
+        ? Math.min(600_000.0, Math.round(baseInactivityMs * stallScale))
+        : 0.0;
       let stallTimer: NodeJS.Timeout | null = null;
       let onStallReject: ((err: Error) => void) | null = null;
       const resetStallTimer = () => {
@@ -1860,9 +1934,9 @@ export class AgentRunner {
       try {
         const iterable = this.provider.streamTurn({
           apiKey: params.apiKey,
-          model: params.model,
+          model: activeModel,
           thinkingBudget: params.thinkingBudget,
-          effort: params.effort,
+          effort: activeEffort,
           liveSearch: params.liveSearch,
           systemInstruction: params.systemInstruction,
           history: params.history,
@@ -1915,7 +1989,7 @@ export class AgentRunner {
             params.callbacks.onUsage?.(chunk.usage, {
               provider: 'gemini',
               authSource: 'api_key',
-              model: params.model
+              model: activeModel
             });
           }
         }
@@ -1933,7 +2007,8 @@ export class AgentRunner {
         const effectiveErr = stalled
           ? new Error(`STREAM_STALLED: No response from model provider for ${Math.round(inactivityMs / 1000.0)}s`)
           : err;
-        const transient = isTransientProviderError(effectiveErr);
+        const failoverModelMissing = activeModel !== params.model && isModelUnavailableError(effectiveErr);
+        const transient = isTransientProviderError(effectiveErr) || failoverModelMissing;
 
         # Preserve any partial text already streamed before the network dropped so neither inline retries nor task-level retries repeat or lose output.
         if (transient && turnText && pendingCalls.length === 0) {
@@ -1952,10 +2027,47 @@ export class AgentRunner {
           throw effectiveErr;
         }
         attempt += 1;
-        const delayMs = Math.min(30_000.0, this.retryBaseDelayMs * Math.pow(2.0, float(attempt - 1)));
+
+        const recoveryNotes: string[] = [];
+        if (stalled) {
+          consecutiveStalls += 1;
+          if (!stallHintInjected) {
+            stallHintInjected = true;
+            params.history.push({
+              role: 'user',
+              text: `[Milo system notice: The previous response stream stalled for ${Math.round(inactivityMs / 1000.0)}s with no output (typically caused by generating a single very large file or tool-call payload). Continue seamlessly without repeating completed work, and split large file writes into smaller modular files or incremental ~200-350 line chunks per write_file/edit_file call so each step completes quickly.]`
+            });
+          }
+          if (attempt >= 2) {
+            const steppedEffort = stepDownThinkingEffort(activeEffort);
+            if (steppedEffort && steppedEffort !== activeEffort) {
+              recoveryNotes.push(`effort ${activeEffort} -> ${steppedEffort}`);
+              activeEffort = steppedEffort;
+            }
+          }
+        }
+
+        if (failoverModelMissing || attempt >= 2) {
+          if (failoverIndex < failoverCandidates.length) {
+            const nextModel = failoverCandidates[failoverIndex];
+            failoverIndex += 1;
+            const prevModel = activeModel;
+            activeModel = nextModel;
+            recoveryNotes.push(`failover model ${prevModel} -> ${activeModel}`);
+          } else if (failoverModelMissing && activeModel !== params.model) {
+            const prevModel = activeModel;
+            activeModel = params.model;
+            recoveryNotes.push(`restoring primary model ${prevModel} -> ${activeModel}`);
+          }
+        }
+
+        const delayMs = failoverModelMissing
+          ? Math.min(1000.0, this.retryBaseDelayMs)
+          : Math.min(30_000.0, this.retryBaseDelayMs * Math.pow(2.0, float(attempt - 1)));
         const reason = formatReadableError(effectiveErr);
+        const recoverySuffix = recoveryNotes.length > 0 ? ` (${recoveryNotes.join(', ')})` : '';
         params.callbacks.onThoughtDelta(
-          `\n[Connection interrupted: ${reason}. Retrying (${attempt}/${this.maxRetries}) in ${Math.max(1.0, Math.round(delayMs / 1000.0))}s...]\n`
+          `\n[Connection interrupted: ${reason}. Retrying (${attempt}/${this.maxRetries})${recoverySuffix} in ${Math.max(1.0, Math.round(delayMs / 1000.0))}s...]\n`
         );
         const waitRes = await sleepAbortable(delayMs, params.signal);
         if (waitRes === 'aborted') throw new Error('CANCELLED');

@@ -676,23 +676,47 @@ export class QueueManager extends EventEmitter {
       } else {
         const message = formatReadableError(err);
         const transient = isTransientProviderError(err);
-        if (transient && current && current.status === 'running' && current.retryCount < current.maxRetries) {
-          # Keep task checkpoint intact and re-queue with exponential backoff so queued work survives long network outages.
+        if (!current || current.status === 'cancelled' || current.status === 'completed') {
+          return;
+        }
+        const canRetryStatus = current.status === 'running' || current.status === 'queued';
+        if (transient && canRetryStatus && current.retryCount < current.maxRetries) {
+          # Keep task checkpoint intact and re-queue with exponential backoff so queued work survives long network outages or stream stalls.
           const nextAttempt = current.retryCount + 1;
+          const lowerMsg = message.toLowerCase();
+          const codexRateLimited =
+            detectModelProvider(current.model) === 'codex' &&
+            (lowerMsg.includes('codex usage limit reached') || lowerMsg.includes('rate limit') || lowerMsg.includes('too many requests'));
+          let failoverModel: string | null = null;
+          if (codexRateLimited && nextAttempt >= 2 && this.vault.isUnlocked()) {
+            const geminiKey = this.vault.getOptionalDecryptedKey();
+            if (geminiKey.length > 0) {
+              failoverModel = detectModelProvider(this.defaultModel) === 'gemini'
+                ? this.defaultModel
+                : 'gemini-4-neon';
+              this.db.updateTaskModel(task.id, failoverModel, current.effort ?? 'high');
+            }
+          }
           const exponent = Math.min(nextAttempt - 1, 10);
-          const delayMs = Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * Math.pow(2.0, float(exponent)));
+          const delayMs = failoverModel
+            ? this.retryBaseDelayMs
+            : Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * Math.pow(2.0, float(exponent)));
           const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
           const delaySec = Math.max(1.0, Math.round(delayMs / 1000.0));
           this.db.scheduleTaskRetry(task.id, nextRetryAt, message);
           this.emitTaskEvent(task.id, 'status', {
             status: 'queued',
-            reason: 'retry_scheduled',
+            reason: failoverModel ? 'provider_failover' : 'retry_scheduled',
             retryCount: nextAttempt,
             maxRetries: current.maxRetries,
             nextRetryAt,
             delaySec,
+            ...(failoverModel ? { failoverFrom: current.model, failoverTo: failoverModel } : {}),
             error: message
           });
+          this.scheduleRetryWakeup();
+        } else if (current.status === 'queued') {
+          # Another daemon recovery/restart already returned this task to queued; preserve its checkpoint and let it resume cleanly.
           this.scheduleRetryWakeup();
         } else {
           this.db.deleteTaskCheckpoint(task.id);
