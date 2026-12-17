@@ -79,21 +79,6 @@ const ALL_PROVIDERS: AgentProviderInfo[] = [
     statusDetail: 'Ready (OpenCode CLI)'
   },
   {
-    id: 'gemini-cli',
-    name: 'Gemini CLI',
-    shortName: 'Gemini CLI',
-    description: 'Google Gemini CLI',
-    icon: 'ri-terminal-box-line',
-    kind: 'cli',
-    modelPrefix: 'gemini-cli:',
-    defaultModel: 'gemini-cli:gemini-2.5-pro',
-    available: false,
-    configured: false,
-    binaryFound: false,
-    authSource: 'api_key',
-    statusDetail: 'CLI not installed'
-  },
-  {
     id: 'aider',
     name: 'Aider',
     shortName: 'Aider',
@@ -118,20 +103,20 @@ const MULTI_MODELS: ModelOption[] = [
 ];
 
 describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
-  it('detects, labels, icons, and filters models across all 6 providers without Antigravity hardcoding', () => {
-    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'gemini', 'claude', 'opencode', 'gemini-cli', 'aider']);
+  it('detects, labels, icons, and filters models across all 5 providers without Antigravity hardcoding', () => {
+    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'gemini', 'claude', 'opencode', 'aider']);
     expect(detectProvider('gemini-4-neon')).toBe('gemini');
     expect(detectProvider('codex:gpt-6.3-astra')).toBe('codex');
     expect(detectProvider('claude:claude-sonnet-4-6')).toBe('claude');
     expect(detectProvider('opencode:anthropic/claude-sonnet-4-5')).toBe('opencode');
-    expect(detectProvider('gemini-cli:gemini-2.5-pro')).toBe('gemini-cli');
+    expect(detectProvider('gemini-cli:gemini-2.5-pro')).toBe('gemini');
     expect(detectProvider('aider:claude-sonnet-4-5')).toBe('aider');
 
     expect(providerLabel('gemini')).toBe('Gemini');
     expect(providerLabel('codex')).toBe('Codex');
     expect(providerLabel('claude')).toBe('Claude Code');
     expect(providerLabel('opencode')).toBe('OpenCode');
-    expect(providerLabel('gemini-cli')).toBe('Gemini CLI');
+    expect(providerLabel('gemini-cli')).toBe('Gemini');
     expect(providerLabel('aider')).toBe('Aider');
     expect(providerLabel('custom')).toBe('Custom');
 
@@ -139,13 +124,12 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     expect(providerIcon('codex')).toBe('ri-openai-fill');
     expect(providerIcon('claude')).toBe('ri-claude-fill');
     expect(providerIcon('opencode')).toBe('ri-code-box-line');
-    expect(providerIcon('gemini-cli')).toBe('ri-terminal-box-line');
     expect(providerIcon('aider')).toBe('ri-git-branch-line');
 
     expect(modelLabel('codex')).toBe('Codex');
     expect(modelLabel('claude')).toBe('Claude Code');
     expect(modelLabel('opencode')).toBe('OpenCode');
-    expect(modelLabel('gemini-cli')).toBe('Gemini CLI');
+    expect(modelLabel('gemini-cli')).toBe('Gemini');
     expect(modelLabel('aider')).toBe('Aider');
     expect(modelLabel('opencode:anthropic/claude-sonnet-4-5')).toBe('Anthropic / Claude Sonnet 4 5');
     expect(effortLabel('xhigh')).toBe('XHigh');
@@ -156,7 +140,6 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     expect(meetsModelMinimum('codex:gpt-6.2-sol')).toBe(false);
     expect(meetsModelMinimum('claude:claude-sonnet-4-6')).toBe(true);
     expect(meetsModelMinimum('opencode:anthropic/claude-sonnet-4-5')).toBe(true);
-    expect(meetsModelMinimum('gemini-cli:gemini-2.5-pro')).toBe(true);
     expect(meetsModelMinimum('aider:claude-sonnet-4-5')).toBe(true);
   });
 
@@ -180,7 +163,6 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
       'Gemini',
       'Claude Code',
       'OpenCode',
-      'Gemini CLI',
       'Aider'
     ]);
     fireEvent.change(select, { target: { value: 'opencode:anthropic/claude-sonnet-4-5' } });
@@ -191,7 +173,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
       new Response(JSON.stringify({ providers: ALL_PROVIDERS }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     );
     const provRes = await api.getProviders();
-    expect(provRes.providers).toHaveLength(6);
+    expect(provRes.providers).toHaveLength(5);
     fetchSpy.mockRestore();
 
     const status: DaemonStatusResponse = {
@@ -238,7 +220,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     expect(screen.getByTestId('agent-providers-panel')).toBeInTheDocument();
     expect(screen.getByTestId('provider-row-claude')).toHaveTextContent('Claude Code');
     expect(screen.getByTestId('provider-row-opencode')).toHaveTextContent('OpenCode');
-    expect(screen.getByTestId('provider-row-gemini-cli')).toHaveTextContent('CLI not installed');
+    expect(screen.getByTestId('provider-row-aider')).toHaveTextContent('CLI not installed');
     expect(screen.getByText('Could not refresh Gemini, Claude Code. Retry when idle.')).toBeInTheDocument();
   });
 

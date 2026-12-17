@@ -43,7 +43,6 @@ const SUPPORTED_AGENTS = [
     { name: "Codex", icon: "ri-terminal-box-line" },
     { name: "OpenCode", icon: "ri-code-s-slash-line" },
     { name: "Gemini", icon: "ri-cpu-line" },
-    { name: "Gemini CLI", icon: "ri-command-line" },
     { name: "Aider", icon: "ri-git-branch-line" }
 ]
 
@@ -56,7 +55,7 @@ const FEDERATION_SPEC = [
 
 const ARCH_LAYERS = [
     { icon: "ri-server-line", path: "server/", title: "Uplift Edge", text: "Native LLVM 18 edge server with Passkey/mTLS auth, OpenAPI 3.1, sendfile SPA, and SSE/MCP proxy." },
-    { icon: "ri-database-2-line", path: "daemon/", title: "Multi-Agent Daemon", text: "Runs Claude Code, Codex, OpenCode, Gemini, Gemini CLI, and Aider across 1 to 16 parallel SQLite WAL sessions." },
+    { icon: "ri-database-2-line", path: "daemon/", title: "Multi-Agent Daemon", text: "Runs Claude Code, Codex, OpenCode, Gemini, and Aider across 1 to 16 parallel SQLite WAL sessions." },
     { icon: "ri-shield-keyhole-line", path: "crypto/", title: "RAM-Only Vault v2", text: "Passkey PRF, mTLS, and passphrase DEK wrapping with Buffer.fill(0) zeroization and optional TOTP 2FA." },
     { icon: "ri-folder-shield-2-line", path: "files/", title: "Workspace & Media", text: "Sandboxed explorer, HTTP 206 streaming, KTEX decoding, and mobile CodeMirror 6 editing." },
     { icon: "ri-smartphone-line", path: "mobile/", title: "Mobile & iOS Client", text: "Flat monochrome PWA & Capacitor iOS app with drag-and-drop queue, usage charts, and media push." },

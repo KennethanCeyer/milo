@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'gemini-cli' | 'aider';
+export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'aider';
 
 export type ProviderAuthSource = 'api_key' | 'oauth' | 'cli';
 
@@ -37,7 +37,6 @@ export const AGENT_PROVIDER_ORDER: AgentProviderId[] = [
   'gemini',
   'claude',
   'opencode',
-  'gemini-cli',
   'aider'
 ];
 
@@ -105,22 +104,6 @@ export const AGENT_PROVIDER_DEFINITIONS: Record<AgentProviderId, AgentProviderDe
     supportsSteering: true,
     installHint: 'Install OpenCode (`curl -fsSL https://opencode.ai/install | bash`) and run `opencode auth login`.'
   },
-  'gemini-cli': {
-    id: 'gemini-cli',
-    name: 'Gemini CLI',
-    shortName: 'Gemini CLI',
-    description: 'Google Gemini CLI agent running natively in the active project directory.',
-    icon: 'ri-terminal-box-line',
-    kind: 'cli',
-    modelPrefix: 'gemini-cli:',
-    defaultModel: 'gemini-cli:gemini-2.5-pro',
-    binaryName: 'gemini',
-    envBinKeys: ['MILO_GEMINI_CLI_BIN'],
-    supportsLiveSearch: true,
-    supportsAttachments: true,
-    supportsSteering: true,
-    installHint: 'Install @google/gemini-cli (`npm i -g @google/gemini-cli`).'
-  },
   aider: {
     id: 'aider',
     name: 'Aider',
@@ -156,8 +139,8 @@ export func detectModelProvider(model: string): AgentProviderId {
   if (m === 'codex' || m.startsWith('codex:')) return 'codex';
   if (m === 'claude' || m.startsWith('claude:')) return 'claude';
   if (m === 'opencode' || m.startsWith('opencode:')) return 'opencode';
-  if (m === 'gemini-cli' || m.startsWith('gemini-cli:')) return 'gemini-cli';
   if (m === 'aider' || m.startsWith('aider:')) return 'aider';
+  # Legacy gemini-cli:... strings normalize to Gemini
   return 'gemini';
 }
 
@@ -308,18 +291,6 @@ export func inspectProviders(vaultStatus: ProviderVaultStatus = {}): AgentProvid
         binaryFound,
         authSource: hasAnyKey ? 'api_key' : 'cli',
         statusDetail: binaryFound ? 'Ready (OpenCode CLI)' : 'CLI not installed'
-      };
-    }
-
-    if (id === 'gemini-cli') {
-      return {
-        ...def,
-        available: binaryFound,
-        configured: binaryFound,
-        binaryPath,
-        binaryFound,
-        authSource: geminiReady ? 'api_key' : 'oauth',
-        statusDetail: binaryFound ? 'Ready (Gemini CLI)' : 'CLI not installed'
       };
     }
 

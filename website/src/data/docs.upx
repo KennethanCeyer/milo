@@ -16,7 +16,7 @@ export const DOC_CHAPTERS = [
                     headers: ["Layer", "Path", "Runtime & Responsibility"],
                     rows: [
                         ["Uplift Web Server", "server/", "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT upflow + asyncio workers). Constant-time mTLS proxy auth, OpenAPI 3.1.0 (/openapi.json, /docs), fixed-window rate limiting, zero-copy sendfile(2) SPA delivery, and SSE/HTTP/MCP proxying."],
-                        ["Multi-Agent Daemon", "daemon/", "Written in .up and emitted via uptrans (uptrans emit-js) on Node.js 24, backed by SQLite WAL. Runs 1 to 16 parallel sessions (ordered per thread) across Claude Code, Codex, OpenCode, Gemini, Gemini CLI, and Aider, even after clients disconnect."],
+                        ["Multi-Agent Daemon", "daemon/", "Written in .up and emitted via uptrans (uptrans emit-js) on Node.js 24, backed by SQLite WAL. Runs 1 to 16 parallel sessions (ordered per thread) across Claude Code, Codex, OpenCode, Gemini, and Aider, even after clients disconnect."],
                         ["Key Vault", "daemon/src/crypto/", "Certificate-bound AES-256-GCM vault with per-client HKDF-SHA256 DEK wrapping, isolated Codex session sub-keys, Linux tmpfs enforcement, and Buffer.fill(0) RAM zeroization."],
                         ["Workspace & Viewers", "daemon/src/files/", "Sandboxed workspace browsing, HTTP 206 Partial Content audio/video streaming, on-the-fly Klei .tex (KTEX) to PNG decoding, and CodeMirror 6 editing."],
                         ["Monochrome iOS Client", "mobile/", "Adaptive Light/Dark React + Vite + Capacitor iOS app with stepped Thinking Effort slider, collapsible live Think trace, haptics, and Web Push."],
@@ -101,12 +101,12 @@ try {
         slug: "model-routing",
         group: "Agent Runtime",
         title: "Multi-Agent Model Routing",
-        description: "Unified multi-provider execution supporting Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider with dynamic model discovery, per-model effort memory, shared session context, and live cost tracking.",
+        description: "Unified multi-provider execution supporting Gemini, Codex, Claude Code, OpenCode, and Aider with dynamic model discovery, per-model effort memory, shared session context, and live cost tracking.",
         sections: [
             {
                 id: "model-discovery",
                 heading: "Dynamic Discovery & Effort Persistence",
-                body: "The authenticated GET /api/models and GET /api/providers endpoints discover live models and readiness across Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider. Each task stores its exact model and effort level, while the client remembers the last selected effort per model on each device.",
+                body: "The authenticated GET /api/models and GET /api/providers endpoints discover live models and readiness across Gemini, Codex, Claude Code, OpenCode, and Aider. Each task stores its exact model and effort level, while the client remembers the last selected effort per model on each device.",
                 table: {
                     headers: ["Model Value", "Provider", "Behavior"],
                     rows: [
@@ -114,7 +114,6 @@ try {
                         ["codex:gpt-6.3-astra", "Codex", "Routes to Codex CLI app-server using the specified versioned model and effort."],
                         ["claude:claude-sonnet-4-6", "Claude Code", "Routes to Anthropic Claude Code CLI with stream-json thoughts, tools, and session resume."],
                         ["opencode:anthropic/claude-sonnet-4-5", "OpenCode", "Routes to OpenCode CLI supporting 75+ LLM providers with live JSON event streaming."],
-                        ["gemini-cli:gemini-2.5-pro", "Gemini CLI", "Routes to Google Gemini CLI in the active project directory."],
                         ["aider:claude-sonnet-4-5", "Aider", "Routes to Aider CLI for Git-native pair programming."]
                     ]
                 }
@@ -122,7 +121,7 @@ try {
             {
                 id: "shared-context-attachments",
                 heading: "Shared Context, Attachments & Live Web Search",
-                body: "Switching between Gemini, Codex, Claude Code, OpenCode, Gemini CLI, and Aider inside a session shares the same project working directory and the last 8 completed turns. The composer accepts up to 6 nonempty attachments totaling 10 MiB per request under the active project's milo-uploads directory. Enabling Settings -> Live web search opts supported agents into live web search, logging real search events in the activity fold."
+                body: "Switching between Gemini, Codex, Claude Code, OpenCode, and Aider inside a session shares the same project working directory and the last 8 completed turns. The composer accepts up to 6 nonempty attachments totaling 10 MiB per request under the active project's milo-uploads directory. Enabling Settings -> Live web search opts supported agents into live web search, logging real search events in the activity fold."
             },
             {
                 id: "codex-app-server-sandbox",

@@ -14,7 +14,7 @@
   <a href="https://uplang.dev"><img src="https://img.shields.io/badge/built%20with-up-555555?style=flat&labelColor=222222" alt="Built with up" /></a>
 </p>
 
-Queue coding tasks for Claude Code, Codex, OpenCode, Gemini CLI, Gemini API, and Aider from your iPhone or desktop MCP client. Sessions run in parallel across projects and sequentially within each session, even after you close your laptop, and send push alerts when answers are ready.
+Queue coding tasks for Claude Code, Codex, OpenCode, Gemini, and Aider from your iPhone or desktop MCP client. Sessions run in parallel across projects and sequentially within each session, even after you close your laptop, and send push alerts when answers are ready.
 
 ## iPhone Client
 
@@ -105,7 +105,7 @@ Point Claude Code, Codex, Cursor, or Gemini CLI at the local stdio bridge (`mcp-
 
 ## Key Capabilities
 
-- **Multi-agent routing:** Run Claude Code, Codex, OpenCode, Aider, Gemini CLI, and Gemini API in one queue and switch agents mid-session without losing project context.
+- **Multi-agent routing:** Run Claude Code, Codex, OpenCode, Aider, and Gemini in one queue and switch agents mid-session without losing project context.
 - **Parallel projects, sequential turns:** Run multiple project sessions concurrently while keeping turn order strict within each session.
 - **Final-response push alerts:** Get notified when queued runs finish or fail with concise summaries and media previews.
 - **Mobile workspace & analytics:** Browse and edit files with CodeMirror 6, stream audio/video, view token usage charts, and monitor connected machines live.

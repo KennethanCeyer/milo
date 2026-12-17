@@ -1,6 +1,6 @@
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { QueueManager } from '../queue/manager.js';
-import { listAiderModels, listClaudeModels, listGeminiCliModels, listOpenCodeModels } from './cli-agents.js';
+import { listAiderModels, listClaudeModels, listOpenCodeModels } from './cli-agents.js';
 import { listCodexModels } from './codex.js';
 import { listGeminiModels, type ModelOption } from './models.js';
 import {
@@ -25,7 +25,6 @@ export class ModelCatalog {
     codex: [],
     claude: [],
     opencode: [],
-    'gemini-cli': [],
     aider: []
   };
   private pending?: Promise<Catalog>;
@@ -99,12 +98,6 @@ export class ModelCatalog {
         loads.push(refresh('opencode', () => listOpenCodeModels()));
       } else {
         this.cache.opencode = [];
-      }
-
-      if (providerMap.get('gemini-cli')?.available) {
-        loads.push(refresh('gemini-cli', () => listGeminiCliModels()));
-      } else {
-        this.cache['gemini-cli'] = [];
       }
 
       if (providerMap.get('aider')?.available) {

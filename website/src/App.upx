@@ -43,7 +43,7 @@ export func getRouteMeta(route) {
         }
         return {
             title: "Reference Docs | milo",
-            description: "Architecture, RAM-only Vault v2, multi-agent routing (Claude Code, Codex, OpenCode, Gemini, Gemini CLI, Aider), workspace KTEX viewer, mobile client, and MCP bridge specification."
+            description: "Architecture, RAM-only Vault v2, multi-agent routing (Claude Code, Codex, OpenCode, Gemini, Aider), workspace KTEX viewer, mobile client, and MCP bridge specification."
         }
     }
     return {

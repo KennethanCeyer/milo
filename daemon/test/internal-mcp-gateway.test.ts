@@ -20,7 +20,6 @@ import {
   buildClaudeMcpConfigJson,
   buildOpenCodeMcpConfigJson,
   runClaudeCode,
-  runGeminiCli,
   runOpenCode
 } from '../src/agent/cli-agents.js';
 import { DaemonServer } from '../src/server.js';
@@ -446,7 +445,7 @@ describe('Single-Writer Loopback InternalMcpGateway & CLI Agent MCP Wiring', () 
     }
   });
 
-  it('wires internal MCP config into Codex, Claude Code, OpenCode, and Gemini CLI subprocesses and cleans up ephemeral files', async () => {
+  it('wires internal MCP config into Codex, Claude Code, and OpenCode subprocesses and cleans up ephemeral files', async () => {
     const { tmp, workspace } = createTempSetup();
     const internalMcp = { url: 'http://127.0.0.1:43210/mcp', token: 'tok_secret_123' };
 
@@ -561,22 +560,9 @@ console.log(JSON.stringify({ type: 'message', role: 'assistant', content: 'gemin
       expect(ocCap.url).toBe(internalMcp.url);
       expect(ocCap.token).toBe(internalMcp.token);
       expect(ocCap.cfg).toContain('Bearer tok_secret_123');
-
-      await runGeminiCli(workspace, {
-        prompt: 'hello',
-        model: 'gemini-cli:gemini-2.5-pro',
-        thinkingBudget: 0,
-        internalMcp,
-        signal: new AbortController().signal,
-        callbacks: noopCallbacks
-      });
-      const gemCap = JSON.parse(fs.readFileSync(capturedPath, 'utf8')) as { url: string; token: string };
-      expect(gemCap.url).toBe(internalMcp.url);
-      expect(gemCap.token).toBe(internalMcp.token);
     } finally {
       if (prevClaude === undefined) delete process.env.MILO_CLAUDE_BIN; else process.env.MILO_CLAUDE_BIN = prevClaude;
       if (prevOpenCode === undefined) delete process.env.MILO_OPENCODE_BIN; else process.env.MILO_OPENCODE_BIN = prevOpenCode;
-      if (prevGemini === undefined) delete process.env.MILO_GEMINI_CLI_BIN; else process.env.MILO_GEMINI_CLI_BIN = prevGemini;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

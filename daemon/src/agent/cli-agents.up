@@ -131,24 +131,6 @@ export const DEFAULT_OPENCODE_MODELS: ModelOption[] = [
   }
 ];
 
-export const DEFAULT_GEMINI_CLI_MODELS: ModelOption[] = [
-  {
-    id: 'gemini-cli:gemini-2.5-pro',
-    label: 'Gemini 2.5 Pro (CLI)',
-    provider: 'gemini-cli',
-    efforts: ['auto', 'low', 'medium', 'high'],
-    defaultEffort: 'auto',
-    isDefault: true
-  },
-  {
-    id: 'gemini-cli:gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash (CLI)',
-    provider: 'gemini-cli',
-    efforts: ['auto', 'low', 'medium'],
-    defaultEffort: 'auto'
-  }
-];
-
 export const DEFAULT_AIDER_MODELS: ModelOption[] = [
   {
     id: 'aider:claude-sonnet-4-5',
@@ -228,12 +210,6 @@ export async func listOpenCodeModels(): Promise<ModelOption[]> {
     # Fall back to curated defaults if `opencode models` is unavailable or times out.
   }
   return DEFAULT_OPENCODE_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
-}
-
-export async func listGeminiCliModels(): Promise<ModelOption[]> {
-  const bin = detectBinaryPath('gemini', AGENT_PROVIDER_DEFINITIONS['gemini-cli'].envBinKeys);
-  if (!bin) return [];
-  return DEFAULT_GEMINI_CLI_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
 }
 
 export async func listAiderModels(): Promise<ModelOption[]> {
@@ -729,105 +705,6 @@ export async func runOpenCode(workspace: WorkspaceManager, task: CliAgentTaskPar
 
     if (!totalOutput.trim()) {
       throw new Error('OpenCode returned no response. Try again.');
-    }
-    for (const ref of extractFileReferences(totalOutput)) {
-      task.callbacks.onFileRef(ref);
-    }
-    return;
-  }
-}
-
-export async func runGeminiCli(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {
-  const bin = detectBinaryPath('gemini', AGENT_PROVIDER_DEFINITIONS['gemini-cli'].envBinKeys);
-  if (!bin) {
-    throw new Error('Gemini CLI is not installed on the Milo daemon. Install @google/gemini-cli.');
-  }
-
-  const initialSteerings = task.callbacks.consumePendingSteerings();
-  if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
-  const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
-  const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
-  if (task.internalMcp?.url) {
-    env.MILO_INTERNAL_MCP_URL = task.internalMcp.url;
-    env.MILO_INTERNAL_MCP_TOKEN = task.internalMcp.token;
-  }
-  const authSource: 'api_key' | 'oauth' = env.GEMINI_API_KEY ? 'api_key' : 'oauth';
-  const rawModel = stripProviderPrefix(task.model);
-  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp));
-
-  let currentPrompt = `${guidance}\n\n${firstPrompt}`;
-  let totalOutput = '';
-
-  while (true) {
-    const args = ['-p', currentPrompt, '--output-format', 'stream-json', '--yolo'];
-    if (rawModel) args.push('-m', rawModel);
-
-    let turnText = '';
-    let turnUsage: TokenUsageMetrics | null = null;
-    let streamError = '';
-
-    const { exitCode, stderr } = await runCliSubprocess({
-      provider: 'gemini-cli',
-      bin,
-      args,
-      cwd,
-      env,
-      signal: task.signal,
-      onLine: (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        let ev: Record<string, unknown>;
-        try {
-          ev = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          const plain = totalOutput || turnText ? `\n${line}` : line;
-          turnText += plain;
-          totalOutput += plain;
-          task.callbacks.onContentDelta(plain);
-          return;
-        }
-        const type = String(ev.type ?? '');
-        if (type === 'thought') {
-          const text = String(ev.content ?? ev.text ?? '');
-          if (text) task.callbacks.onThoughtDelta(text);
-        } else if (type === 'message' && ev.role === 'assistant') {
-          const text = String(ev.content ?? ev.text ?? '');
-          if (text) {
-            const chunk = totalOutput && !turnText ? `\n\n${text}` : text;
-            turnText += text;
-            totalOutput += chunk;
-            task.callbacks.onContentDelta(chunk);
-          }
-        } else if (type === 'tool_use') {
-          task.callbacks.onToolCall(String(ev.tool_name ?? ev.name ?? 'tool'), (ev.parameters ?? {}) as Record<string, unknown>);
-        } else if (type === 'tool_result') {
-          task.callbacks.onToolResult(String(ev.tool_id ?? ev.name ?? 'tool'), { ok: ev.status !== 'error' });
-        } else if (type === 'error') {
-          streamError = String(ev.message ?? ev.error ?? 'Gemini CLI error');
-        } else if (type === 'result') {
-          const stats = (ev.stats && typeof ev.stats === 'object' ? ev.stats : {}) as Record<string, unknown>;
-          const u = normalizeUsageMetadata(ev.usage ?? stats);
-          if (u) turnUsage = u;
-        }
-      }
-    });
-
-    if (turnUsage) {
-      task.callbacks.onUsage?.(turnUsage, { provider: 'gemini-cli', authSource, model: task.model });
-    }
-    if (streamError || exitCode !== 0) {
-      throw sanitizeCliFailure('gemini-cli', streamError || stderr, exitCode);
-    }
-
-    const lateSteerings = task.callbacks.consumePendingSteerings();
-    if (lateSteerings.length > 0) {
-      task.callbacks.onSteeringApplied(lateSteerings);
-      currentPrompt = lateSteerings.join('\n');
-      continue;
-    }
-
-    if (!totalOutput.trim()) {
-      throw new Error('Gemini CLI returned no response. Try again.');
     }
     for (const ref of extractFileReferences(totalOutput)) {
       task.callbacks.onFileRef(ref);

@@ -18,7 +18,7 @@ import type { ExecutionTarget, HostOs } from '../federation.js';
 import { geminiThinking, isCodex } from './models.js';
 import { loadAttachments, saveGeneratedImage, type Attachment } from '../files/attachments.js';
 import { runCodex } from './codex.js';
-import { runAider, runClaudeCode, runGeminiCli, runOpenCode } from './cli-agents.js';
+import { runAider, runClaudeCode, runOpenCode } from './cli-agents.js';
 import { detectModelProvider, getEnvFirst, type AgentProviderId } from './providers.js';
 import { BackgroundJobManager, killProcessGroup } from './jobs.js';
 import { normalizeUsageMetadata, type TokenUsageMetrics } from './usage.js';
@@ -2115,14 +2115,13 @@ export class AgentRunner {
     if (provider === 'opencode') {
       return runOpenCode(this.workspace, params);
     }
-    if (provider === 'gemini-cli') {
-      return runGeminiCli(this.workspace, params);
-    }
     if (provider === 'aider') {
       return runAider(this.workspace, params);
     }
     if (!params.apiKey) throw new Error('Gemini is not connected');
-    const normalizedModel = params.model.startsWith('gemini:') ? params.model.slice('gemini:'.length) : params.model;
+    const normalizedModel = params.model.startsWith('gemini-cli:')
+      ? params.model.slice('gemini-cli:'.length)
+      : (params.model.startsWith('gemini:') ? params.model.slice('gemini:'.length) : params.model);
 
     const systemInstruction = params.projectDirectory
       ? `${DEFAULT_SYSTEM_INSTRUCTION}\nActive project directory inside workspace: "${params.projectDirectory}". Focus file listing, reading, editing, and commands within this project directory unless asked otherwise.`

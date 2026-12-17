@@ -22,15 +22,14 @@ const PREFERRED_BY_PROVIDER: Record<AgentProviderId, string> = {
   codex: 'codex:gpt-6.3-astra',
   claude: 'claude:claude-sonnet-4-6',
   opencode: 'opencode:anthropic/claude-sonnet-4-5',
-  'gemini-cli': 'gemini-cli:gemini-2.5-pro',
   aider: 'aider:claude-sonnet-4-5'
 };
 
-# Restrict Gemini API & Codex GPT pickers to modern generations while allowing
-# all configured multi-agent CLI providers (Claude Code, OpenCode, Gemini CLI, Aider).
+# Restrict Gemini & Codex GPT pickers to modern generations while allowing
+# all configured multi-agent CLI providers (Claude Code, OpenCode, Aider).
 export func meetsModelMinimum(id: string) {
   const provider = detectProvider(id);
-  if (provider === 'claude' || provider === 'opencode' || provider === 'gemini-cli' || provider === 'aider') {
+  if (provider === 'claude' || provider === 'opencode' || provider === 'aider') {
     return true;
   }
   const version = /^(gemini|codex:gpt)-(\d+)(?:\.(\d+))?(?:[.-]|$)/i.exec(id);

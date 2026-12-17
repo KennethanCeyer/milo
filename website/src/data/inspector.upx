@@ -382,7 +382,6 @@ export const MCP_MODELS = [
     { id: "codex:gpt-6.3-astra", label: "codex:gpt-6.3-astra (Codex)", provider: "Codex" },
     { id: "claude:claude-sonnet-4-6", label: "claude:claude-sonnet-4-6 (Claude Code)", provider: "Claude Code" },
     { id: "opencode:anthropic/claude-sonnet-4-5", label: "opencode:anthropic/claude-sonnet-4-5 (OpenCode)", provider: "OpenCode" },
-    { id: "gemini-cli:gemini-2.5-pro", label: "gemini-cli:gemini-2.5-pro (Gemini CLI)", provider: "Gemini CLI" },
     { id: "aider:claude-sonnet-4-5", label: "aider:claude-sonnet-4-5 (Aider)", provider: "Aider" }
 ]
 
@@ -394,11 +393,11 @@ export const MCP_TOOLS_DATA = [
         category: "Queue & Execution",
         requiresUnlockKey: true,
         supportsModelOptions: true,
-        description: "Submit a new prompt to the persistent SQLite WAL queue for any supported provider (Claude Code, Codex, OpenCode, Gemini, Gemini CLI, or Aider). Unlocks the RAM vault via X-Client-Unlock-Key if currently locked.",
+        description: "Submit a new prompt to the persistent SQLite WAL queue for any supported provider (Claude Code, Codex, OpenCode, Gemini, or Aider). Unlocks the RAM vault via X-Client-Unlock-Key if currently locked.",
         params: [
             { name: "prompt", type: "string", required: true, desc: "Instruction or task prompt for the remote agent." },
             { name: "sessionId", type: "string", required: false, desc: "Optional session ID bound to a workspace project directory (shares last 8 completed turns)." },
-            { name: "model", type: "string", required: false, desc: "Provider-prefixed model ID (claude:..., codex:..., opencode:..., gemini-cli:..., aider:..., or Gemini ID)." },
+            { name: "model", type: "string", required: false, desc: "Provider-prefixed model ID (claude:..., codex:..., opencode:..., aider:..., or Gemini ID)." },
             { name: "effort", type: "string", required: false, desc: "Reasoning level supported by the selected model (auto, low, medium, high)." },
             { name: "liveSearch", type: "boolean", required: false, desc: "Opt request into live web search alongside workspace tools where supported." },
             { name: "thinkingBudget", type: "number", required: false, desc: "Optional numeric thinking token budget (0 disables thinking output)." }
@@ -409,7 +408,7 @@ export const MCP_TOOLS_DATA = [
         category: "Multi-Agent Runtime",
         requiresUnlockKey: false,
         supportsModelOptions: false,
-        description: "List all 6 supported coding agent providers (Claude Code, Codex, OpenCode, Gemini, Gemini CLI, Aider) with live installation and authentication readiness.",
+        description: "List all 5 supported coding agent providers (Claude Code, Codex, OpenCode, Gemini, Aider) with live installation and authentication readiness.",
         params: []
     },
     {
@@ -631,7 +630,6 @@ export func buildMcpPayloads(toolName, modelId, effortLevel, liveSearch) {
                 { id: "codex", name: "Codex", ready: true },
                 { id: "opencode", name: "OpenCode", ready: true },
                 { id: "gemini", name: "Gemini", ready: true },
-                { id: "gemini-cli", name: "Gemini CLI", ready: true },
                 { id: "aider", name: "Aider", ready: false }
             ]
         }

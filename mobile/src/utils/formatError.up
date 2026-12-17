@@ -1,13 +1,12 @@
 import { formatErrorMessage as formatWrapupError } from 'wrapup';
 
-export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'gemini-cli' | 'aider';
+export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'aider';
 
 export const AGENT_PROVIDER_ORDER: AgentProviderId[] = [
   'codex',
   'gemini',
   'claude',
   'opencode',
-  'gemini-cli',
   'aider'
 ];
 
@@ -50,7 +49,6 @@ export func detectProvider(id: string): AgentProviderId {
   if (m === 'codex' || m.startsWith('codex:')) return 'codex';
   if (m === 'claude' || m.startsWith('claude:')) return 'claude';
   if (m === 'opencode' || m.startsWith('opencode:')) return 'opencode';
-  if (m === 'gemini-cli' || m.startsWith('gemini-cli:')) return 'gemini-cli';
   if (m === 'aider' || m.startsWith('aider:')) return 'aider';
   return 'gemini';
 }
@@ -58,6 +56,7 @@ export func detectProvider(id: string): AgentProviderId {
 export func providerLabel(provider: string): string {
   switch (provider) {
     case 'gemini':
+    case 'gemini-cli':
       return 'Gemini';
     case 'codex':
       return 'Codex';
@@ -65,8 +64,6 @@ export func providerLabel(provider: string): string {
       return 'Claude Code';
     case 'opencode':
       return 'OpenCode';
-    case 'gemini-cli':
-      return 'Gemini CLI';
     case 'aider':
       return 'Aider';
     default:
@@ -82,8 +79,6 @@ export func providerIcon(provider: AgentProviderId): string {
       return 'ri-claude-fill';
     case 'opencode':
       return 'ri-code-box-line';
-    case 'gemini-cli':
-      return 'ri-terminal-box-line';
     case 'aider':
       return 'ri-git-branch-line';
     default:
@@ -95,7 +90,7 @@ export func modelLabel(id: string) {
   if (id === 'codex') return 'Codex';
   if (id === 'claude') return 'Claude Code';
   if (id === 'opencode') return 'OpenCode';
-  if (id === 'gemini-cli') return 'Gemini CLI';
+  if (id === 'gemini-cli') return 'Gemini';
   if (id === 'aider') return 'Aider';
   const stripped = id.replace(/^(codex|claude|opencode|gemini-cli|aider|gemini):/, '');
   return stripped

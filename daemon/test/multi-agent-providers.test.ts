@@ -18,13 +18,11 @@ import {
   formatOpenCodeModelLabel,
   listAiderModels,
   listClaudeModels,
-  listGeminiCliModels,
   listOpenCodeModels,
   parseAiderTokenLine,
   parseOpenCodeModelsOutput,
   runAider,
   runClaudeCode,
-  runGeminiCli,
   runOpenCode
 } from '../src/agent/cli-agents.js';
 import { ModelCatalog } from '../src/agent/catalog.js';
@@ -60,8 +58,8 @@ afterEach(() => {
 });
 
 describe('Agent provider registry and neutral helpers', () => {
-  it('detects, strips, validates, and labels models across all 6 providers', () => {
-    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'gemini', 'claude', 'opencode', 'gemini-cli', 'aider']);
+  it('detects, strips, validates, and labels models across all 5 providers', () => {
+    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'gemini', 'claude', 'opencode', 'aider']);
     expect(detectModelProvider('gemini-4-neon')).toBe('gemini');
     expect(detectModelProvider('gemini:gemini-4-neon')).toBe('gemini');
     expect(detectModelProvider('codex')).toBe('codex');
@@ -70,8 +68,8 @@ describe('Agent provider registry and neutral helpers', () => {
     expect(detectModelProvider('claude:claude-sonnet-4-6')).toBe('claude');
     expect(detectModelProvider('opencode')).toBe('opencode');
     expect(detectModelProvider('opencode:anthropic/claude-sonnet-4-5')).toBe('opencode');
-    expect(detectModelProvider('gemini-cli')).toBe('gemini-cli');
-    expect(detectModelProvider('gemini-cli:gemini-2.5-pro')).toBe('gemini-cli');
+    expect(detectModelProvider('gemini-cli')).toBe('gemini');
+    expect(detectModelProvider('gemini-cli:gemini-2.5-pro')).toBe('gemini');
     expect(detectModelProvider('aider')).toBe('aider');
     expect(detectModelProvider('aider:claude-sonnet-4-5')).toBe('aider');
 
@@ -140,7 +138,6 @@ describe('Agent provider registry and neutral helpers', () => {
     expect(readyList.find((p) => p.id === 'codex')?.statusDetail).toContain('install Codex CLI');
     expect(readyList.find((p) => p.id === 'claude')).toMatchObject({ available: true, authSource: 'api_key' });
     expect(readyList.find((p) => p.id === 'opencode')).toMatchObject({ available: true, authSource: 'api_key' });
-    expect(readyList.find((p) => p.id === 'gemini-cli')?.available).toBe(true);
     expect(readyList.find((p) => p.id === 'aider')?.available).toBe(true);
 
     vi.stubEnv('ANTHROPIC_API_KEY', '');
@@ -155,12 +152,11 @@ describe('Agent provider registry and neutral helpers', () => {
     expect(minimal.find((p) => p.id === 'codex')?.available).toBe(false);
     expect(minimal.find((p) => p.id === 'claude')?.available).toBe(false);
     expect(minimal.find((p) => p.id === 'opencode')).toMatchObject({ available: false, authSource: 'cli' });
-    expect(minimal.find((p) => p.id === 'gemini-cli')).toMatchObject({ available: false, authSource: 'oauth' });
     expect(minimal.find((p) => p.id === 'aider')?.available).toBe(false);
   });
 });
 
-describe('CLI agents execution: Claude Code, OpenCode, Gemini CLI, and Aider', () => {
+describe('CLI agents execution: Claude Code, OpenCode, and Aider', () => {
   it('runs Claude Code stream-json with thoughts, tools, file refs, usage, steering resume, and error mapping', async () => {
     const dir = mkTempDir();
     const ws = new WorkspaceManager(path.join(dir, 'ws'));
@@ -429,7 +425,7 @@ describe('CLI agents execution: Claude Code, OpenCode, Gemini CLI, and Aider', (
     await expect(runOpenCode(ws, { prompt: 'x', model: 'opencode', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/not installed/i);
   });
 
-  it('runs Gemini CLI and Aider including token parsing, steering, and error paths', async () => {
+  it('runs Aider including token parsing, steering, and error paths', async () => {
     const dir = mkTempDir();
     const ws = new WorkspaceManager(path.join(dir, 'ws'));
 
@@ -437,29 +433,6 @@ describe('CLI agents execution: Claude Code, OpenCode, Gemini CLI, and Aider', (
     expect(parseAiderTokenLine('Tokens: 1.2m sent, 500k received.')).toMatchObject({ inputTokens: 1200000, outputTokens: 500000 });
     expect(parseAiderTokenLine('Tokens: 0 sent, 0 received.')).toBeNull();
     expect(parseAiderTokenLine('regular text')).toBeNull();
-
-    const fakeGeminiCli = mkExecScript(
-      dir,
-      'fake-gemini-cli',
-      `
-      const args = process.argv.slice(2);
-      const pIdx = args.indexOf('-p');
-      const prompt = pIdx >= 0 ? args[pIdx + 1] : '';
-      if (prompt.includes('__G_ERR__')) {
-        console.log(JSON.stringify({ type: 'error', message: '429 quota exceeded' }));
-        process.exit(1);
-      }
-      if (prompt.includes('__G_EMPTY__')) {
-        process.exit(0);
-      }
-      console.log(JSON.stringify({ type: 'thought', content: 'Planning...' }));
-      console.log(JSON.stringify({ type: 'tool_use', tool_name: 'read_file', parameters: { path: 'a.ts' } }));
-      console.log(JSON.stringify({ type: 'tool_result', tool_id: 'read_file', status: 'ok' }));
-      console.log(JSON.stringify({ type: 'message', role: 'assistant', content: 'Updated [a.ts](workspace://a.ts).' }));
-      console.log('Raw trailing line');
-      console.log(JSON.stringify({ type: 'result', usage: { input_tokens: 90, output_tokens: 30 } }));
-      `
-    );
 
     const fakeAider = mkExecScript(
       dir,
@@ -480,33 +453,8 @@ describe('CLI agents execution: Claude Code, OpenCode, Gemini CLI, and Aider', (
       `
     );
 
-    vi.stubEnv('MILO_GEMINI_CLI_BIN', fakeGeminiCli);
     vi.stubEnv('MILO_AIDER_BIN', fakeAider);
-    expect((await listGeminiCliModels()).length).toBeGreaterThan(0);
     expect((await listAiderModels()).length).toBeGreaterThan(0);
-
-    let gCalls = 0;
-    let gUsage = 0;
-    const gRefs: string[] = [];
-    await runGeminiCli(ws, {
-      prompt: 'Check a.ts',
-      model: 'gemini-cli:gemini-2.5-pro',
-      apiKey: 'AIzaSyFakeKey1234',
-      thinkingBudget: 2048,
-      signal: new AbortController().signal,
-      callbacks: {
-        onThoughtDelta: () => {},
-        onContentDelta: () => {},
-        onToolCall: () => {},
-        onToolResult: () => {},
-        onFileRef: (f) => gRefs.push(f),
-        onUsage: (u) => { gUsage = u.totalTokens; },
-        consumePendingSteerings: () => (++gCalls === 2 ? ['Double check'] : []),
-        onSteeringApplied: () => {}
-      }
-    });
-    expect(gUsage).toBe(120);
-    expect(gRefs).toContain('a.ts');
 
     let aCalls = 0;
     let aUsage = 0;
@@ -540,17 +488,11 @@ describe('CLI agents execution: Claude Code, OpenCode, Gemini CLI, and Aider', (
       onSteeringApplied: () => {}
     });
 
-    await expect(runGeminiCli(ws, { prompt: '__G_ERR__', model: 'gemini-cli', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/quota/i);
-    await expect(runGeminiCli(ws, { prompt: '__G_EMPTY__', model: 'gemini-cli', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/returned no response/i);
-
     await expect(runAider(ws, { prompt: '__A_ERR__', model: 'aider', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/authentication failed/i);
     await expect(runAider(ws, { prompt: '__A_EMPTY__', model: 'aider', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/returned no response/i);
 
-    vi.stubEnv('MILO_GEMINI_CLI_BIN', path.join(dir, 'no-gemini'));
     vi.stubEnv('MILO_AIDER_BIN', path.join(dir, 'no-aider'));
-    expect(await listGeminiCliModels()).toEqual([]);
     expect(await listAiderModels()).toEqual([]);
-    await expect(runGeminiCli(ws, { prompt: 'x', model: 'gemini-cli', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/not installed/i);
     await expect(runAider(ws, { prompt: 'x', model: 'aider', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/not installed/i);
   });
 });
@@ -642,9 +584,8 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
     expect(discovered.models.some((m) => m.provider === 'gemini')).toBe(true);
     expect(discovered.models.some((m) => m.provider === 'claude')).toBe(true);
     expect(discovered.models.some((m) => m.provider === 'opencode')).toBe(true);
-    expect(discovered.models.some((m) => m.provider === 'gemini-cli')).toBe(true);
     expect(discovered.models.some((m) => m.provider === 'aider')).toBe(true);
-    expect(discovered.providers).toHaveLength(6);
+    expect(discovered.providers).toHaveLength(5);
     fetchSpy.mockRestore();
 
     const server = new DaemonServer({
@@ -679,24 +620,21 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
       expect(mcpRes.status).toBe(200);
       const mcpJson = (await mcpRes.json()) as { result: { content: Array<{ text: string }> } };
       const parsedMcp = JSON.parse(mcpJson.result.content[0].text) as { providers: Array<{ id: string }> };
-      expect(parsedMcp.providers).toHaveLength(6);
+      expect(parsedMcp.providers).toHaveLength(5);
 
-      // Enqueue and execute real tasks across Claude Code, OpenCode, Gemini CLI, and Aider!
+      // Enqueue and execute real tasks across Claude Code, OpenCode, and Aider!
       runtime.unlock(fp, clientUnlockKeys.pc);
       const s1 = db.createSession({ projectId: null, title: 'Claude Session' });
       const s2 = db.createSession({ projectId: null, title: 'OpenCode Session' });
-      const s3 = db.createSession({ projectId: null, title: 'Gemini CLI Session' });
       const s4 = db.createSession({ projectId: null, title: 'Aider Session' });
 
       const t1 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s1.id, model: 'claude:claude-sonnet-4-6' });
       const t2 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s2.id, model: 'opencode:anthropic/claude-sonnet-4-5' });
-      const t3 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s3.id, model: 'gemini-cli:gemini-2.5-pro' });
       const t4 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s4.id, model: 'aider:claude-sonnet-4-5' });
 
       await queue.waitForIdle();
       expect(db.getTask(t1.id)?.status).toBe('completed');
       expect(db.getTask(t2.id)?.status).toBe('completed');
-      expect(db.getTask(t3.id)?.status).toBe('completed');
       expect(db.getTask(t4.id)?.status).toBe('completed');
       expect(db.listTokenUsage({ limit: 20 }).some((u) => u.provider === 'claude')).toBe(true);
 
