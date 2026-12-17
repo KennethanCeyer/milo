@@ -1203,6 +1203,10 @@ export func App({ apiClient }: AppProps) {
   const handleViewportScroll = () => {
     const el = viewportRef.current;
     if (!el || isTransitioningRouteRef.current || restoringScrollRef.current) return;
+    const pending = pendingRestoreRef.current;
+    if (pending && Math.abs(el.scrollTop - pending.targetTop) > 1.0) {
+      cancelPendingScrollRestore();
+    }
     if (inSessionView) {
       followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop < 56.0;
       setShowJump(!followLatest.current);
