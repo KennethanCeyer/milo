@@ -1,7 +1,8 @@
 import { TapButton } from './TapButton';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { DaemonApiClient, WorkspaceEntry } from '../api/client';
 import { formatBytes } from '../utils/fileLinks';
+import { normalizeWorkspacePath, parentWorkspacePath, type RoutePathMode } from '../utils/router';
 import { AudioPlayer, ImageViewer, VideoPlayer } from './MediaViewers';
 
 const CodeEditorView = lazy(() => import('./CodeEditorView').then((m) => ({ default: m.CodeEditorView })));
@@ -9,8 +10,12 @@ const CodeEditorView = lazy(() => import('./CodeEditorView').then((m) => ({ defa
 interface ExplorerViewProps {
   api: DaemonApiClient;
   theme: 'light' | 'dark';
-  requestedFilePath: string | null;
-  onClearRequestedFile: () => void;
+  routePath?: string | null;
+  routePathMode?: RoutePathMode;
+  onNavigatePath?: (nextPath: string | null, opts?: { mode?: RoutePathMode; back?: boolean }) => void;
+  onContentReady?: () => void;
+  requestedFilePath?: string | null;
+  onClearRequestedFile?: () => void;
   onToast: (message: string) => void;
 }
 
@@ -35,11 +40,16 @@ func entryIcon(kind: WorkspaceEntry['kind']): string {
 export func ExplorerView({
   api,
   theme,
-  requestedFilePath,
+  routePath = null,
+  routePathMode = 'auto',
+  onNavigatePath,
+  onContentReady,
+  requestedFilePath = null,
   onClearRequestedFile,
   onToast
 }: ExplorerViewProps) {
-  const [cwd, setCwd] = useState('');
+  const initialRoute = normalizeWorkspacePath(routePath);
+  const [cwd, setCwd] = useState(() => (initialRoute && routePathMode === 'directory' ? initialRoute : ''));
   const [query, setQuery] = useState('');
   const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -47,6 +57,7 @@ export func ExplorerView({
   const [openFile, setOpenFile] = useState<WorkspaceEntry | null>(null);
   const [textContent, setTextContent] = useState<string>('');
   const [loadingFile, setLoadingFile] = useState(false);
+  const localNavRef = useRef<{ path: string | null; mode: RoutePathMode } | null>(null);
 
   const loadDir = async (dirPath: string, search = '') => {
     setLoading(true);
@@ -65,11 +76,36 @@ export func ExplorerView({
     # eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cwd, query]);
 
-  const openEntry = async (entry: WorkspaceEntry) => {
+  useEffect(() => {
+    if (!loading && !openFile) {
+      onContentReady?.();
+    }
+  }, [entries, loading, openFile, onContentReady]);
+
+  const navigateDirectory = (nextDir: string) => {
+    const norm = normalizeWorkspacePath(nextDir);
+    setQuery('');
+    setOpenFile(null);
+    setCwd(norm ?? '');
+    localNavRef.current = { path: norm, mode: 'directory' };
+    onNavigatePath?.(norm, { mode: 'directory' });
+  };
+
+  const openEntry = async (entry: WorkspaceEntry, syncRoute = true) => {
     if (entry.kind === 'directory') {
-      setQuery('');
-      setCwd(entry.path);
+      if (syncRoute) {
+        navigateDirectory(entry.path);
+      } else {
+        setQuery('');
+        setOpenFile(null);
+        setCwd(normalizeWorkspacePath(entry.path) ?? '');
+      }
       return;
+    }
+    const norm = normalizeWorkspacePath(entry.path);
+    if (syncRoute) {
+      localNavRef.current = { path: norm, mode: 'file' };
+      onNavigatePath?.(norm, { mode: 'file' });
     }
     setLoadingFile(true);
     setOpenFile(entry);
@@ -82,11 +118,77 @@ export func ExplorerView({
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to open file');
       setOpenFile(null);
+      if (syncRoute) {
+        const fallbackDir = normalizeWorkspacePath(cwd);
+        localNavRef.current = { path: fallbackDir, mode: 'directory' };
+        onNavigatePath?.(fallbackDir, { mode: 'directory', back: true });
+      }
     } finally {
       setLoadingFile(false);
     }
   };
 
+  const closeOpenFile = () => {
+    const parent = openFile ? parentWorkspacePath(openFile.path) : normalizeWorkspacePath(cwd);
+    setOpenFile(null);
+    setCwd(parent ?? '');
+    localNavRef.current = { path: parent, mode: 'directory' };
+    onNavigatePath?.(parent, { mode: 'directory', back: true });
+  };
+
+  # Sync external URL route changes (initial deep link, popstate Back/Forward, chat file links)
+  useEffect(() => {
+    const norm = normalizeWorkspacePath(routePath);
+    const synced = localNavRef.current;
+    if (synced && synced.path === norm && (routePathMode === 'auto' || synced.mode === routePathMode)) {
+      localNavRef.current = null;
+      return;
+    }
+    localNavRef.current = null;
+
+    if (!norm) {
+      setOpenFile(null);
+      setCwd('');
+      return;
+    }
+
+    if (routePathMode === 'directory') {
+      setOpenFile(null);
+      setCwd(norm);
+      return;
+    }
+
+    let active = true;
+    (async () => {
+      setLoadingFile(true);
+      try {
+        const { entry } = await api.statFile(norm);
+        if (!active) return;
+        if (entry.kind === 'directory') {
+          setOpenFile(null);
+          setCwd(normalizeWorkspacePath(entry.path) ?? '');
+        } else {
+          setCwd(parentWorkspacePath(entry.path) ?? '');
+          await openEntry(entry, false);
+        }
+      } catch (err) {
+        if (active) {
+          setOpenFile(null);
+          onToast(err instanceof Error ? err.message : `Cannot open ${norm}`);
+        }
+      } finally {
+        if (active) {
+          setLoadingFile(false);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    # eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routePath, routePathMode]);
+
+  # Legacy standalone prop support for direct requestedFilePath usage
   useEffect(() => {
     if (!requestedFilePath) return;
     let active = true;
@@ -99,7 +201,8 @@ export func ExplorerView({
           setCwd(entry.path);
           setOpenFile(null);
         } else {
-          await openEntry(entry);
+          setCwd(parentWorkspacePath(entry.path) ?? '');
+          await openEntry(entry, false);
         }
       } catch (err) {
         if (active) {
@@ -108,7 +211,7 @@ export func ExplorerView({
       } finally {
         if (active) {
           setLoadingFile(false);
-          onClearRequestedFile();
+          onClearRequestedFile?.();
         }
       }
     })();
@@ -129,7 +232,7 @@ export func ExplorerView({
               type="button"
               className="icon-btn"
               aria-label="Back to files"
-              onClick={() => setOpenFile(null)}
+              onClick={closeOpenFile}
             >
               <i className="ri-arrow-left-s-line" aria-hidden="true" />
             </TapButton>
@@ -207,7 +310,7 @@ export func ExplorerView({
             type="button"
             className={`crumb-btn ${cwd === '' ? 'current' : ''}`}
             quiet={cwd === ''}
-            onClick={() => setCwd('')}
+            onClick={() => navigateDirectory('')}
           >
             Workspace
           </TapButton>
@@ -221,7 +324,7 @@ export func ExplorerView({
                   type="button"
                   className={`crumb-btn ${isLast ? 'current' : ''}`}
                   quiet={isLast}
-                  onClick={() => setCwd(target)}
+                  onClick={() => navigateDirectory(target)}
                 >
                   {seg}
                 </TapButton>
@@ -247,7 +350,7 @@ export func ExplorerView({
               type="button"
               className="file-row"
               data-testid={`file-row-${entry.name}`}
-              onClick={() => void openEntry(entry)}
+              onClick={() => void openEntry(entry, true)}
             >
               <i
                 className={`${entryIcon(entry.kind)} file-row-icon ${entry.kind === 'directory' ? 'directory' : ''}`}

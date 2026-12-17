@@ -122,6 +122,18 @@ func driveMiloE2eClient(port: int, cancelHandle: int, secret: str, etagClientFp:
         .assertOk()
         .assertBodyContains("MILO_SPA_SHELL")
 
+    cli.get("/sessions/ses_1/files")
+        .assertOk()
+        .assertBodyContains("MILO_SPA_SHELL")
+
+    cli.get("/sessions/ses_1/files/repos/milo/README.md")
+        .assertOk()
+        .assertBodyContains("MILO_SPA_SHELL")
+
+    cli.get("/files/src/App.upx")
+        .assertOk()
+        .assertBodyContains("MILO_SPA_SHELL")
+
     # 405 Method Not Allowed and 404 Not Found on API routes
     cli.delete("/api/status").assertStatus(405)
     cli.get("/api/does-not-exist").assertStatus(404)

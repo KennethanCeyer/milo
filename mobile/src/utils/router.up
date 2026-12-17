@@ -1,0 +1,168 @@
+export type AppTab = 'sessions' | 'files';
+
+export type RoutePathMode = 'auto' | 'directory' | 'file';
+
+export interface AppRoute {
+  tab: AppTab;
+  sessionId: string | null;
+  filePath: string | null;
+}
+
+const SESSION_ID_RE = /^ses_[a-z0-9_-]+$/i;
+const LEGACY_SESSION_HASH_RE = /^#session=(ses_[a-z0-9_-]+)$/i;
+
+func safeDecodeSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+export func normalizeWorkspacePath(raw?: string | null): string | null {
+  if (!raw) return null;
+  const parts = raw.replace(/\\/g, '/').split('/');
+  const clean: string[] = [];
+  for (const part of parts) {
+    const seg = part.trim();
+    if (!seg || seg === '.' || seg === '..') continue;
+    clean.push(seg);
+  }
+  return clean.length > 0 ? clean.join('/') : null;
+}
+
+export func parentWorkspacePath(relPath?: string | null): string | null {
+  const norm = normalizeWorkspacePath(relPath);
+  if (!norm) return null;
+  const idx = norm.lastIndexOf('/');
+  if (idx <= 0) return null;
+  return norm.slice(0, idx);
+}
+
+func encodeWorkspaceSegments(relPath: string | null): string {
+  if (!relPath) return '';
+  return relPath
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+func decodeWorkspaceSegments(rawRest: string): string | null {
+  if (!rawRest) return null;
+  const parts = rawRest.split('/');
+  const clean: string[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    const decoded = safeDecodeSegment(part).trim();
+    if (!decoded || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+      continue;
+    }
+    clean.push(decoded);
+  }
+  return clean.length > 0 ? clean.join('/') : null;
+}
+
+export func isValidSessionId(candidate?: string | null): boolean {
+  return typeof candidate === 'string' && SESSION_ID_RE.test(candidate);
+}
+
+export func parseAppRoute(loc: { pathname: string; search?: string; hash?: string }): AppRoute {
+  const pathname = (loc.pathname || '/').replace(/\/+$/, '') || '/';
+  const hash = loc.hash ?? '';
+
+  # Legacy push/bookmark hash: /#session=ses_xxx
+  const hashMatch = LEGACY_SESSION_HASH_RE.exec(hash);
+  if (hashMatch && (pathname === '/' || pathname === '/sessions')) {
+    return {
+      tab: 'sessions',
+      sessionId: hashMatch[1],
+      filePath: null
+    };
+  }
+
+  # Enrollment route stays on default home view while PasskeyAuthGate handles #code=...
+  if (pathname === '/enroll') {
+    return { tab: 'sessions', sessionId: null, filePath: null };
+  }
+
+  # /sessions/:sessionId/files(/<path>)
+  const sessionFilesMatch = /^\/sessions\/([^/]+)\/files(?:\/(.*))?$/i.exec(pathname);
+  if (sessionFilesMatch) {
+    const sid = safeDecodeSegment(sessionFilesMatch[1]);
+    if (isValidSessionId(sid)) {
+      return {
+        tab: 'files',
+        sessionId: sid,
+        filePath: decodeWorkspaceSegments(sessionFilesMatch[2] ?? '')
+      };
+    }
+  }
+
+  # /sessions/:sessionId
+  const sessionMatch = /^\/sessions\/([^/]+)$/i.exec(pathname);
+  if (sessionMatch) {
+    const sid = safeDecodeSegment(sessionMatch[1]);
+    if (isValidSessionId(sid)) {
+      return {
+        tab: 'sessions',
+        sessionId: sid,
+        filePath: null
+      };
+    }
+  }
+
+  # /files(/<path>)
+  const filesMatch = /^\/files(?:\/(.*))?$/i.exec(pathname);
+  if (filesMatch) {
+    return {
+      tab: 'files',
+      sessionId: null,
+      filePath: decodeWorkspaceSegments(filesMatch[1] ?? '')
+    };
+  }
+
+  return { tab: 'sessions', sessionId: null, filePath: null };
+}
+
+export func formatAppRoute(route: AppRoute): string {
+  const normPath = normalizeWorkspacePath(route.filePath);
+  if (route.tab === 'files') {
+    if (route.sessionId && isValidSessionId(route.sessionId)) {
+      const base = `/sessions/${encodeURIComponent(route.sessionId)}/files`;
+      return normPath ? `${base}/${encodeWorkspaceSegments(normPath)}` : base;
+    }
+    return normPath ? `/files/${encodeWorkspaceSegments(normPath)}` : '/files';
+  }
+  if (route.sessionId && isValidSessionId(route.sessionId)) {
+    return `/sessions/${encodeURIComponent(route.sessionId)}`;
+  }
+  return '/';
+}
+
+export func routesEqual(a: AppRoute, b: AppRoute): boolean {
+  return (
+    a.tab === b.tab &&
+    a.sessionId === b.sessionId &&
+    normalizeWorkspacePath(a.filePath) === normalizeWorkspacePath(b.filePath)
+  );
+}
+
+export func routeScrollKey(route: AppRoute): string {
+  return formatAppRoute(route);
+}
+
+export func buildDocumentTitle(route: AppRoute, sessionTitle?: string | null): string {
+  if (route.tab === 'files') {
+    const normPath = normalizeWorkspacePath(route.filePath);
+    const leaf = normPath ? normPath.split('/').pop() ?? normPath : null;
+    if (leaf && sessionTitle) return `${leaf} · ${sessionTitle} · Milo`;
+    if (leaf) return `${leaf} · Files · Milo`;
+    if (sessionTitle) return `Files · ${sessionTitle} · Milo`;
+    return 'Files · Milo';
+  }
+  if (route.sessionId) {
+    return sessionTitle ? `${sessionTitle} · Milo` : 'Session · Milo';
+  }
+  return 'Milo';
+}

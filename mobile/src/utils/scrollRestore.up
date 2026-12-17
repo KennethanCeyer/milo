@@ -1,0 +1,103 @@
+export interface ScrollSnapshot {
+  scrollTop: number;
+  followLatest?: boolean;
+  savedAt: number;
+}
+
+const STORAGE_KEY = 'milo_scroll_positions_v1';
+const MAX_ENTRIES = 100;
+
+export class ScrollPositionStore {
+  private entries = new Map<string, ScrollSnapshot>();
+  private persist: boolean;
+
+  constructor(persist = true) {
+    this.persist = persist;
+    if (persist) {
+      this.hydrate();
+    }
+  }
+
+  private hydrate(): void {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed) {
+        if (
+          Array.isArray(item) &&
+          typeof item[0] === 'string' &&
+          item[1] &&
+          typeof item[1] === 'object' &&
+          typeof item[1].scrollTop === 'number' &&
+          Number.isFinite(item[1].scrollTop)
+        ) {
+          this.entries.set(item[0], {
+            scrollTop: Math.max(0, item[1].scrollTop),
+            followLatest: typeof item[1].followLatest === 'boolean' ? item[1].followLatest : undefined,
+            savedAt: typeof item[1].savedAt === 'number' ? item[1].savedAt : Date.now()
+          });
+        }
+      }
+    } catch {
+      # Ignore storage access or malformed data
+    }
+  }
+
+  private flush(): void {
+    if (!this.persist) return;
+    try {
+      const serialized = JSON.stringify(Array.from(this.entries.entries()));
+      sessionStorage.setItem(STORAGE_KEY, serialized);
+    } catch {
+      # Ignore storage quota or private browsing errors
+    }
+  }
+
+  save(key: string, scrollTop: number, followLatest?: boolean): void {
+    if (!key || !Number.isFinite(scrollTop)) return;
+    const clamped = Math.max(0, Math.round(scrollTop));
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    }
+    this.entries.set(key, {
+      scrollTop: clamped,
+      followLatest,
+      savedAt: Date.now()
+    });
+    while (this.entries.size > MAX_ENTRIES) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+    this.flush();
+  }
+
+  get(key: string): ScrollSnapshot | null {
+    if (!key) return null;
+    return this.entries.get(key) ?? null;
+  }
+
+  delete(key: string): void {
+    if (!key) return;
+    if (this.entries.delete(key)) {
+      this.flush();
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+    if (this.persist) {
+      try {
+        sessionStorage.removeItem(STORAGE_KEY);
+      } catch {
+        # Ignore storage errors
+      }
+    }
+  }
+
+  size(): number {
+    return this.entries.size;
+  }
+}

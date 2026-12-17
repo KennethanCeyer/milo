@@ -58,12 +58,19 @@ self.addEventListener('notificationclick', event => {
     const id = event.notification.data?.sessionId;
     const sessionId = typeof id === 'string' && /^ses_[a-z0-9_-]+$/i.test(id) ? id : null;
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const app = windows.find(c => new URL(c.url).pathname === '/');
+    const app = windows.find(c => {
+      try {
+        const u = new URL(c.url);
+        return u.origin === self.location.origin && !u.pathname.startsWith('/api/');
+      } catch {
+        return false;
+      }
+    });
     if (app) {
       await app.focus();
       app.postMessage({ type: 'milo-open', sessionId });
     } else {
-      await self.clients.openWindow(sessionId ? '/#session=' + encodeURIComponent(sessionId) : '/');
+      await self.clients.openWindow(sessionId ? '/sessions/' + encodeURIComponent(sessionId) : '/');
     }
   })());
 });

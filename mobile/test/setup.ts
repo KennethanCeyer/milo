@@ -4,6 +4,12 @@ import { afterEach } from 'vitest';
 
 afterEach(() => {
   cleanup();
+  try {
+    window.history.replaceState(null, '', '/');
+    sessionStorage.clear();
+  } catch {
+    // ignore
+  }
 });
 
 // Mock scrollIntoView and matchMedia for JSDOM

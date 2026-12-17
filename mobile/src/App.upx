@@ -38,6 +38,20 @@ import { UsageSheet } from './components/UsageSheet';
 import { detectProvider, effortLabel, isCodex, modelLabel, formatErrorMessage } from './utils/formatError';
 import { nativeNotifyCompletion, nativeSetTheme, nativeSyncTasks } from './utils/nativeBridge';
 import { buildClientNotificationSummary } from './utils/notificationSummary';
+import {
+  buildDocumentTitle,
+  formatAppRoute,
+  isValidSessionId,
+  normalizeWorkspacePath,
+  parentWorkspacePath,
+  parseAppRoute,
+  routesEqual,
+  routeScrollKey,
+  type AppRoute,
+  type AppTab,
+  type RoutePathMode
+} from './utils/router';
+import { ScrollPositionStore } from './utils/scrollRestore';
 import { useModels } from './useModels';
 
 const STATUS_RANK: Record<TaskStatus, number> = {
@@ -48,13 +62,48 @@ const STATUS_RANK: Record<TaskStatus, number> = {
   cancelled: 2
 };
 
-type TabKey = 'sessions' | 'files';
+type NavAction = 'init' | 'push' | 'replace' | 'pop';
+
+interface RouteState {
+  route: AppRoute;
+  pathMode: RoutePathMode;
+  navAction: NavAction;
+  entryKey: string;
+  navSeq: number;
+}
+
+interface HistoryStackEntry {
+  idx: number;
+  key: string;
+  url: string;
+  route: AppRoute;
+  pathMode: RoutePathMode;
+}
+
+interface QueuedHistoryMutation {
+  kind: 'push' | 'replace';
+  state: Record<string, unknown>;
+  url: string;
+}
+
+interface InFlightPop {
+  targetIdx: number;
+  queuedAfter: QueuedHistoryMutation[];
+}
+
+interface PendingScrollRestore {
+  targetTop: number;
+  routeKey: string;
+  followLatest?: boolean;
+  expiresAt: number;
+}
 
 interface AppProps {
   apiClient?: DaemonApiClient;
 }
 
 const THEME_STORAGE_KEY = 'milo_theme_pref_v1';
+const HOME_ROUTE: AppRoute = { tab: 'sessions', sessionId: null, filePath: null };
 
 func applyOptimisticReorder(tasks: TaskRecord[], orderedIds: string[]): TaskRecord[] {
   const queued = tasks
@@ -98,6 +147,14 @@ func resolveTheme(pref: ThemePreference): 'light' | 'dark' {
   return 'dark';
 }
 
+func makeHistorySessionId(): string {
+  return `nav_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+func makeEntryKey(sessionTag: string, idx: int, url: string): string {
+  return `${sessionTag}:${idx}:${url}`;
+}
+
 export func App({ apiClient }: AppProps) {
   const api = useMemo(() => {
     if (apiClient) return apiClient;
@@ -105,7 +162,47 @@ export func App({ apiClient }: AppProps) {
     return new DaemonApiClient();
   }, [apiClient]);
 
-  const [tab, setTab] = useState<TabKey>('sessions');
+  const historySessionIdRef = useRef<string>(makeHistorySessionId());
+  const navSeqRef = useRef<number>(0);
+  const initialRoute = useMemo(() => parseAppRoute(window.location), []);
+  const initialUrl = useMemo(() => formatAppRoute(initialRoute), [initialRoute]);
+  const initialEntryKey = useMemo(
+    () => makeEntryKey(historySessionIdRef.current, 0, initialUrl),
+    [initialUrl]
+  );
+
+  const [routeState, setRouteState] = useState<RouteState>(() => ({
+    route: initialRoute,
+    pathMode: 'auto',
+    navAction: 'init',
+    entryKey: initialEntryKey,
+    navSeq: 0
+  }));
+  const routeStateRef = useRef<RouteState>(routeState);
+  routeStateRef.current = routeState;
+
+  const historyStackRef = useRef<HistoryStackEntry[]>([
+    {
+      idx: 0,
+      key: initialEntryKey,
+      url: initialUrl,
+      route: initialRoute,
+      pathMode: 'auto'
+    }
+  ]);
+  const currentIdxRef = useRef<number>(0);
+  const inFlightPopRef = useRef<InFlightPop | null>(null);
+  const scrollStoreRef = useRef<ScrollPositionStore>(new ScrollPositionStore(true));
+  const isTransitioningRouteRef = useRef<boolean>(false);
+  const restoringScrollRef = useRef<boolean>(false);
+  const pendingRestoreRef = useRef<PendingScrollRestore | null>(null);
+  const restoreRafRef = useRef<number | null>(null);
+
+  const tab: AppTab = routeState.route.tab;
+  const activeSessionId = routeState.route.sessionId;
+  const routeFilePath = routeState.route.filePath;
+  const routePathMode = routeState.pathMode;
+
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system';
@@ -122,8 +219,7 @@ export func App({ apiClient }: AppProps) {
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
-    /^#session=(ses_[a-z0-9_-]+)$/i.exec(window.location.hash)?.[1] ?? null);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
 
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [outbox, setOutbox] = useState<OutboxItem[]>(() => loadOutbox());
@@ -168,13 +264,250 @@ export func App({ apiClient }: AppProps) {
   const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionProjectId, setNewSessionProjectId] = useState<string | null>(null);
-  const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const viewportRef = useRef<HTMLElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const followLatest = useRef(true);
   const sendingRef = useRef(false);
+
+  const cancelPendingScrollRestore = useCallback(() => {
+    pendingRestoreRef.current = null;
+    if (restoreRafRef.current !== null) {
+      window.cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = null;
+    }
+  }, []);
+
+  const applyScrollTopSafe = useCallback((top: number) => {
+    const el = viewportRef.current;
+    if (!el) return;
+    restoringScrollRef.current = true;
+    el.scrollTop = Math.max(0, top);
+    restoringScrollRef.current = false;
+  }, []);
+
+  const saveCurrentScroll = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const cur = routeStateRef.current;
+    const isSession = cur.route.tab === 'sessions' && cur.route.sessionId !== null;
+    const top = el.scrollTop;
+    const follow = isSession ? followLatest.current : undefined;
+    scrollStoreRef.current.save(cur.entryKey, top, follow);
+    scrollStoreRef.current.save(routeScrollKey(cur.route), top, follow);
+  }, []);
+
+  const navigate = useCallback(
+    (
+      nextRoute: AppRoute,
+      opts?: { replace?: boolean; pathMode?: RoutePathMode; forcePopRestore?: boolean }
+    ) => {
+      const normRoute: AppRoute = {
+        tab: nextRoute.tab,
+        sessionId: nextRoute.sessionId && isValidSessionId(nextRoute.sessionId) ? nextRoute.sessionId : null,
+        filePath: nextRoute.tab === 'files' ? normalizeWorkspacePath(nextRoute.filePath) : null
+      };
+      const nextMode = (opts?.pathMode ?? 'auto') as RoutePathMode;
+      const nextUrl = formatAppRoute(normRoute);
+      const cur = routeStateRef.current;
+
+      if (routesEqual(cur.route, normRoute) && !opts?.replace) {
+        if (cur.pathMode !== nextMode) {
+          setRouteState((prev) => ({ ...prev, pathMode: nextMode }));
+        }
+        return;
+      }
+
+      saveCurrentScroll();
+      cancelPendingScrollRestore();
+      isTransitioningRouteRef.current = true;
+
+      if (opts?.replace) {
+        const idx = currentIdxRef.current;
+        const nextKey = makeEntryKey(historySessionIdRef.current, idx, nextUrl);
+        const stateObj: Record<string, unknown> = {
+          miloSession: historySessionIdRef.current,
+          miloIdx: idx,
+          miloKey: nextKey
+        };
+        historyStackRef.current[idx] = {
+          idx,
+          key: nextKey,
+          url: nextUrl,
+          route: normRoute,
+          pathMode: nextMode
+        };
+        if (inFlightPopRef.current) {
+          inFlightPopRef.current.queuedAfter.push({ kind: 'replace', state: stateObj, url: nextUrl });
+        } else {
+          try {
+            window.history.replaceState(stateObj, '', nextUrl);
+          } catch {
+            # Ignore in restricted history environments
+          }
+        }
+        const nextState: RouteState = {
+          route: normRoute,
+          pathMode: nextMode,
+          navAction: opts?.forcePopRestore ? 'pop' : 'replace',
+          entryKey: nextKey,
+          navSeq: ++navSeqRef.current
+        };
+        routeStateRef.current = nextState;
+        setRouteState(nextState);
+        return;
+      }
+
+      const nextIdx = currentIdxRef.current + 1;
+      const nextKey = makeEntryKey(historySessionIdRef.current, nextIdx, nextUrl);
+      const stateObj: Record<string, unknown> = {
+        miloSession: historySessionIdRef.current,
+        miloIdx: nextIdx,
+        miloKey: nextKey
+      };
+      historyStackRef.current = historyStackRef.current.slice(0, currentIdxRef.current + 1);
+      historyStackRef.current.push({
+        idx: nextIdx,
+        key: nextKey,
+        url: nextUrl,
+        route: normRoute,
+        pathMode: nextMode
+      });
+      currentIdxRef.current = nextIdx;
+
+      if (inFlightPopRef.current) {
+        inFlightPopRef.current.queuedAfter.push({ kind: 'push', state: stateObj, url: nextUrl });
+      } else {
+        try {
+          window.history.pushState(stateObj, '', nextUrl);
+        } catch {
+          # Ignore in restricted history environments
+        }
+      }
+      const nextState: RouteState = {
+        route: normRoute,
+        pathMode: nextMode,
+        navAction: opts?.forcePopRestore ? 'pop' : 'push',
+        entryKey: nextKey,
+        navSeq: ++navSeqRef.current
+      };
+      routeStateRef.current = nextState;
+      setRouteState(nextState);
+    },
+    [cancelPendingScrollRestore, saveCurrentScroll]
+  );
+
+  const goBackTo = useCallback(
+    (
+      fallbackRoute: AppRoute,
+      matcher?: (candidate: AppRoute) => boolean,
+      fallbackMode: RoutePathMode = 'auto'
+    ) => {
+      if (!inFlightPopRef.current) {
+        for (let i = currentIdxRef.current - 1; i >= 0; i -= 1) {
+          const entry = historyStackRef.current[i];
+          if (!entry) continue;
+          const matched = matcher ? matcher(entry.route) : routesEqual(entry.route, fallbackRoute);
+          if (matched) {
+            saveCurrentScroll();
+            cancelPendingScrollRestore();
+            isTransitioningRouteRef.current = true;
+            const delta = i - currentIdxRef.current;
+            currentIdxRef.current = i;
+            inFlightPopRef.current = { targetIdx: i, queuedAfter: [] };
+            const nextState: RouteState = {
+              route: entry.route,
+              pathMode: entry.pathMode,
+              navAction: 'pop',
+              entryKey: entry.key,
+              navSeq: ++navSeqRef.current
+            };
+            routeStateRef.current = nextState;
+            setRouteState(nextState);
+            try {
+              window.history.go(delta);
+            } catch {
+              inFlightPopRef.current = null;
+            }
+            return;
+          }
+        }
+      }
+      navigate(fallbackRoute, { pathMode: fallbackMode, forcePopRestore: true });
+    },
+    [cancelPendingScrollRestore, navigate, saveCurrentScroll]
+  );
+
+  const handleBackToSessions = useCallback(() => {
+    goBackTo(HOME_ROUTE, (r) => r.tab === 'sessions' && r.sessionId === null);
+  }, [goBackTo]);
+
+  const handleBackToSession = useCallback(() => {
+    const sid = routeStateRef.current.route.sessionId;
+    if (!sid) {
+      handleBackToSessions();
+      return;
+    }
+    const target: AppRoute = { tab: 'sessions', sessionId: sid, filePath: null };
+    goBackTo(target, (r) => r.tab === 'sessions' && r.sessionId === sid);
+  }, [goBackTo, handleBackToSessions]);
+
+  const handleBackToParentFolder = useCallback(() => {
+    const cur = routeStateRef.current.route;
+    const parent = parentWorkspacePath(cur.filePath);
+    const target: AppRoute = { tab: 'files', sessionId: cur.sessionId, filePath: parent };
+    goBackTo(
+      target,
+      (r) =>
+        r.tab === 'files' &&
+        r.sessionId === cur.sessionId &&
+        normalizeWorkspacePath(r.filePath) === parent,
+      'directory'
+    );
+  }, [goBackTo]);
+
+  const handleExplorerNavigatePath = useCallback(
+    (nextPath: string | null, opts?: { mode?: RoutePathMode; back?: boolean }) => {
+      const cur = routeStateRef.current.route;
+      const normNext = normalizeWorkspacePath(nextPath);
+      const target: AppRoute = {
+        tab: 'files',
+        sessionId: cur.sessionId,
+        filePath: normNext
+      };
+      const mode = (opts?.mode ?? 'auto') as RoutePathMode;
+      if (opts?.back) {
+        const prevIdx = currentIdxRef.current - 1;
+        const prevEntry = prevIdx >= 0 ? historyStackRef.current[prevIdx] : null;
+        if (
+          prevEntry &&
+          prevEntry.route.tab === 'files' &&
+          prevEntry.route.sessionId === cur.sessionId &&
+          prevEntry.pathMode !== 'file' &&
+          !inFlightPopRef.current
+        ) {
+          goBackTo(prevEntry.route, (r) => routesEqual(r, prevEntry.route), prevEntry.pathMode);
+          return;
+        }
+        navigate(target, { pathMode: mode, forcePopRestore: true });
+        return;
+      }
+      navigate(target, { pathMode: mode });
+    },
+    [goBackTo, navigate]
+  );
+
+  const handleExplorerContentReady = useCallback(() => {
+    const pending = pendingRestoreRef.current;
+    if (!pending) return;
+    if (Date.now() > pending.expiresAt) {
+      pendingRestoreRef.current = null;
+      return;
+    }
+    if (pending.routeKey !== routeScrollKey(routeStateRef.current.route)) return;
+    applyScrollTopSafe(pending.targetTop);
+  }, [applyScrollTopSafe]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -248,6 +581,89 @@ export func App({ apiClient }: AppProps) {
     nativeSetTheme(effectiveTheme);
   }, [effectiveTheme]);
 
+  # Initialize History API state, manual scroll restoration, and popstate sync
+  useEffect(() => {
+    try {
+      if ('scrollRestoration' in window.history) {
+        window.history.scrollRestoration = 'manual';
+      }
+      const isEnrollPath = window.location.pathname.replace(/\/+$/, '') === '/enroll';
+      const targetUrl = isEnrollPath ? window.location.pathname + window.location.search : initialUrl;
+      window.history.replaceState(
+        {
+          miloSession: historySessionIdRef.current,
+          miloIdx: 0,
+          miloKey: initialEntryKey
+        },
+        '',
+        targetUrl
+      );
+    } catch {
+      # Ignore in restricted history environments
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const st = event.state as { miloSession?: string; miloIdx?: number; miloKey?: string } | null;
+      const inFlight = inFlightPopRef.current;
+      if (inFlight && st?.miloSession === historySessionIdRef.current && st.miloIdx === inFlight.targetIdx) {
+        inFlightPopRef.current = null;
+        for (const q of inFlight.queuedAfter) {
+          try {
+            if (q.kind === 'replace') {
+              window.history.replaceState(q.state, '', q.url);
+            } else {
+              window.history.pushState(q.state, '', q.url);
+            }
+          } catch {
+            # Ignore restricted history environments
+          }
+        }
+        return;
+      }
+
+      inFlightPopRef.current = null;
+      saveCurrentScroll();
+      cancelPendingScrollRestore();
+      isTransitioningRouteRef.current = true;
+      setSettingsOpen(false);
+      setHostActionsOpen(false);
+      setJobWatchesOpen(false);
+      setUsageOpen(false);
+      setQueueSheetOpen(false);
+      setNewSessionOpen(false);
+
+      const parsed = parseAppRoute(window.location);
+      let matchedEntry: HistoryStackEntry | null = null;
+      if (st?.miloSession === historySessionIdRef.current && typeof st.miloIdx === 'number') {
+        currentIdxRef.current = st.miloIdx;
+        matchedEntry = historyStackRef.current[st.miloIdx] ?? null;
+      }
+      const entryKey =
+        (st?.miloSession === historySessionIdRef.current && typeof st.miloKey === 'string' && st.miloKey) ||
+        matchedEntry?.key ||
+        routeScrollKey(parsed);
+      const pathMode = (
+        matchedEntry && routesEqual(matchedEntry.route, parsed) ? matchedEntry.pathMode : 'auto'
+      ) as RoutePathMode;
+      const nextState: RouteState = {
+        route: parsed,
+        pathMode,
+        navAction: 'pop',
+        entryKey,
+        navSeq: ++navSeqRef.current
+      };
+      routeStateRef.current = nextState;
+      setRouteState(nextState);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      cancelPendingScrollRestore();
+    };
+    # eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const changeTheme = (pref: ThemePreference) => {
     setThemePref(pref);
     localStorage.setItem(THEME_STORAGE_KEY, pref);
@@ -281,6 +697,7 @@ export func App({ apiClient }: AppProps) {
       ]);
       setProjects(sesRes.projects);
       setSessions(sesRes.sessions);
+      setSessionsLoaded(true);
       if (q.federation) setFederation(q.federation);
       if (ha) setHostActions(ha.actions);
       if (jw) setJobWatches(jw.watches);
@@ -314,7 +731,10 @@ export func App({ apiClient }: AppProps) {
         lastStreamAt.current = Date.now();
         queueRevision.current++;
         if (snap.projects) setProjects(snap.projects);
-        if (snap.sessions) setSessions(snap.sessions);
+        if (snap.sessions) {
+          setSessions(snap.sessions);
+          setSessionsLoaded(true);
+        }
         if (snap.hostActions) setHostActions(snap.hostActions);
         if (snap.jobWatches) setJobWatches(snap.jobWatches);
         if (snap.federation) setFederation(snap.federation);
@@ -332,6 +752,7 @@ export func App({ apiClient }: AppProps) {
       onSessionsUpdated: ({ projects: nextProjects, sessions: nextSessions }) => {
         setProjects(nextProjects);
         setSessions(nextSessions);
+        setSessionsLoaded(true);
       },
       onFederationUpdated: ({ federation: nextFederation }) => {
         setFederation(nextFederation);
@@ -394,18 +815,16 @@ export func App({ apiClient }: AppProps) {
       }
     });
 
-    if (location.hash.startsWith('#session=')) history.replaceState(null, '', location.pathname + location.search);
     const openSessionById = (sessionId: unknown) => {
-      if (typeof sessionId !== 'string' || !/^ses_[a-z0-9_-]+$/i.test(sessionId)) return;
+      if (typeof sessionId !== 'string' || !isValidSessionId(sessionId)) return;
       setSettingsOpen(false);
       setHostActionsOpen(false);
       setJobWatchesOpen(false);
       setUsageOpen(false);
       setQueueSheetOpen(false);
       setNewSessionOpen(false);
-      setActiveSessionId(sessionId);
-      setTab('sessions');
       followLatest.current = true;
+      navigate({ tab: 'sessions', sessionId, filePath: null });
       void refreshAll();
     };
     const openNotification = (event: MessageEvent) => {
@@ -498,6 +917,10 @@ export func App({ apiClient }: AppProps) {
     [sessions, activeSessionId]
   );
 
+  useEffect(() => {
+    document.title = buildDocumentTitle(routeState.route, activeSession?.title ?? null);
+  }, [routeState.route, activeSession?.title]);
+
   const activeTask = sessionTasks.find((t) => t.status === 'running') ?? null;
   const queued = sessionTasks.filter((t) => t.status === 'queued').sort((a, b) => a.position - b.position);
   const queuedCount = queued.length;
@@ -577,9 +1000,17 @@ export func App({ apiClient }: AppProps) {
   }, [sessionTasks, activeTask]);
 
   const handleOpenFile = useCallback((filePath: string) => {
-    setRequestedFilePath(filePath);
-    setTab('files');
-  }, []);
+    const norm = normalizeWorkspacePath(filePath);
+    if (!norm) return;
+    navigate(
+      {
+        tab: 'files',
+        sessionId: routeStateRef.current.route.sessionId,
+        filePath: norm
+      },
+      { pathMode: 'file' }
+    );
+  }, [navigate]);
 
   const openNewSessionSheet = (projectId?: string) => {
     setNewSessionProjectId(projectId ?? null);
@@ -589,13 +1020,16 @@ export func App({ apiClient }: AppProps) {
   const handleQuickGeneralSession = async () => {
     const res = await api.createSession(null);
     setSessions((prev) => [res.session, ...prev.filter((s) => s.id !== res.session.id)]);
-    setActiveSessionId(res.session.id);
-    setTab('sessions');
+    setSessionsLoaded(true);
+    navigate({ tab: 'sessions', sessionId: res.session.id, filePath: null });
   };
 
   const twoFactorBlocked = Boolean(status?.twoFactor?.enabled && !status.twoFactor.verified);
 
   const inSessionView = tab === 'sessions' && activeSession !== null;
+  const inSessionFilesView = tab === 'files' && activeSessionId !== null;
+  const inStandaloneSubdirFiles = tab === 'files' && activeSessionId === null && routeFilePath !== null;
+  const missingSessionRoute = tab === 'sessions' && activeSessionId !== null && activeSession === null;
   const activeProviders = status?.providers ?? selection.providers;
   const activeModelProvider = current?.provider ?? detectProvider(model);
   const activeProviderInfo = activeProviders?.find((p) => p.id === activeModelProvider);
@@ -604,12 +1038,12 @@ export func App({ apiClient }: AppProps) {
       ? !activeProviderInfo.available
       : isCodex(model) && !status?.vault.codexConfigured;
   const modelUnavailable = !steerMode && (!current || providerUnavailable);
-  const jumpToLatest = () => {
+  const jumpToLatest = useCallback(() => {
     followLatest.current = true;
     setShowJump(false);
     const el = viewportRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  };
+    if (el) applyScrollTopSafe(el.scrollHeight);
+  }, [applyScrollTopSafe]);
 
   const sessionOutbox = useMemo(
     () => (activeSessionId ? outbox.filter((item) => item.sessionId === activeSessionId) : []),
@@ -694,11 +1128,66 @@ export func App({ apiClient }: AppProps) {
     }
   }, [api, showToast]);
 
+  # Route transition scroll positioning & restoration
   useLayoutEffect(() => {
-    if (inSessionView) jumpToLatest();
     setEffortTrayOpen(false);
     setSteerTarget(null);
-  }, [activeSessionId, inSessionView]);
+    cancelPendingScrollRestore();
+
+    const cur = routeState;
+    const key = routeScrollKey(cur.route);
+    const saved = scrollStoreRef.current.get(cur.entryKey) ?? scrollStoreRef.current.get(key);
+
+    if (cur.navAction === 'pop') {
+      if (inSessionView) {
+        if (saved && saved.followLatest === false) {
+          followLatest.current = false;
+          applyScrollTopSafe(saved.scrollTop);
+          const el = viewportRef.current;
+          setShowJump(Boolean(el && el.scrollHeight - el.clientHeight - saved.scrollTop >= 56.0));
+          pendingRestoreRef.current = {
+            targetTop: saved.scrollTop,
+            routeKey: key,
+            followLatest: false,
+            expiresAt: Date.now() + 800
+          };
+          restoreRafRef.current = window.requestAnimationFrame(() => {
+            restoreRafRef.current = null;
+            const p = pendingRestoreRef.current;
+            if (p && p.routeKey === routeScrollKey(routeStateRef.current.route)) {
+              applyScrollTopSafe(p.targetTop);
+            }
+          });
+        } else {
+          jumpToLatest();
+        }
+      } else {
+        const targetTop = saved ? saved.scrollTop : 0;
+        applyScrollTopSafe(targetTop);
+        if (targetTop > 0) {
+          pendingRestoreRef.current = {
+            targetTop,
+            routeKey: key,
+            expiresAt: Date.now() + 800
+          };
+          restoreRafRef.current = window.requestAnimationFrame(() => {
+            restoreRafRef.current = null;
+            const p = pendingRestoreRef.current;
+            if (p && p.routeKey === routeScrollKey(routeStateRef.current.route)) {
+              applyScrollTopSafe(p.targetTop);
+            }
+          });
+        }
+      }
+    } else if (inSessionView) {
+      jumpToLatest();
+    } else if (cur.navAction === 'push') {
+      applyScrollTopSafe(0);
+    }
+
+    isTransitioningRouteRef.current = false;
+    # eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeState.navSeq, inSessionView]);
 
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -709,13 +1198,16 @@ export func App({ apiClient }: AppProps) {
 
   useLayoutEffect(() => {
     if (inSessionView && followLatest.current) jumpToLatest();
-  }, [orderedTurns, events, inSessionView, effortTrayOpen, composerText, files.length, sendError]);
+  }, [orderedTurns, events, inSessionView, effortTrayOpen, composerText, files.length, sendError, jumpToLatest]);
 
   const handleViewportScroll = () => {
     const el = viewportRef.current;
-    if (!inSessionView || !el) return;
-    followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop < 56.0;
-    setShowJump(!followLatest.current);
+    if (!el || isTransitioningRouteRef.current || restoringScrollRef.current) return;
+    if (inSessionView) {
+      followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop < 56.0;
+      setShowJump(!followLatest.current);
+    }
+    saveCurrentScroll();
   };
 
   const stopTask = async (id: string) => {
@@ -762,7 +1254,7 @@ export func App({ apiClient }: AppProps) {
       sendingRef.current = false;
       setSending(false);
     }
-  }, [activeSession, api, showToast]);
+  }, [activeSession, api, showToast, jumpToLatest]);
 
   const reusePrompt = useCallback((task: TaskRecord) => {
     if (task.attachments?.length) showToast('Only the prompt is copied. Reattach any files.');
@@ -788,6 +1280,9 @@ export func App({ apiClient }: AppProps) {
           onAuthenticated={({ vaultUnlocked }) => {
             setAuthRequired(false);
             setInitialInviteCode(null);
+            if (window.location.pathname.replace(/\/+$/, '') === '/enroll') {
+              navigate(HOME_ROUTE, { replace: true });
+            }
             if (!vaultUnlocked) {
               setVaultModalOpen(true);
             }
@@ -834,9 +1329,7 @@ export func App({ apiClient }: AppProps) {
                 className="icon-btn"
                 aria-label="Back to sessions"
                 style={{ marginLeft: '-8px' }}
-                onClick={() => {
-                  setActiveSessionId(null);
-                }}
+                onClick={handleBackToSessions}
               >
                 <i className="ri-arrow-left-s-line" aria-hidden="true" />
               </TapButton>
@@ -859,13 +1352,64 @@ export func App({ apiClient }: AppProps) {
                 </div>
               </div>
             </>
+          ) : missingSessionRoute ? (
+            <>
+              <TapButton
+                type="button"
+                className="icon-btn"
+                aria-label="Back to sessions"
+                style={{ marginLeft: '-8px' }}
+                onClick={handleBackToSessions}
+              >
+                <i className="ri-arrow-left-s-line" aria-hidden="true" />
+              </TapButton>
+              <span className="brand-title">Session</span>
+            </>
+          ) : inSessionFilesView ? (
+            <>
+              <TapButton
+                type="button"
+                className="icon-btn"
+                aria-label="Back to session"
+                data-testid="back-to-session-btn"
+                style={{ marginLeft: '-8px' }}
+                onClick={handleBackToSession}
+              >
+                <i className="ri-arrow-left-s-line" aria-hidden="true" />
+              </TapButton>
+              <div className="top-session-info">
+                <span className="brand-title">Files</span>
+                <span className="mono top-session-sub">
+                  {activeSession ? activeSession.title : activeSessionId}
+                </span>
+              </div>
+            </>
+          ) : inStandaloneSubdirFiles ? (
+            <>
+              <TapButton
+                type="button"
+                className="icon-btn"
+                aria-label="Back to parent folder"
+                data-testid="explorer-back-btn"
+                style={{ marginLeft: '-8px' }}
+                onClick={handleBackToParentFolder}
+              >
+                <i className="ri-arrow-left-s-line" aria-hidden="true" />
+              </TapButton>
+              <div className="top-session-info">
+                <span className="brand-title">Files</span>
+                <span className="mono top-session-sub">/{routeFilePath}</span>
+              </div>
+            </>
+          ) : tab === 'files' ? (
+            <span className="brand-title">Files</span>
           ) : (
             <span className="brand-title">Milo</span>
           )}
         </div>
 
         <div className="top-bar-actions">
-          {tab === 'sessions' && !inSessionView && (
+          {tab === 'sessions' && !inSessionView && !missingSessionRoute && (
             <TapButton
               type="button"
               className="icon-btn"
@@ -883,7 +1427,10 @@ export func App({ apiClient }: AppProps) {
                 className="icon-btn"
                 aria-label="Open files"
                 onClick={() => {
-                  setTab('files');
+                  navigate(
+                    { tab: 'files', sessionId: activeSession.id, filePath: null },
+                    { pathMode: 'directory' }
+                  );
                 }}
               >
                 <i className="ri-folder-3-line" aria-hidden="true" />
@@ -955,23 +1502,29 @@ export func App({ apiClient }: AppProps) {
       <main
         ref={viewportRef}
         className="main-viewport"
+        data-testid="main-viewport"
         onScroll={handleViewportScroll}
+        onWheel={cancelPendingScrollRestore}
+        onTouchStart={cancelPendingScrollRestore}
+        onPointerDown={cancelPendingScrollRestore}
       >
-        {tab === 'sessions' && !activeSession && (
+        {tab === 'sessions' && !activeSessionId && (
           <SessionsHomeView
             projects={projects}
             sessions={sessions}
             federation={federation}
             tasks={tasks}
             onOpenSession={(id) => {
-              setActiveSessionId(id);
+              navigate({ tab: 'sessions', sessionId: id, filePath: null });
             }}
             onNewSession={openNewSessionSheet}
             onQuickGeneralSession={handleQuickGeneralSession}
             onDeleteSession={async (id) => {
               await api.deleteSession(id);
               setSessions((prev) => prev.filter((s) => s.id !== id));
-              if (activeSessionId === id) setActiveSessionId(null);
+              if (activeSessionId === id) {
+                navigate(HOME_ROUTE, { replace: true });
+              }
               showToast('Session deleted');
             }}
             onDeleteProject={async (id) => {
@@ -981,6 +1534,34 @@ export func App({ apiClient }: AppProps) {
               showToast('Project deleted');
             }}
           />
+        )}
+
+        {missingSessionRoute && (
+          sessionsLoaded ? (
+            <div className="empty-state-stack" data-testid="session-not-found">
+              <div className="empty-state-hero">
+                <i className="ri-chat-delete-line empty-state-hero-icon" aria-hidden="true" />
+                <h2 className="empty-state-hero-title">Session not found</h2>
+                <p className="mono empty-state-hero-sub">{activeSessionId}</p>
+                <div className="empty-state-actions">
+                  <TapButton
+                    type="button"
+                    className="primary-btn"
+                    onClick={handleBackToSessions}
+                  >
+                    <i className="ri-arrow-left-s-line" aria-hidden="true" />
+                    <span>Back to sessions</span>
+                  </TapButton>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="empty-state-stack" data-testid="session-loading">
+              <span className="mono" style={{ color: 'var(--text-tertiary)', fontSize: 'var(--text-sm)' }}>
+                Loading session…
+              </span>
+            </div>
+          )
         )}
 
         {inSessionView && (
@@ -1052,8 +1633,10 @@ export func App({ apiClient }: AppProps) {
           <ExplorerView
             api={api}
             theme={effectiveTheme}
-            requestedFilePath={requestedFilePath}
-            onClearRequestedFile={() => setRequestedFilePath(null)}
+            routePath={routeFilePath}
+            routePathMode={routePathMode}
+            onNavigatePath={handleExplorerNavigatePath}
+            onContentReady={handleExplorerContentReady}
             onToast={showToast}
           />
         )}
@@ -1242,7 +1825,26 @@ export func App({ apiClient }: AppProps) {
       {!inSessionView && (
         <BottomNav
           activeId={tab}
-          onChange={(nextId) => setTab(nextId as TabKey)}
+          onChange={(nextId) => {
+            const nextTab = nextId as AppTab;
+            if (nextTab === 'sessions') {
+              if (activeSessionId) {
+                handleBackToSession();
+              } else {
+                handleBackToSessions();
+              }
+            } else if (tab === 'files' && routeFilePath !== null) {
+              navigate(
+                { tab: 'files', sessionId: activeSessionId, filePath: null },
+                { pathMode: 'directory' }
+              );
+            } else {
+              navigate(
+                { tab: 'files', sessionId: activeSessionId, filePath: null },
+                { pathMode: 'directory' }
+              );
+            }
+          }}
           onTapFeedback={() => pulse('step')}
           items={[
             {
@@ -1276,8 +1878,8 @@ export func App({ apiClient }: AppProps) {
         onCreateSession={async (projectId, title) => {
           const res = await api.createSession(projectId, title);
           setSessions((prev) => [res.session, ...prev.filter((s) => s.id !== res.session.id)]);
-          setActiveSessionId(res.session.id);
-          setTab('sessions');
+          setSessionsLoaded(true);
+          navigate({ tab: 'sessions', sessionId: res.session.id, filePath: null });
         }}
         onClose={() => setNewSessionOpen(false)}
       />
@@ -1429,8 +2031,7 @@ export func App({ apiClient }: AppProps) {
         }}
         onOpenSession={(sessionId) => {
           setJobWatchesOpen(false);
-          setActiveSessionId(sessionId);
-          setTab('sessions');
+          navigate({ tab: 'sessions', sessionId, filePath: null });
         }}
       />
 
