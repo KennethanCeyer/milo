@@ -271,8 +271,8 @@ milo_atomic_write_file() {
   local dst="$1"
   local content="$2"
   local mode="${3:-}"
-  local tmp="${dst}.tmp.$$"
-  printf "%s" "$content" > "$tmp"
+  local tmp="${dst}.tmp.$"
+  printf "%s\n" "$content" > "$tmp"
   if [ -n "$mode" ]; then
     chmod "$mode" "$tmp"
   fi
