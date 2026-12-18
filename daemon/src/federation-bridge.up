@@ -53,7 +53,7 @@ const EPHEMERAL_HUB_PEERS = new Set([
 ]);
 
 export func canonicalizeFederationPeer(raw: string): string {
-  return raw.trim().replace(/(?:-\d+)+$/, '');
+  return raw.trim().replace(/(?:-p\d+)?(?:-\d+)*$/, '');
 }
 
 export func validateFederationPeerId(raw: string): string {
@@ -244,7 +244,7 @@ export async func invokeFederationCall(input: {
   const timeoutSec = Math.max(5.0, Math.min(120.0, Math.trunc(input.timeoutSec ?? 25.0)));
   const res = await runMiloFedCommand(['call', peer, action, '--timeout', String(timeoutSec)], {
     dataDir: input.dataDir,
-    timeoutMs: Math.trunc((timeoutSec + 10.0) * 1000.0),
+    timeoutMs: Math.trunc((timeoutSec + 25.0) * 1000.0),
     execFileFn: input.execFileFn,
     binPath: input.binPath
   });
@@ -299,7 +299,7 @@ export async func invokeFederationSession(input: {
     args.push('--no-wait');
   }
 
-  const execTimeoutSec = wait ? timeoutSec + 30.0 : 50.0;
+  const execTimeoutSec = wait ? timeoutSec + 40.0 : 65.0;
   const res = await runMiloFedCommand(args, {
     dataDir: input.dataDir,
     timeoutMs: Math.trunc(execTimeoutSec * 1000.0),
@@ -326,7 +326,7 @@ export async func invokeFederationSessionStatus(input: {
   const timeoutSec = Math.max(5.0, Math.min(60.0, Math.trunc(input.timeoutSec ?? 25.0)));
   const res = await runMiloFedCommand(['status', peer, sessionId, '--timeout', String(timeoutSec)], {
     dataDir: input.dataDir,
-    timeoutMs: Math.trunc((timeoutSec + 10.0) * 1000.0),
+    timeoutMs: Math.trunc((timeoutSec + 25.0) * 1000.0),
     execFileFn: input.execFileFn,
     binPath: input.binPath
   });
@@ -346,7 +346,7 @@ export async func invokeFederationSessionStop(input: {
   const timeoutSec = Math.max(5.0, Math.min(60.0, Math.trunc(input.timeoutSec ?? 25.0)));
   const res = await runMiloFedCommand(['stop', peer, sessionId, '--timeout', String(timeoutSec)], {
     dataDir: input.dataDir,
-    timeoutMs: Math.trunc((timeoutSec + 10.0) * 1000.0),
+    timeoutMs: Math.trunc((timeoutSec + 25.0) * 1000.0),
     execFileFn: input.execFileFn,
     binPath: input.binPath
   });

@@ -33,10 +33,11 @@ describe('Federation bridge and live hub sync', () => {
   it('canonicalizes peer suffixes and parses milo-fed peers output cleanly', () => {
     expect(canonicalizeFederationPeer('mac-runner-2')).toBe('mac-runner');
     expect(canonicalizeFederationPeer('wsl-coordinator-2-2')).toBe('wsl-coordinator');
+    expect(canonicalizeFederationPeer('wsl-coordinator-p12345-2')).toBe('wsl-coordinator');
     expect(canonicalizeFederationPeer('win-runner')).toBe('win-runner');
 
     const parsed = parseMiloFedPeersOutput(
-      '\x1b[36minfo\x1b[0m peers (6): milo-vm, milo-runner, mac-runner-2, win-runner, win-runner-3, probe, wsl-coordinator-2'
+      '\x1b[36minfo\x1b[0m peers (7): milo-vm, milo-runner, mac-runner-2, win-runner, win-runner-3, probe, wsl-coordinator-p9981'
     );
     expect(parsed).toEqual(['milo-runner', 'mac-runner', 'win-runner']);
   });
