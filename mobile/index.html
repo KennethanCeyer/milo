@@ -20,6 +20,62 @@
     <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2" />
     <title>Milo</title>
+    <style>
+      html, body { margin: 0; padding: 0; height: 100%; background: #0C0D10; color: #F5F5F7; font-family: -apple-system, BlinkMacSystemFont, "Pretendard", sans-serif; }
+      html[data-theme="light"], html[data-theme="light"] body { background: #FFFFFF; color: #0A0A0A; }
+      .milo-boot-splash {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        min-height: 100dvh;
+        padding: 24px;
+        box-sizing: border-box;
+      }
+      .milo-boot-mark {
+        width: 44px;
+        height: 44px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 12px;
+      }
+      html[data-theme="light"] .milo-boot-mark {
+        border-color: rgba(10, 10, 10, 0.14);
+      }
+      .milo-boot-label {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        opacity: 0.72;
+      }
+      .milo-boot-bar {
+        width: 96px;
+        height: 2px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.12);
+        overflow: hidden;
+      }
+      html[data-theme="light"] .milo-boot-bar {
+        background: rgba(10, 10, 10, 0.12);
+      }
+      .milo-boot-bar-fill {
+        width: 42%;
+        height: 100%;
+        background: currentColor;
+        animation: milo-boot-slide 1.1s ease-in-out infinite alternate;
+      }
+      @keyframes milo-boot-slide {
+        from { transform: translateX(0%); }
+        to { transform: translateX(138%); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .milo-boot-bar-fill { animation: none; width: 100%; opacity: 0.5; }
+      }
+    </style>
     <script>
       (function () {
         try {
@@ -33,7 +89,18 @@
     </script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="milo-boot-splash" role="status" aria-label="Loading Milo">
+        <div class="milo-boot-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" stroke="currentColor" stroke-width="1.8" />
+            <path d="M6.8 16.5V7.8L12 12.6L17.2 7.8V16.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" stroke-linejoin="miter" />
+          </svg>
+        </div>
+        <span class="milo-boot-label">Milo</span>
+        <div class="milo-boot-bar" aria-hidden="true"><div class="milo-boot-bar-fill"></div></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.upx"></script>
   </body>
 </html>

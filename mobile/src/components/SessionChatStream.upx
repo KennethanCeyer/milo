@@ -1,0 +1,159 @@
+import { memo } from 'react';
+import { EmptyState } from 'wrapup';
+import { TapButton } from './TapButton';
+import { TaskTurn } from './TaskTurn';
+import type { SessionRecord, TaskEventRecord, TaskRecord } from '../api/client';
+
+interface SessionChatStreamProps {
+  activeSession: SessionRecord;
+  parentSession: SessionRecord | null;
+  childBranches: SessionRecord[];
+  orderedTurns: TaskRecord[];
+  tasksLoaded: boolean;
+  events: Record<string, TaskEventRecord[]>;
+  composerText: string;
+  sending: boolean;
+  onJumpToSession: (sessionId: string) => void;
+  onApplyStarter: (prompt: string) => void;
+  onOpenFile: (path: string) => void;
+  onReusePrompt: (task: TaskRecord) => void;
+  onRetryTask: (task: TaskRecord) => void;
+  onRetryNow: (taskId: string) => void;
+  onToast: (msg: string) => void;
+}
+
+export const SessionChatStream = memo(function SessionChatStream({
+  activeSession,
+  parentSession,
+  childBranches,
+  orderedTurns,
+  tasksLoaded,
+  events,
+  composerText,
+  sending,
+  onJumpToSession,
+  onApplyStarter,
+  onOpenFile,
+  onReusePrompt,
+  onRetryTask,
+  onRetryNow,
+  onToast
+}: SessionChatStreamProps) {
+  return (
+    <div className="agent-stream" data-testid="agent-stream">
+      {(activeSession.parentSessionId || activeSession.parentSessionTitle || childBranches.length > 0) && (
+        <div className="session-lineage-bar" data-testid="session-branch-banner">
+          {(activeSession.parentSessionId || activeSession.parentSessionTitle) && (
+            parentSession ? (
+              <TapButton
+                type="button"
+                className="lineage-chip"
+                data-testid="jump-parent-session-btn"
+                onClick={() => onJumpToSession(parentSession.id)}
+              >
+                <i className="ri-git-branch-line" aria-hidden="true" />
+                <span>Branched from {parentSession.title}</span>
+                <i className="ri-arrow-right-up-line" aria-hidden="true" />
+              </TapButton>
+            ) : (
+              <span className="lineage-chip static">
+                <i className="ri-git-branch-line" aria-hidden="true" />
+                <span>Branched from {activeSession.parentSessionTitle ?? 'parent session'}</span>
+              </span>
+            )
+          )}
+          {childBranches.map((branch) => (
+            <TapButton
+              key={branch.id}
+              type="button"
+              className="lineage-chip child"
+              data-testid={`jump-branch-btn-${branch.id}`}
+              onClick={() => onJumpToSession(branch.id)}
+            >
+              <i className="ri-git-branch-line" aria-hidden="true" />
+              <span>{branch.title}</span>
+            </TapButton>
+          ))}
+        </div>
+      )}
+      {orderedTurns.length === 0 ? (
+        !tasksLoaded ? (
+          <div className="session-turns-skeleton" data-testid="session-turns-loading" aria-busy="true" aria-label="Loading messages">
+            <div className="skeleton-turn-bubble user" />
+            <div className="skeleton-turn-bubble assistant">
+              <div className="skeleton-line skeleton-title" />
+              <div className="skeleton-line skeleton-title short" />
+              <div className="skeleton-line skeleton-sub" />
+            </div>
+          </div>
+        ) : (
+          <EmptyState
+            icon={activeSession.projectId ? 'ri-folder-3-line' : 'ri-chat-3-line'}
+            title={activeSession.projectId ? activeSession.projectName : 'General Chat'}
+            subtitle={activeSession.projectId ? '/' + activeSession.projectDirectory : 'Workspace root · No project'}
+            subtitleMono={true}
+            starters={activeSession.projectId ? [
+              {
+                id: 'explain',
+                label: 'Explain this project',
+                icon: 'ri-book-open-line',
+                disabled: !!composerText,
+                onClick: () => onApplyStarter('Explain this project')
+              },
+              {
+                id: 'review',
+                label: 'Review recent changes',
+                icon: 'ri-git-branch-line',
+                disabled: !!composerText,
+                onClick: () => onApplyStarter('Review recent changes')
+              },
+              {
+                id: 'tests',
+                label: 'Find and run tests',
+                icon: 'ri-terminal-box-line',
+                disabled: !!composerText,
+                onClick: () => onApplyStarter('Find and run tests')
+              }
+            ] : [
+              {
+                id: 'workspace',
+                label: 'Summarize workspace repos',
+                icon: 'ri-folder-3-line',
+                disabled: !!composerText,
+                onClick: () => onApplyStarter('Summarize workspace repos')
+              },
+              {
+                id: 'status',
+                label: 'Check git status across repos',
+                icon: 'ri-git-branch-line',
+                disabled: !!composerText,
+                onClick: () => onApplyStarter('Check git status across repos')
+              },
+              {
+                id: 'quick',
+                label: 'Help me brainstorm an architecture',
+                icon: 'ri-sparkling-line',
+                disabled: !!composerText,
+                onClick: () => onApplyStarter('Help me brainstorm an architecture')
+              }
+            ]}
+          />
+        )
+      ) : (
+        orderedTurns.map((task) => (
+          <TaskTurn
+            key={task.id}
+            task={task}
+            events={events[task.id]}
+            sending={sending}
+            onOpenFile={onOpenFile}
+            onReuse={onReusePrompt}
+            onRetry={onRetryTask}
+            onRetryNow={onRetryNow}
+            onToast={onToast}
+          />
+        ))
+      )}
+    </div>
+  );
+});

@@ -457,8 +457,13 @@ describe('Federation visibility in QueuePanel, SessionsHomeView, TaskTurn, and A
 
 describe('Mobile badge/pill anti-wrapping and flat design CSS regression guard', () => {
   it('enforces white-space: nowrap and flex-shrink: 0 on all badges, pills, and chips without drop shadows', () => {
-    const cssPath = path.resolve(__dirname, '../src/design-system/app.css');
-    const css = fs.readFileSync(cssPath, 'utf8');
+    const cssDir = path.resolve(__dirname, '../src/design-system');
+    const css = fs
+      .readdirSync(cssDir)
+      .filter((f) => f.endsWith('.css'))
+      .sort()
+      .map((f) => fs.readFileSync(path.join(cssDir, f), 'utf8'))
+      .join('\n');
 
     const requiredNoWrapSelectors = [
       '.status-tag',

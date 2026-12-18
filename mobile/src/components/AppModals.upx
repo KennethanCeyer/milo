@@ -1,0 +1,210 @@
+import { Toast } from 'wrapup';
+import type {
+  AuthSessionResponse,
+  ConcurrencySettings,
+  DaemonApiClient,
+  DaemonStatusResponse,
+  FederationSummary,
+  HostActionRecord,
+  HostActionStatus,
+  InterSessionSettings,
+  JobWatchSnapshot,
+  ProjectRecord,
+  SessionRecord,
+  TaskRecord,
+  TwoFactorStatus,
+  VaultStatus
+} from '../api/client';
+import { HostActionsSheet } from './HostActionsSheet';
+import { InlineQueueSheet } from './InlineQueueSheet';
+import { JobWatchesSheet } from './JobWatchesSheet';
+import { NewSessionSheet } from './NewSessionSheet';
+import { SettingsSheet, type ThemePreference } from './SettingsSheet';
+import { UsageSheet } from './UsageSheet';
+import { VaultUnlockModal } from './VaultUnlockModal';
+import type { useModels } from '../useModels';
+
+interface AppModalsProps {
+  api: DaemonApiClient;
+  status: DaemonStatusResponse | null;
+  authSession: AuthSessionResponse | null;
+  projects: ProjectRecord[];
+  sessionTasks: TaskRecord[];
+  federation: FederationSummary | null;
+  hostActions: HostActionRecord[];
+  jobWatches: JobWatchSnapshot[];
+  liveSearch: boolean;
+  selection: ReturnType<typeof useModels>;
+  themePref: ThemePreference;
+  toast: string | null;
+  newSessionOpen: boolean;
+  newSessionProjectId: string | null;
+  queueSheetOpen: boolean;
+  vaultModalOpen: boolean;
+  settingsOpen: boolean;
+  usageOpen: boolean;
+  hostActionsOpen: boolean;
+  jobWatchesOpen: boolean;
+  onCloseNewSession: () => void;
+  onCreateProject: (name: string, directory: string) => Promise<ProjectRecord>;
+  onCreateSession: (projectId: string | null, title?: string) => Promise<void>;
+  onCloseQueueSheet: () => void;
+  onReorderQueue: (ids: string[]) => Promise<void>;
+  onSteerTask: (id: string, message: string) => Promise<void>;
+  onDeleteOrCancelTask: (id: string) => Promise<void>;
+  onCloseVaultModal: () => void;
+  onVaultUnlocked: (nextVault: VaultStatus) => void;
+  onCloseSettings: () => void;
+  onLiveSearch: (enabled: boolean) => void;
+  onSaveUnlockKey: (key: string) => Promise<void>;
+  onLockVault: () => Promise<void>;
+  onVaultChange: (nextVault: VaultStatus) => void;
+  onSignedOut: () => void;
+  onChangeModel: (model: string) => void;
+  onChangeTheme: (pref: ThemePreference) => void;
+  onTwoFactorChange: (next: TwoFactorStatus) => void;
+  onConcurrencyChange: (next: ConcurrencySettings) => void;
+  onInterSessionChange: (next: InterSessionSettings) => void;
+  onOpenUsageFromSettings: () => void;
+  onCloseUsage: () => void;
+  onCloseHostActions: () => void;
+  onUpdateHostActionStatus: (id: string, nextStatus: HostActionStatus) => Promise<void>;
+  onCopyHostCommand: (cmd: string) => void;
+  onCloseJobWatches: () => void;
+  onCheckJobWatchNow: (watchId: string) => Promise<void>;
+  onUpdateJobWatch: (
+    watchId: string,
+    patch: { status?: 'active' | 'paused' | 'cancelled'; nextCheckSeconds?: number; stopJob?: boolean }
+  ) => Promise<void>;
+  onOpenSessionFromWatch: (sessionId: string) => void;
+  onToast: (msg: string) => void;
+}
+
+export func AppModals({
+  api,
+  status,
+  authSession,
+  projects,
+  sessionTasks,
+  federation,
+  hostActions,
+  jobWatches,
+  liveSearch,
+  selection,
+  themePref,
+  toast,
+  newSessionOpen,
+  newSessionProjectId,
+  queueSheetOpen,
+  vaultModalOpen,
+  settingsOpen,
+  usageOpen,
+  hostActionsOpen,
+  jobWatchesOpen,
+  onCloseNewSession,
+  onCreateProject,
+  onCreateSession,
+  onCloseQueueSheet,
+  onReorderQueue,
+  onSteerTask,
+  onDeleteOrCancelTask,
+  onCloseVaultModal,
+  onVaultUnlocked,
+  onCloseSettings,
+  onLiveSearch,
+  onSaveUnlockKey,
+  onLockVault,
+  onVaultChange,
+  onSignedOut,
+  onChangeModel,
+  onChangeTheme,
+  onTwoFactorChange,
+  onConcurrencyChange,
+  onInterSessionChange,
+  onOpenUsageFromSettings,
+  onCloseUsage,
+  onCloseHostActions,
+  onUpdateHostActionStatus,
+  onCopyHostCommand,
+  onCloseJobWatches,
+  onCheckJobWatchNow,
+  onUpdateJobWatch,
+  onOpenSessionFromWatch,
+  onToast
+}: AppModalsProps) {
+  return (
+    <>
+      <NewSessionSheet
+        open={newSessionOpen}
+        api={api}
+        projects={projects}
+        initialProjectId={newSessionProjectId}
+        onCreateProject={onCreateProject}
+        onCreateSession={onCreateSession}
+        onClose={onCloseNewSession}
+      />
+
+      <InlineQueueSheet
+        open={queueSheetOpen}
+        tasks={sessionTasks}
+        federation={federation}
+        onReorder={onReorderQueue}
+        onSteer={onSteerTask}
+        onDeleteOrCancel={onDeleteOrCancelTask}
+        onClose={onCloseQueueSheet}
+      />
+
+      <VaultUnlockModal
+        open={vaultModalOpen}
+        onClose={onCloseVaultModal}
+        api={api}
+        hasPassphrase={Boolean(status?.vault?.hasPassphrase ?? authSession?.vault?.hasPassphrase)}
+        onUnlocked={onVaultUnlocked}
+      />
+
+      <SettingsSheet
+        open={settingsOpen}
+        onClose={onCloseSettings}
+        status={status}
+        unlockKey={api.getUnlockKey()}
+        api={api}
+        liveSearch={liveSearch}
+        onLiveSearch={onLiveSearch}
+        selection={selection}
+        themePref={themePref}
+        onSaveUnlockKey={onSaveUnlockKey}
+        onLockVault={onLockVault}
+        onVaultChange={onVaultChange}
+        onSignedOut={onSignedOut}
+        onChangeModel={onChangeModel}
+        onChangeTheme={onChangeTheme}
+        onTwoFactorChange={onTwoFactorChange}
+        onConcurrencyChange={onConcurrencyChange}
+        onInterSessionChange={onInterSessionChange}
+        onOpenUsage={onOpenUsageFromSettings}
+        onToast={onToast}
+      />
+
+      <UsageSheet open={usageOpen} onClose={onCloseUsage} api={api} />
+
+      <HostActionsSheet
+        open={hostActionsOpen}
+        actions={hostActions}
+        onClose={onCloseHostActions}
+        onUpdateStatus={onUpdateHostActionStatus}
+        onCopyCommand={onCopyHostCommand}
+      />
+
+      <JobWatchesSheet
+        open={jobWatchesOpen}
+        watches={jobWatches}
+        onClose={onCloseJobWatches}
+        onCheckNow={onCheckJobWatchNow}
+        onUpdateWatch={onUpdateJobWatch}
+        onOpenSession={onOpenSessionFromWatch}
+      />
+
+      <Toast message={toast ?? undefined} visible={Boolean(toast)} testId="toast" />
+    </>
+  );
+}

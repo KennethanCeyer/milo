@@ -14,846 +14,63 @@ import {
   type FederationPeerStatus,
   type HostOs
 } from '../federation.js';
+import { AuthStore } from './auth-store.js';
+import { initializeDatabaseSchema, verifyDatabaseSchema } from './schema.js';
+import {
+  asTaskEventType,
+  asTaskStatus,
+  clampCheckIntervalSec,
+  clampStallThresholdSec,
+  normalizeHostActionPriority,
+  normalizeHostActionStatus,
+  normalizeJobWatchStatus,
+  sanitizeErrorPatterns,
+  type AuthChallengeRecord,
+  type AuthInviteRecord,
+  type AuthSessionRecord,
+  type ConversationTurn,
+  type CreateJobWatchInput,
+  type DeviceTokenRecord,
+  type HostActionFilter,
+  type HostActionPriority,
+  type HostActionRecord,
+  type HostActionStatus,
+  type JobWatchRecord,
+  type JobWatchStatus,
+  type ProjectRecord,
+  type RecordTokenUsageInput,
+  type RecoveryCodeRecord,
+  type SessionRecord,
+  type SteeringRecord,
+  type TaskCheckpoint,
+  type TaskDetail,
+  type TaskEventRecord,
+  type TaskEventType,
+  type TaskRecord,
+  type TaskStatus,
+  type TokenUsageRecord,
+  type TwoFactorAttemptRecord,
+  type TwoFactorConfigRecord,
+  type TwoFactorSessionRecord,
+  type UpdateHostActionPatch,
+  type UpdateJobWatchPatch,
+  type UpsertHostActionInput,
+  type WebAuthnCredentialRecord
+} from './types.js';
 
-export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-
-export interface ProjectRecord {
-  id: string;
-  name: string;
-  directory: string;
-  createdAt: string;
-}
-
-export interface ConversationTurn {
-  prompt: string;
-  answer: string;
-}
-
-export interface SessionRecord {
-  id: string;
-  projectId: string | null;
-  projectName: string;
-  projectDirectory: string;
-  title: string;
-  parentSessionId: string | null;
-  parentSessionTitle: string | null;
-  branchedFromTaskId: string | null;
-  branchedAt: string | null;
-  branchCount: number;
-  createdAt: string;
-  updatedAt: string;
-  taskCount: number;
-  runningCount: number;
-  queuedCount: number;
-  executionTarget: ExecutionTarget;
-  hostName: string;
-  hostOs: HostOs;
-  peerId: string | null;
-  federatedActiveCount: number;
-}
-
-export interface TwoFactorConfigRecord {
-  enabled: boolean;
-  secret: string | null;
-  label: string;
-  account: string;
-  issuer: string;
-  lastUsedStep: number;
-  enforceOnMcp: boolean;
-  enabledAt: string | null;
-  pendingSecret: string | null;
-  pendingLabel: string | null;
-  pendingAccount: string | null;
-  pendingIssuer: string | null;
-  pendingExpiresAt: string | null;
-  sessionSigningKey: string;
-}
-
-export interface RecoveryCodeRecord {
-  id: string;
-  saltHex: string;
-  hashHex: string;
-  usedAt: string | null;
-}
-
-export interface TwoFactorSessionRecord {
-  id: string;
-  fingerprint: string;
-  tokenHash: string;
-  createdAt: string;
-  expiresAt: string;
-  revokedAt: string | null;
-}
-
-export interface TwoFactorAttemptRecord {
-  fingerprint: string;
-  failedAttempts: number;
-  lockedUntil: string | null;
-  updatedAt: string;
-}
-
-export interface WebAuthnCredentialRecord {
-  id: string;
-  label: string;
-  publicKeyPem: string;
-  algorithm: number;
-  signCount: number;
-  transports: string[];
-  prfSupported: boolean;
-  createdAt: string;
-  lastUsedAt: string | null;
-  revokedAt: string | null;
-}
-
-export interface AuthChallengeRecord {
-  id: string;
-  purpose: string;
-  challenge: string;
-  metadata: Record<string, unknown>;
-  expiresAt: string;
-  consumedAt: string | null;
-}
-
-export interface AuthSessionRecord {
-  idHash: string;
-  principalId: string;
-  principalLabel: string;
-  scopes: string[];
-  createdAt: string;
-  lastSeenAt: string;
-  expiresAt: string;
-  revokedAt: string | null;
-}
-
-export interface DeviceTokenRecord {
-  id: string;
-  label: string;
-  tokenHash: string;
-  scopes: string[];
-  createdBy: string;
-  createdAt: string;
-  expiresAt: string | null;
-  lastUsedAt: string | null;
-  revokedAt: string | null;
-}
-
-export interface AuthInviteRecord {
-  id: string;
-  label: string;
-  codeHash: string;
-  createdBy: string;
-  createdAt: string;
-  expiresAt: string;
-  consumedAt: string | null;
-}
-
-export interface TokenUsageRecord {
-  id: number;
-  taskId: string | null;
-  sessionId: string | null;
-  projectId: string | null;
-  projectName: string;
-  sessionTitle: string;
-  provider: string;
-  authSource: 'api_key' | 'oauth';
-  model: string;
-  inputTokens: number;
-  outputTokens: number;
-  thoughtTokens: number;
-  cachedTokens: number;
-  totalTokens: number;
-  estimatedCostUsd: number;
-  createdAt: string;
-}
-
-export interface RecordTokenUsageInput {
-  taskId?: string | null;
-  sessionId?: string | null;
-  projectId?: string | null;
-  projectName?: string;
-  sessionTitle?: string;
-  provider: string;
-  authSource: 'api_key' | 'oauth';
-  model: string;
-  inputTokens: number;
-  outputTokens: number;
-  thoughtTokens?: number;
-  cachedTokens?: number;
-  totalTokens: number;
-  estimatedCostUsd: number;
-  createdAt?: string;
-}
-
-export interface TaskRecord {
-  liveSearch?: boolean;
-  attachments?: import('../files/attachments.js').Attachment[];
-  id: string;
-  sessionId: string | null;
-  prompt: string;
-  status: TaskStatus;
-  position: number;
-  model: string;
-  thinkingBudget: number;
-  effort?: string;
-  clientCn: string;
-  clientRequestId?: string | null;
-  executionTarget: ExecutionTarget;
-  hostName: string;
-  hostOs: HostOs;
-  peerId: string | null;
-  injectionDepth?: number;
-  injectionSourceSessionId?: string | null;
-  retryCount: number;
-  maxRetries: number;
-  nextRetryAt: string | null;
-  lastError?: string | null;
-  createdAt: string;
-  startedAt: string | null;
-  completedAt: string | null;
-  error: string | null;
-}
-
-export type TaskEventType =
-  | 'thought_delta'
-  | 'content_delta'
-  | 'tool_call'
-  | 'tool_result'
-  | 'steering'
-  | 'status'
-  | 'file_ref';
-
-export interface TaskEventRecord {
-  id: number;
-  taskId: string;
-  seq: number;
-  type: TaskEventType;
-  payload: Record<string, unknown>;
-  createdAt: string;
-}
-
-export interface SteeringRecord {
-  id: string;
-  taskId: string;
-  content: string;
-  sourceSessionId?: string | null;
-  sourceTaskId?: string | null;
-  hopDepth?: number;
-  applied: boolean;
-  createdAt: string;
-  appliedAt: string | null;
-}
-
-export interface TaskDetail extends TaskRecord {
-  events: TaskEventRecord[];
-  steerings: SteeringRecord[];
-}
-
-export interface TaskCheckpoint {
-  version: 1;
-  engine: 'gemini' | 'codex';
-  turn: number;
-  history?: Array<Record<string, unknown>>;
-  totalAssistantText: string;
-  pendingCalls?: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }>;
-  completedResponses?: Array<{ name: string; response: Record<string, unknown> }>;
-  interruptedTool?: { name: string; args: Record<string, unknown> } | null;
-  codexToolSummary?: string[];
-  updatedAt: string;
-}
-
-export type HostActionStatus = 'pending' | 'done' | 'dismissed';
-export type HostActionPriority = 'low' | 'normal' | 'high' | 'critical';
-
-export interface HostActionRecord {
-  id: string;
-  dedupeKey: string | null;
-  sessionId: string | null;
-  taskId: string | null;
-  project: string;
-  category: string;
-  title: string;
-  reason: string;
-  instructions: string;
-  command: string | null;
-  priority: HostActionPriority;
-  status: HostActionStatus;
-  resolutionNote: string | null;
-  createdAt: string;
-  updatedAt: string;
-  resolvedAt: string | null;
-}
-
-export interface UpsertHostActionInput {
-  dedupeKey?: string | null;
-  sessionId?: string | null;
-  taskId?: string | null;
-  project?: string;
-  category?: string;
-  title: string;
-  reason: string;
-  instructions: string;
-  command?: string | null;
-  priority?: string;
-}
-
-export interface HostActionFilter {
-  status?: string;
-  project?: string;
-  category?: string;
-  limit?: number;
-}
-
-export interface UpdateHostActionPatch {
-  status?: string;
-  resolutionNote?: string | null;
-  title?: string;
-  reason?: string;
-  instructions?: string;
-  command?: string | null;
-  priority?: string;
-  category?: string;
-  project?: string;
-}
-
-export type JobWatchStatus = 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
-
-export interface JobWatchRecord {
-  id: string;
-  jobId: string;
-  sessionId: string | null;
-  model: string;
-  thinkingBudget: number;
-  effort?: string;
-  clientCn: string;
-  notifyFingerprint: string | null;
-  label: string;
-  goal: string;
-  handoffNote: string;
-  status: JobWatchStatus;
-  checkIntervalSec: number;
-  nextCheckAt: string;
-  stallThresholdSec: number;
-  errorPatterns: string[];
-  maxRestarts: number;
-  restartCount: number;
-  checkCount: number;
-  lastCheckedAt: string | null;
-  lastLogBytes: number;
-  lastWakeReason: string | null;
-  activeTaskId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  completedAt: string | null;
-}
-
-export interface CreateJobWatchInput {
-  jobId: string;
-  sessionId?: string | null;
-  model: string;
-  thinkingBudget?: number;
-  effort?: string;
-  clientCn?: string;
-  notifyFingerprint?: string | null;
-  label?: string;
-  goal: string;
-  handoffNote?: string;
-  checkIntervalSec: number;
-  stallThresholdSec?: number;
-  errorPatterns?: string[];
-  maxRestarts?: number;
-  initialLogBytes?: number;
-}
-
-export interface UpdateJobWatchPatch {
-  jobId?: string;
-  label?: string;
-  goal?: string;
-  handoffNote?: string;
-  status?: string;
-  checkIntervalSec?: number;
-  nextCheckAt?: string;
-  stallThresholdSec?: number;
-  errorPatterns?: string[];
-  maxRestarts?: number;
-  restartCount?: number;
-  incrementRestart?: boolean;
-  checkCount?: number;
-  incrementCheck?: boolean;
-  lastCheckedAt?: string | null;
-  lastLogBytes?: number;
-  lastWakeReason?: string | null;
-  activeTaskId?: string | null;
-}
-
-export const DEFAULT_WATCH_ERROR_PATTERNS: string[] = [
-  'FATAL',
-  'Traceback (most recent call last)',
-  'CUDA out of memory',
-  'OutOfMemoryError',
-  'Segmentation fault',
-  'SIGSEGV',
-  'panic:',
-  'UnhandledPromiseRejection'
-];
-
-func normalizeJobWatchStatus(raw?: string): JobWatchStatus {
-  const clean = (raw ?? 'active').trim().toLowerCase();
-  if (clean === 'active') return 'active';
-  if (clean === 'paused') return 'paused';
-  if (clean === 'completed') return 'completed';
-  if (clean === 'failed') return 'failed';
-  if (clean === 'cancelled') return 'cancelled';
-  throw new Error(`Invalid job watch status: ${raw ?? ''}`);
-}
-
-func clampCheckIntervalSec(raw: number): number {
-  if (!Number.isFinite(raw)) return 300.0;
-  return Math.max(15.0, Math.min(86_400.0, Math.round(raw)));
-}
-
-func clampStallThresholdSec(raw?: number): number {
-  if (raw === undefined || !Number.isFinite(raw)) return 1800.0;
-  if (raw <= 0.0) return 0.0;
-  return Math.max(30.0, Math.min(604_800.0, Math.round(raw)));
-}
-
-func sanitizeErrorPatterns(patterns?: string[]): string[] {
-  if (!Array.isArray(patterns)) return [...DEFAULT_WATCH_ERROR_PATTERNS];
-  const cleaned: string[] = [];
-  for (const p of patterns) {
-    const s = String(p ?? '').trim();
-    if (s && s.length <= 120 && !cleaned.includes(s)) {
-      cleaned.push(s);
-    }
-    if (cleaned.length >= 25) break;
-  }
-  return cleaned;
-}
-
-func normalizeHostActionPriority(raw?: string): HostActionPriority {
-  const clean = (raw ?? 'normal').trim().toLowerCase();
-  if (clean === 'critical') return 'critical';
-  if (clean === 'high') return 'high';
-  if (clean === 'low') return 'low';
-  return 'normal';
-}
-
-func normalizeHostActionStatus(raw?: string): HostActionStatus {
-  const clean = (raw ?? 'pending').trim().toLowerCase();
-  if (clean === 'pending') return 'pending';
-  if (clean === 'done') return 'done';
-  if (clean === 'dismissed') return 'dismissed';
-  throw new Error(`Invalid host action status: ${raw ?? ''}`);
-}
+export * from './types.js';
 
 export class DaemonDatabase {
   private db: DatabaseSync;
+  private authStore: AuthStore;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA synchronous = NORMAL;
-
-      CREATE TABLE IF NOT EXISTS projects (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        directory TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
-
-      CREATE TABLE IF NOT EXISTS tasks (
-        id TEXT PRIMARY KEY,
-        session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
-        prompt TEXT NOT NULL,
-        status TEXT NOT NULL,
-        position INTEGER NOT NULL,
-        model TEXT NOT NULL,
-        thinking_budget INTEGER NOT NULL,
-        client_cn TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        started_at TEXT,
-        completed_at TEXT,
-        error TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_tasks_status_pos ON tasks(status, position);
-
-      CREATE TABLE IF NOT EXISTS task_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        seq INTEGER NOT NULL,
-        type TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_task_events_task_seq ON task_events(task_id, seq);
-
-      CREATE TABLE IF NOT EXISTS steering_messages (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        content TEXT NOT NULL,
-        applied INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        applied_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_steering_task ON steering_messages(task_id, applied);
-
-      CREATE TABLE IF NOT EXISTS audit_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        client_fingerprint TEXT NOT NULL,
-        client_cn TEXT NOT NULL,
-        action TEXT NOT NULL,
-        detail TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS host_actions (
-        id TEXT PRIMARY KEY,
-        dedupe_key TEXT UNIQUE,
-        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-        project TEXT NOT NULL DEFAULT '',
-        category TEXT NOT NULL DEFAULT 'ops',
-        title TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        instructions TEXT NOT NULL,
-        command TEXT,
-        priority TEXT NOT NULL DEFAULT 'normal',
-        status TEXT NOT NULL DEFAULT 'pending',
-        resolution_note TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        resolved_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_host_actions_status ON host_actions(status, priority, updated_at);
-
-      CREATE TABLE IF NOT EXISTS task_checkpoints (
-        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-        checkpoint_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS job_watches (
-        id TEXT PRIMARY KEY,
-        job_id TEXT NOT NULL,
-        session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
-        model TEXT NOT NULL,
-        thinking_budget INTEGER NOT NULL DEFAULT 4096,
-        effort TEXT,
-        client_cn TEXT NOT NULL DEFAULT 'supervisor',
-        notify_fp TEXT,
-        label TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        handoff_note TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active',
-        check_interval_sec INTEGER NOT NULL DEFAULT 300,
-        next_check_at TEXT NOT NULL,
-        stall_threshold_sec INTEGER NOT NULL DEFAULT 1800,
-        error_patterns_json TEXT NOT NULL DEFAULT '[]',
-        max_restarts INTEGER NOT NULL DEFAULT 3,
-        restart_count INTEGER NOT NULL DEFAULT 0,
-        check_count INTEGER NOT NULL DEFAULT 0,
-        last_checked_at TEXT,
-        last_log_bytes INTEGER NOT NULL DEFAULT 0,
-        last_wake_reason TEXT,
-        active_task_id TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        completed_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_job_watches_status_next ON job_watches(status, next_check_at);
-
-      CREATE TABLE IF NOT EXISTS two_factor_config (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        enabled INTEGER NOT NULL DEFAULT 0,
-        secret TEXT,
-        label TEXT NOT NULL DEFAULT 'Authenticator App',
-        account TEXT NOT NULL DEFAULT 'operator',
-        issuer TEXT NOT NULL DEFAULT 'Milo',
-        last_used_step INTEGER NOT NULL DEFAULT -1,
-        enforce_on_mcp INTEGER NOT NULL DEFAULT 1,
-        enabled_at TEXT,
-        pending_secret TEXT,
-        pending_label TEXT,
-        pending_account TEXT,
-        pending_issuer TEXT,
-        pending_expires_at TEXT,
-        session_signing_key TEXT NOT NULL DEFAULT ''
-      );
-
-      CREATE TABLE IF NOT EXISTS two_factor_recovery_codes (
-        id TEXT PRIMARY KEY,
-        salt_hex TEXT NOT NULL,
-        hash_hex TEXT NOT NULL,
-        used_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS two_factor_sessions (
-        id TEXT PRIMARY KEY,
-        fingerprint TEXT NOT NULL,
-        token_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        revoked_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_2fa_sessions_fp ON two_factor_sessions(fingerprint, expires_at);
-
-      CREATE TABLE IF NOT EXISTS two_factor_attempts (
-        fingerprint TEXT PRIMARY KEY,
-        failed_attempts INTEGER NOT NULL DEFAULT 0,
-        locked_until TEXT,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS token_usage (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-        project_name TEXT NOT NULL DEFAULT 'General',
-        session_title TEXT NOT NULL DEFAULT 'General',
-        provider TEXT NOT NULL,
-        auth_source TEXT NOT NULL DEFAULT 'api_key',
-        model TEXT NOT NULL,
-        input_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0,
-        thought_tokens INTEGER NOT NULL DEFAULT 0,
-        cached_tokens INTEGER NOT NULL DEFAULT 0,
-        total_tokens INTEGER NOT NULL DEFAULT 0,
-        estimated_cost_usd REAL NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);
-      CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id);
-      CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project_id);
-
-      CREATE TABLE IF NOT EXISTS daemon_settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS webauthn_credentials (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        public_key_pem TEXT NOT NULL,
-        algorithm INTEGER NOT NULL,
-        sign_count INTEGER NOT NULL DEFAULT 0,
-        transports_json TEXT,
-        prf_supported INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        last_used_at TEXT,
-        revoked_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS auth_challenges (
-        id TEXT PRIMARY KEY,
-        purpose TEXT NOT NULL,
-        challenge TEXT NOT NULL,
-        metadata_json TEXT,
-        expires_at TEXT NOT NULL,
-        consumed_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires ON auth_challenges(expires_at);
-
-      CREATE TABLE IF NOT EXISTS auth_sessions (
-        id_hash TEXT PRIMARY KEY,
-        principal_id TEXT NOT NULL,
-        principal_label TEXT NOT NULL,
-        scopes_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        last_seen_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        revoked_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_auth_sessions_principal ON auth_sessions(principal_id);
-      CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
-
-      CREATE TABLE IF NOT EXISTS device_tokens (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        token_hash TEXT NOT NULL,
-        scopes_json TEXT NOT NULL,
-        created_by TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        expires_at TEXT,
-        last_used_at TEXT,
-        revoked_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_device_tokens_created ON device_tokens(created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS auth_invites (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        code_hash TEXT NOT NULL,
-        created_by TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        consumed_at TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_auth_invites_code_hash ON auth_invites(code_hash);
-
-      CREATE TABLE IF NOT EXISTS federation_peers (
-        peer_id TEXT PRIMARY KEY,
-        host_name TEXT NOT NULL,
-        host_os TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'online',
-        arch TEXT,
-        agents_json TEXT NOT NULL DEFAULT '[]',
-        last_seen_at TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-    `);
-
-    # Safe migration: allow project_id NULL on sessions created by older schemas
-    const sessionCols = this.db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string; notnull: number }>;
-    const projCol = sessionCols.find((c) => c.name === 'project_id');
-    if (projCol && Number(projCol.notnull) === 1.0) {
-      this.db.exec(`PRAGMA foreign_keys = OFF`);
-      try {
-        this.db.exec(`
-          BEGIN IMMEDIATE;
-          CREATE TABLE sessions_v2 (
-            id TEXT PRIMARY KEY,
-            project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
-            title TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-          INSERT INTO sessions_v2 (id, project_id, title, created_at, updated_at)
-          SELECT id, project_id, title, created_at, updated_at FROM sessions;
-          DROP TABLE sessions;
-          ALTER TABLE sessions_v2 RENAME TO sessions;
-          CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
-          COMMIT;
-        `);
-      } catch (err) {
-        this.db.exec(`ROLLBACK`);
-        throw err;
-      } finally {
-        this.db.exec(`PRAGMA foreign_keys = ON`);
-      }
-    }
-
-    const sessionColsAfter = this.db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>;
-    if (!sessionColsAfter.some((c) => c.name === 'execution_target')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'local'`);
-    }
-    if (!sessionColsAfter.some((c) => c.name === 'host_name')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN host_name TEXT NOT NULL DEFAULT 'Cloud VM'`);
-    }
-    if (!sessionColsAfter.some((c) => c.name === 'host_os')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN host_os TEXT NOT NULL DEFAULT 'cloud'`);
-    }
-    if (!sessionColsAfter.some((c) => c.name === 'peer_id')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN peer_id TEXT`);
-    }
-    # Safe migration: session lineage & branch context columns
-    if (!sessionColsAfter.some((c) => c.name === 'parent_session_id')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL`);
-    }
-    if (!sessionColsAfter.some((c) => c.name === 'branched_from_task_id')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN branched_from_task_id TEXT`);
-    }
-    if (!sessionColsAfter.some((c) => c.name === 'branched_at')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN branched_at TEXT`);
-    }
-    if (!sessionColsAfter.some((c) => c.name === 'branch_parent_title')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN branch_parent_title TEXT`);
-    }
-    if (!sessionColsAfter.some((c) => c.name === 'branch_context_json')) {
-      this.db.exec(`ALTER TABLE sessions ADD COLUMN branch_context_json TEXT`);
-    }
-    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id, created_at)`);
-
-    # Safe migration for existing databases created before session_id existed
-    const cols = this.db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>;
-    this.db.exec('CREATE TABLE IF NOT EXISTS push_subscriptions (fingerprint TEXT PRIMARY KEY, subscription TEXT NOT NULL)');
-    if (!cols.some(c => c.name === 'notify_fp')) this.db.exec('ALTER TABLE tasks ADD COLUMN notify_fp TEXT');
-    if (!cols.some(c => c.name === 'live_search')) this.db.exec('ALTER TABLE tasks ADD COLUMN live_search INTEGER DEFAULT 0');
-    if (!cols.some((c) => c.name === 'attachments')) this.db.exec('ALTER TABLE tasks ADD COLUMN attachments TEXT');
-    if (!cols.some((c) => c.name === 'effort')) this.db.exec('ALTER TABLE tasks ADD COLUMN effort TEXT');
-    if (!cols.some((c) => c.name === 'session_id')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE`);
-    }
-    if (!cols.some((c) => c.name === 'client_request_id')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN client_request_id TEXT`);
-    }
-    if (!cols.some((c) => c.name === 'execution_target')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'local'`);
-    }
-    if (!cols.some((c) => c.name === 'host_name')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN host_name TEXT NOT NULL DEFAULT 'Cloud VM'`);
-    }
-    if (!cols.some((c) => c.name === 'host_os')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN host_os TEXT NOT NULL DEFAULT 'cloud'`);
-    }
-    if (!cols.some((c) => c.name === 'peer_id')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN peer_id TEXT`);
-    }
-    if (!cols.some((c) => c.name === 'retry_count')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
-    }
-    if (!cols.some((c) => c.name === 'max_retries')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 20`);
-    }
-    if (!cols.some((c) => c.name === 'next_retry_at')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN next_retry_at TEXT`);
-    }
-    if (!cols.some((c) => c.name === 'last_error')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN last_error TEXT`);
-    }
-    if (!cols.some((c) => c.name === 'injection_depth')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN injection_depth INTEGER NOT NULL DEFAULT 0`);
-    }
-    if (!cols.some((c) => c.name === 'injection_source_session_id')) {
-      this.db.exec(`ALTER TABLE tasks ADD COLUMN injection_source_session_id TEXT`);
-    }
-    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)`);
-    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_req ON tasks(client_request_id) WHERE client_request_id IS NOT NULL`);
-    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_retry_due ON tasks(status, next_retry_at)`);
-    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_execution_target ON tasks(execution_target, status)`);
-
-    const steerCols = this.db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>;
-    if (!steerCols.some((c) => c.name === 'client_request_id')) {
-      this.db.exec(`ALTER TABLE steering_messages ADD COLUMN client_request_id TEXT`);
-    }
-    if (!steerCols.some((c) => c.name === 'source_session_id')) {
-      this.db.exec(`ALTER TABLE steering_messages ADD COLUMN source_session_id TEXT`);
-    }
-    if (!steerCols.some((c) => c.name === 'source_task_id')) {
-      this.db.exec(`ALTER TABLE steering_messages ADD COLUMN source_task_id TEXT`);
-    }
-    if (!steerCols.some((c) => c.name === 'hop_depth')) {
-      this.db.exec(`ALTER TABLE steering_messages ADD COLUMN hop_depth INTEGER NOT NULL DEFAULT 0`);
-    }
-    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_steering_client_req ON steering_messages(task_id, client_request_id) WHERE client_request_id IS NOT NULL`);
+    initializeDatabaseSchema(this.db);
+    this.authStore = new AuthStore(this.db);
   }
 
   checkpointWal(): void {
@@ -879,30 +96,7 @@ export class DaemonDatabase {
   }
 
   verifySchema(): { ok: boolean; missing: string[] } {
-    const missing: string[] = [];
-    try {
-      const sCols = new Set(
-        (this.db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>).map((c) => c.name)
-      );
-      for (const req of ['parent_session_id', 'branched_from_task_id', 'branched_at', 'branch_parent_title', 'branch_context_json']) {
-        if (!sCols.has(req)) missing.push(`sessions.${req}`);
-      }
-      const tCols = new Set(
-        (this.db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>).map((c) => c.name)
-      );
-      for (const req of ['injection_depth', 'injection_source_session_id']) {
-        if (!tCols.has(req)) missing.push(`tasks.${req}`);
-      }
-      const stCols = new Set(
-        (this.db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>).map((c) => c.name)
-      );
-      for (const req of ['source_session_id', 'source_task_id', 'hop_depth']) {
-        if (!stCols.has(req)) missing.push(`steering_messages.${req}`);
-      }
-    } catch {
-      return { ok: false, missing: ['pragma_failed'] };
-    }
-    return { ok: missing.length === 0, missing };
+    return verifyDatabaseSchema(this.db);
   }
 
   notificationTarget(id: string) {
@@ -1816,7 +1010,7 @@ export class DaemonDatabase {
       id: Number(r.id),
       taskId: String(r.task_id),
       seq: Number(r.seq),
-      type: String(r.type) as TaskEventType,
+      type: asTaskEventType(r.type),
       payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
       createdAt: String(r.created_at)
     }));
@@ -2872,7 +2066,7 @@ export class DaemonDatabase {
     };
   }
 
-  # --- Zero-.p12 Auth: WebAuthn Credentials, Challenges, Sessions, Device Tokens, Invites ---
+  # --- Zero-.p12 Auth: Delegated to AuthStore ---
 
   createWebAuthnCredential(input: {
     id: string;
@@ -2883,117 +2077,40 @@ export class DaemonDatabase {
     transports?: string[];
     prfSupported?: boolean;
   }): WebAuthnCredentialRecord {
-    const now = new Date().toISOString();
-    const transports = Array.isArray(input.transports) ? input.transports.map(String) : [];
-    const signCount = Number.isFinite(input.signCount) ? Math.max(0.0, Math.trunc(input.signCount!)) : 0.0;
-    this.db
-      .prepare(
-        `INSERT INTO webauthn_credentials (id, label, public_key_pem, algorithm, sign_count, transports_json, prf_supported, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.id,
-        input.label.trim() || 'Passkey',
-        input.publicKeyPem,
-        Math.trunc(input.algorithm),
-        signCount,
-        JSON.stringify(transports),
-        input.prfSupported ? 1 : 0,
-        now
-      );
-    return this.getWebAuthnCredential(input.id)!;
+    return this.authStore.createWebAuthnCredential(input);
   }
 
   getWebAuthnCredential(id: string): WebAuthnCredentialRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM webauthn_credentials WHERE id = ?`)
-      .get(id) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return this.mapWebAuthnCredential(row);
+    return this.authStore.getWebAuthnCredential(id);
   }
 
   listWebAuthnCredentials(includeRevoked = false): WebAuthnCredentialRecord[] {
-    const sql = includeRevoked
-      ? `SELECT * FROM webauthn_credentials ORDER BY created_at DESC`
-      : `SELECT * FROM webauthn_credentials WHERE revoked_at IS NULL ORDER BY created_at DESC`;
-    const rows = this.db.prepare(sql).all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapWebAuthnCredential(r));
+    return this.authStore.listWebAuthnCredentials(includeRevoked);
   }
 
   updateWebAuthnCredentialSignCount(id: string, signCount: number, prfSupported?: boolean): void {
-    const now = new Date().toISOString();
-    if (typeof prfSupported === 'boolean') {
-      this.db
-        .prepare(`UPDATE webauthn_credentials SET sign_count = ?, prf_supported = ?, last_used_at = ? WHERE id = ?`)
-        .run(Math.max(0.0, Math.trunc(signCount)), prfSupported ? 1 : 0, now, id);
-    } else {
-      this.db
-        .prepare(`UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?`)
-        .run(Math.max(0.0, Math.trunc(signCount)), now, id);
-    }
+    this.authStore.updateWebAuthnCredentialSignCount(id, signCount, prfSupported);
   }
 
   revokeWebAuthnCredential(id: string): boolean {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(`UPDATE webauthn_credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
-      .run(now, id);
-    return Number(res.changes) > 0.0;
+    return this.authStore.revokeWebAuthnCredential(id);
   }
 
   createAuthChallenge(input: {
+    id: string;
     purpose: string;
     challenge: string;
-    metadata?: Record<string, unknown>;
+    rpId: string;
+    origin: string;
+    userHandle?: string | null;
+    metadata?: Record<string, unknown> | null;
     ttlSeconds?: number;
   }): AuthChallengeRecord {
-    const nowMs = Date.now();
-    const id = `chg_${crypto.randomBytes(12).toString('hex')}`;
-    const ttlMs = Math.max(30.0, Math.min(3600.0, Math.trunc(input.ttlSeconds ?? 300.0))) * 1000.0;
-    const expiresAt = new Date(nowMs + ttlMs).toISOString();
-    # opportunistic cleanup of stale challenges
-    this.db.prepare(`DELETE FROM auth_challenges WHERE expires_at < ?`).run(new Date(nowMs - 60_000.0).toISOString());
-    this.db
-      .prepare(
-        `INSERT INTO auth_challenges (id, purpose, challenge, metadata_json, expires_at)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(id, input.purpose, input.challenge, JSON.stringify(input.metadata ?? {}), expiresAt);
-    return {
-      id,
-      purpose: input.purpose,
-      challenge: input.challenge,
-      metadata: input.metadata ?? {},
-      expiresAt,
-      consumedAt: null
-    };
+    return this.authStore.createAuthChallenge(input);
   }
 
   consumeAuthChallenge(id: string, expectedPurpose: string): AuthChallengeRecord | null {
-    const now = new Date().toISOString();
-    const row = this.db
-      .prepare(
-        `SELECT * FROM auth_challenges
-         WHERE id = ? AND purpose = ? AND consumed_at IS NULL AND expires_at > ?`
-      )
-      .get(id, expectedPurpose, now) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    const res = this.db
-      .prepare(`UPDATE auth_challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
-      .run(now, id);
-    if (Number(res.changes) === 0.0) return null;
-    let metadata: Record<string, unknown> = {};
-    if (row.metadata_json) {
-      try { metadata = JSON.parse(String(row.metadata_json)) as Record<string, unknown>; } catch { /* ignore */ }
-    }
-    return {
-      id: String(row.id),
-      purpose: String(row.purpose),
-      challenge: String(row.challenge),
-      metadata,
-      expiresAt: String(row.expires_at),
-      consumedAt: now
-    };
+    return this.authStore.consumeAuthChallenge(id, expectedPurpose);
   }
 
   createAuthSession(input: {
@@ -3003,254 +2120,80 @@ export class DaemonDatabase {
     scopes: string[];
     ttlSeconds?: number;
   }): AuthSessionRecord {
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const ttlMs = Math.max(300.0, Math.trunc(input.ttlSeconds ?? 604800.0)) * 1000.0;
-    const expiresAt = new Date(nowMs + ttlMs).toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO auth_sessions (id_hash, principal_id, principal_label, scopes_json, created_at, last_seen_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(input.idHash, input.principalId, input.principalLabel, JSON.stringify(input.scopes), now, now, expiresAt);
-    return {
-      idHash: input.idHash,
-      principalId: input.principalId,
-      principalLabel: input.principalLabel,
-      scopes: input.scopes,
-      createdAt: now,
-      lastSeenAt: now,
-      expiresAt,
-      revokedAt: null
-    };
+    return this.authStore.createAuthSession(input);
   }
 
   getAuthSessionByHash(idHash: string): AuthSessionRecord | null {
-    const now = new Date().toISOString();
-    const row = this.db
-      .prepare(
-        `SELECT * FROM auth_sessions
-         WHERE id_hash = ? AND revoked_at IS NULL AND expires_at > ?`
-      )
-      .get(idHash, now) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return this.mapAuthSession(row);
+    return this.authStore.getAuthSessionByHash(idHash);
   }
 
   touchAuthSession(idHash: string): void {
-    const now = new Date().toISOString();
-    this.db.prepare(`UPDATE auth_sessions SET last_seen_at = ? WHERE id_hash = ?`).run(now, idHash);
+    this.authStore.touchAuthSession(idHash);
   }
 
   listActiveAuthSessions(): AuthSessionRecord[] {
-    const now = new Date().toISOString();
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM auth_sessions
-         WHERE revoked_at IS NULL AND expires_at > ?
-         ORDER BY last_seen_at DESC`
-      )
-      .all(now) as Record<string, unknown>[];
-    return rows.map((r) => this.mapAuthSession(r));
+    return this.authStore.listActiveAuthSessions();
   }
 
   revokeAuthSession(idHash: string): boolean {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE id_hash = ? AND revoked_at IS NULL`)
-      .run(now, idHash);
-    return Number(res.changes) > 0.0;
+    return this.authStore.revokeAuthSession(idHash);
   }
 
   revokeAuthSessionsByPrincipal(principalId: string): number {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL`)
-      .run(now, principalId);
-    return Number(res.changes);
+    return this.authStore.revokeAuthSessionsByPrincipal(principalId);
   }
 
   createDeviceToken(input: {
-    id: string;
+    id?: string;
     label: string;
     tokenHash: string;
     scopes: string[];
     createdBy: string;
     expiresAt?: string | null;
   }): DeviceTokenRecord {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO device_tokens (id, label, token_hash, scopes_json, created_by, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.id,
-        input.label.trim() || 'device-token',
-        input.tokenHash,
-        JSON.stringify(input.scopes),
-        input.createdBy,
-        now,
-        input.expiresAt ?? null
-      );
-    return this.getDeviceToken(input.id)!;
+    return this.authStore.createDeviceToken(input);
   }
 
   getDeviceToken(id: string): DeviceTokenRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM device_tokens WHERE id = ?`)
-      .get(id) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return this.mapDeviceToken(row);
+    return this.authStore.getDeviceToken(id);
   }
 
   listDeviceTokens(includeRevoked = false): DeviceTokenRecord[] {
-    const sql = includeRevoked
-      ? `SELECT * FROM device_tokens ORDER BY created_at DESC`
-      : `SELECT * FROM device_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC`;
-    const rows = this.db.prepare(sql).all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapDeviceToken(r));
+    return this.authStore.listDeviceTokens(includeRevoked);
   }
 
   touchDeviceToken(id: string): void {
-    const now = new Date().toISOString();
-    this.db.prepare(`UPDATE device_tokens SET last_used_at = ? WHERE id = ?`).run(now, id);
+    this.authStore.touchDeviceToken(id);
   }
 
   revokeDeviceToken(id: string): boolean {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(`UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
-      .run(now, id);
-    return Number(res.changes) > 0.0;
+    return this.authStore.revokeDeviceToken(id);
   }
 
   createAuthInvite(input: {
+    id?: string;
     label: string;
     codeHash: string;
     createdBy: string;
     ttlSeconds?: number;
   }): AuthInviteRecord {
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const id = `inv_${crypto.randomBytes(8).toString('hex')}`;
-    const ttlMs = Math.max(60.0, Math.min(86400.0, Math.trunc(input.ttlSeconds ?? 600.0))) * 1000.0;
-    const expiresAt = new Date(nowMs + ttlMs).toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO auth_invites (id, label, code_hash, created_by, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(id, input.label.trim() || 'New Device', input.codeHash, input.createdBy, now, expiresAt);
-    return {
-      id,
-      label: input.label.trim() || 'New Device',
-      codeHash: input.codeHash,
-      createdBy: input.createdBy,
-      createdAt: now,
-      expiresAt,
-      consumedAt: null
-    };
+    return this.authStore.createAuthInvite(input);
   }
 
   peekAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null {
-    const now = new Date().toISOString();
-    const row = this.db
-      .prepare(`SELECT * FROM auth_invites WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?`)
-      .get(codeHash, now) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return this.mapAuthInvite(row);
+    return this.authStore.peekAuthInviteByCodeHash(codeHash);
   }
 
   consumeAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null {
-    const now = new Date().toISOString();
-    const row = this.db
-      .prepare(`SELECT * FROM auth_invites WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?`)
-      .get(codeHash, now) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    const res = this.db
-      .prepare(`UPDATE auth_invites SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
-      .run(now, String(row.id));
-    if (Number(res.changes) === 0.0) return null;
-    return { ...this.mapAuthInvite(row), consumedAt: now };
+    return this.authStore.consumeAuthInviteByCodeHash(codeHash);
   }
 
   listAuthInvites(): AuthInviteRecord[] {
-    const now = new Date().toISOString();
-    const rows = this.db
-      .prepare(`SELECT * FROM auth_invites WHERE consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC`)
-      .all(now) as Record<string, unknown>[];
-    return rows.map((r) => this.mapAuthInvite(r));
+    return this.authStore.listAuthInvites();
   }
 
   revokeAuthInvite(id: string): boolean {
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare(`UPDATE auth_invites SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
-      .run(now, id);
-    return Number(res.changes) > 0.0;
-  }
-
-  private mapWebAuthnCredential(r: Record<string, unknown>): WebAuthnCredentialRecord {
-    let transports: string[] = [];
-    if (r.transports_json) {
-      try { transports = JSON.parse(String(r.transports_json)) as string[]; } catch { /* ignore */ }
-    }
-    return {
-      id: String(r.id),
-      label: String(r.label),
-      publicKeyPem: String(r.public_key_pem),
-      algorithm: Number(r.algorithm),
-      signCount: Number(r.sign_count ?? 0),
-      transports,
-      prfSupported: Number(r.prf_supported ?? 0) === 1.0,
-      createdAt: String(r.created_at),
-      lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
-      revokedAt: r.revoked_at ? String(r.revoked_at) : null
-    };
-  }
-
-  private mapAuthSession(r: Record<string, unknown>): AuthSessionRecord {
-    let scopes: string[] = [];
-    try { scopes = JSON.parse(String(r.scopes_json)) as string[]; } catch { /* ignore */ }
-    return {
-      idHash: String(r.id_hash),
-      principalId: String(r.principal_id),
-      principalLabel: String(r.principal_label),
-      scopes,
-      createdAt: String(r.created_at),
-      lastSeenAt: String(r.last_seen_at),
-      expiresAt: String(r.expires_at),
-      revokedAt: r.revoked_at ? String(r.revoked_at) : null
-    };
-  }
-
-  private mapDeviceToken(r: Record<string, unknown>): DeviceTokenRecord {
-    let scopes: string[] = [];
-    try { scopes = JSON.parse(String(r.scopes_json)) as string[]; } catch { /* ignore */ }
-    return {
-      id: String(r.id),
-      label: String(r.label),
-      tokenHash: String(r.token_hash),
-      scopes,
-      createdBy: String(r.created_by),
-      createdAt: String(r.created_at),
-      expiresAt: r.expires_at ? String(r.expires_at) : null,
-      lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
-      revokedAt: r.revoked_at ? String(r.revoked_at) : null
-    };
-  }
-
-  private mapAuthInvite(r: Record<string, unknown>): AuthInviteRecord {
-    return {
-      id: String(r.id),
-      label: String(r.label),
-      codeHash: String(r.code_hash),
-      createdBy: String(r.created_by),
-      createdAt: String(r.created_at),
-      expiresAt: String(r.expires_at),
-      consumedAt: r.consumed_at ? String(r.consumed_at) : null
-    };
+    return this.authStore.revokeAuthInvite(id);
   }
 
   private mapTask(r: Record<string, unknown>): TaskRecord {
@@ -3268,7 +2211,7 @@ export class DaemonDatabase {
       id: String(r.id),
       sessionId: r.session_id ? String(r.session_id) : null,
       prompt: String(r.prompt),
-      status: String(r.status) as TaskStatus,
+      status: asTaskStatus(r.status),
       position: Number(r.position),
       model: String(r.model),
       thinkingBudget: Number(r.thinking_budget),

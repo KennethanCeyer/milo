@@ -1,0 +1,239 @@
+import { memo } from 'react';
+import { TapButton } from './TapButton';
+import { ExecutionHostBadge } from './ExecutionHostBadge';
+import type { HostActionRecord, JobWatchSnapshot, SessionRecord, TaskRecord } from '../api/client';
+import type { AppTab } from '../utils/router';
+
+interface AppTopBarProps {
+  tab: AppTab;
+  inSessionView: boolean;
+  missingSessionRoute: boolean;
+  inSessionFilesView: boolean;
+  inStandaloneSubdirFiles: boolean;
+  activeSession: SessionRecord | null;
+  activeSessionId: string | null;
+  routeFilePath: string | null;
+  activeTask: TaskRecord | null;
+  nextQueuedTask: TaskRecord | null;
+  pendingTotal: number;
+  jobWatches: JobWatchSnapshot[];
+  hostActions: HostActionRecord[];
+  effectiveTheme: 'light' | 'dark';
+  onBackToSessions: () => void;
+  onBackToSession: () => void;
+  onBackToParentFolder: () => void;
+  onOpenNewSession: () => void;
+  onOpenSessionFiles: (sessionId: string) => void;
+  onOpenQueue: () => void;
+  onOpenJobWatches: () => void;
+  onOpenUsage: () => void;
+  onOpenHostActions: () => void;
+  onToggleTheme: () => void;
+  onOpenSettings: () => void;
+}
+
+export const AppTopBar = memo(function AppTopBar({
+  tab,
+  inSessionView,
+  missingSessionRoute,
+  inSessionFilesView,
+  inStandaloneSubdirFiles,
+  activeSession,
+  activeSessionId,
+  routeFilePath,
+  activeTask,
+  nextQueuedTask,
+  pendingTotal,
+  jobWatches,
+  hostActions,
+  effectiveTheme,
+  onBackToSessions,
+  onBackToSession,
+  onBackToParentFolder,
+  onOpenNewSession,
+  onOpenSessionFiles,
+  onOpenQueue,
+  onOpenJobWatches,
+  onOpenUsage,
+  onOpenHostActions,
+  onToggleTheme,
+  onOpenSettings
+}: AppTopBarProps) {
+  const activeWatchesCount = jobWatches.filter((w) => w.status === 'active').length;
+  const pendingHostActionsCount = hostActions.filter((a) => a.status === 'pending').length;
+  const hostSource = activeTask ?? nextQueuedTask ?? activeSession;
+
+  return (
+    <header className="top-bar">
+      <div className="top-bar-brand">
+        {inSessionView && activeSession ? (
+          <>
+            <TapButton
+              type="button"
+              className="icon-btn"
+              aria-label="Back to sessions"
+              style={{ marginLeft: '-8px' }}
+              onClick={onBackToSessions}
+            >
+              <i className="ri-arrow-left-s-line" aria-hidden="true" />
+            </TapButton>
+            <div className="top-session-info">
+              <span className="brand-title">{activeSession.title}</span>
+              <div className="top-session-meta">
+                <span className="mono top-session-sub">
+                  {activeSession.projectId
+                    ? `${activeSession.projectName} · /${activeSession.projectDirectory}`
+                    : 'General · No project'}
+                </span>
+                {hostSource && (
+                  <ExecutionHostBadge
+                    executionTarget={hostSource.executionTarget}
+                    hostName={hostSource.hostName}
+                    hostOs={hostSource.hostOs}
+                    peerId={hostSource.peerId}
+                    compact
+                    testId="session-header-host-badge"
+                  />
+                )}
+              </div>
+            </div>
+          </>
+        ) : missingSessionRoute ? (
+          <>
+            <TapButton
+              type="button"
+              className="icon-btn"
+              aria-label="Back to sessions"
+              style={{ marginLeft: '-8px' }}
+              onClick={onBackToSessions}
+            >
+              <i className="ri-arrow-left-s-line" aria-hidden="true" />
+            </TapButton>
+            <span className="brand-title">Session</span>
+          </>
+        ) : inSessionFilesView ? (
+          <>
+            <TapButton
+              type="button"
+              className="icon-btn"
+              aria-label="Back to session"
+              data-testid="back-to-session-btn"
+              style={{ marginLeft: '-8px' }}
+              onClick={onBackToSession}
+            >
+              <i className="ri-arrow-left-s-line" aria-hidden="true" />
+            </TapButton>
+            <div className="top-session-info">
+              <span className="brand-title">Files</span>
+              <span className="mono top-session-sub">
+                {activeSession ? activeSession.title : activeSessionId}
+              </span>
+            </div>
+          </>
+        ) : inStandaloneSubdirFiles ? (
+          <>
+            <TapButton
+              type="button"
+              className="icon-btn"
+              aria-label="Back to parent folder"
+              data-testid="explorer-back-btn"
+              style={{ marginLeft: '-8px' }}
+              onClick={onBackToParentFolder}
+            >
+              <i className="ri-arrow-left-s-line" aria-hidden="true" />
+            </TapButton>
+            <div className="top-session-info">
+              <span className="brand-title">Files</span>
+              <span className="mono top-session-sub">/{routeFilePath}</span>
+            </div>
+          </>
+        ) : tab === 'files' ? (
+          <span className="brand-title">Files</span>
+        ) : (
+          <span className="brand-title">Milo</span>
+        )}
+      </div>
+
+      <div className="top-bar-actions">
+        {tab === 'sessions' && !inSessionView && !missingSessionRoute && (
+          <TapButton
+            type="button"
+            className="icon-btn"
+            aria-label="New session"
+            data-testid="top-new-session-btn"
+            onClick={onOpenNewSession}
+          >
+            <i className="ri-add-line" aria-hidden="true" />
+          </TapButton>
+        )}
+        {inSessionView && activeSession && (
+          <>
+            <TapButton
+              type="button"
+              className="icon-btn"
+              aria-label="Open files"
+              onClick={() => onOpenSessionFiles(activeSession.id)}
+            >
+              <i className="ri-folder-3-line" aria-hidden="true" />
+            </TapButton>
+            <TapButton
+              type="button"
+              className={`action-pill ${pendingTotal > 0 ? 'accent' : ''}`}
+              aria-label="Open queue"
+              data-testid="inline-queue-btn"
+              onClick={onOpenQueue}
+            >
+              <i className="ri-stack-line" aria-hidden="true" />
+              <span className="mono">{pendingTotal}</span>
+            </TapButton>
+          </>
+        )}
+        <TapButton
+          type="button"
+          className={activeWatchesCount > 0 ? 'action-pill accent' : 'icon-btn'}
+          aria-label="Long-running jobs"
+          data-testid="job-watches-btn"
+          onClick={onOpenJobWatches}
+        >
+          <i className="ri-pulse-line" aria-hidden="true" />
+          {activeWatchesCount > 0 ? <span className="mono">{activeWatchesCount}</span> : null}
+        </TapButton>
+        <TapButton
+          type="button"
+          className="icon-btn"
+          aria-label="Token usage and cost"
+          data-testid="usage-btn"
+          onClick={onOpenUsage}
+        >
+          <i className="ri-pie-chart-2-line" aria-hidden="true" />
+        </TapButton>
+        <TapButton
+          type="button"
+          className={pendingHostActionsCount > 0 ? 'action-pill accent' : 'icon-btn'}
+          aria-label="External host actions"
+          data-testid="host-actions-btn"
+          onClick={onOpenHostActions}
+        >
+          <i className="ri-task-line" aria-hidden="true" />
+          {pendingHostActionsCount > 0 ? <span className="mono">{pendingHostActionsCount}</span> : null}
+        </TapButton>
+        <TapButton
+          type="button"
+          className="icon-btn"
+          aria-label="Toggle theme"
+          onClick={onToggleTheme}
+        >
+          <i className={effectiveTheme === 'dark' ? 'ri-sun-line' : 'ri-moon-line'} aria-hidden="true" />
+        </TapButton>
+        <TapButton
+          type="button"
+          className="icon-btn"
+          aria-label="Agent and security settings"
+          onClick={onOpenSettings}
+        >
+          <i className="ri-equalizer-2-line" aria-hidden="true" />
+        </TapButton>
+      </div>
+    </header>
+  );
+});

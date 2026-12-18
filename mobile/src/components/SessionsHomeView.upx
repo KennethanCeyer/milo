@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { StatusBadge } from 'wrapup';
 import { TapButton } from './TapButton';
 import { ExecutionHostBadge } from './ExecutionHostBadge';
@@ -161,6 +161,24 @@ export func SessionsHomeView({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [olderProjectsOpen, setOlderProjectsOpen] = useState(false);
   const [emptyProjectsOpen, setEmptyProjectsOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const active = document.activeElement;
+      const tag = active?.tagName ?? '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (active as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      if (searchInputRef.current) {
+        e.preventDefault();
+        searchInputRef.current.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const toggleGroupExpanded = (groupKey: string) => {
     setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
@@ -190,6 +208,9 @@ export func SessionsHomeView({
           ses.title,
           ses.projectName ?? '',
           ses.projectDirectory ?? '',
+          ses.hostName ?? '',
+          ses.hostOs ?? '',
+          ses.parentSessionTitle ?? '',
           proj?.name ?? '',
           proj?.directory ?? ''
         ]
@@ -456,11 +477,18 @@ export func SessionsHomeView({
         <div className="sessions-search-wrap">
           <i className="ri-search-line sessions-search-icon" aria-hidden="true" />
           <input
+            ref={searchInputRef}
             type="search"
             className="sessions-search-input"
             data-testid="sessions-search-input"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && searchQuery) {
+                e.preventDefault();
+                setSearchQuery('');
+              }
+            }}
             placeholder="Filter sessions or projects…"
             aria-label="Filter sessions or projects"
           />
@@ -476,6 +504,12 @@ export func SessionsHomeView({
           )}
         </div>
       </div>
+
+      {isSearching && !noMatches && (
+        <div className="sessions-search-summary mono" data-testid="sessions-search-summary" role="status" aria-live="polite">
+          {filteredSessions.length} {filteredSessions.length === 1 ? 'session' : 'sessions'} matching "{searchQuery.trim()}"
+        </div>
+      )}
 
       {noMatches && (
         <div className="sessions-filter-empty" data-testid="sessions-filter-empty">

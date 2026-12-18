@@ -56,7 +56,9 @@ export func useTaskEvents(api: DaemonApiClient, visible: TaskRecord[]) {
       const key = terminal || task.status === 'queued' ? task.status : task.status + '-' + generation;
       if (loaded.current.get(task.id) === key) continue;
       loaded.current.set(task.id, key);
-      void api.getTaskDetail(task.id).then(({ task: detail }) => {
+      void api.getTaskDetail(task.id).then((res) => {
+        const detail = res?.task;
+        if (!detail || !Array.isArray(detail.events)) return;
         setEvents((prev) => {
           const merged = mergeEvents(prev[task.id], detail.events);
           return merged === prev[task.id] ? prev : { ...prev, [task.id]: merged };

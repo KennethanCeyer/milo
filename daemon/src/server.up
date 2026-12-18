@@ -7,7 +7,7 @@ import type { TLSSocket } from 'node:tls';
 import { saveAttachments } from './files/attachments.js';
 import { ModelCatalog } from './agent/catalog.js';
 import { inspectProviders } from './agent/providers.js';
-import { normalizeFingerprint, type RuntimeKeyVault, type VaultHandoffEnvelope } from './crypto/vault.js';
+import { normalizeFingerprint, type VaultHandoffEnvelope } from './crypto/vault.js';
 import { TwoFactorManager } from './crypto/totp.js';
 import {
   ALL_AUTH_SCOPES,
@@ -27,177 +27,26 @@ import {
   sha256Hex,
   verifyWebAuthnAuthentication,
   verifyWebAuthnRegistration,
-  type AuthPrincipalType,
   type AuthScope
 } from './crypto/webauthn.js';
-import type { DaemonDatabase } from './db/database.js';
-import type { WorkspaceManager } from './files/workspace.js';
-import { ktexToPng } from './files/ktex.js';
-import type { QueueManager, DaemonStreamEvent } from './queue/manager.js';
-import type { BackgroundJobManager } from './agent/jobs.js';
-import type { JobSupervisor } from './agent/supervisor.js';
+import type { DaemonStreamEvent } from './queue/manager.js';
 import { McpHandler, type JsonRpcRequest } from './mcp/handler.js';
 import { addWorkspaceRepo, autoSyncWorkspaceProjects } from './mcp/projects.js';
 import {
-  buildUsageSummary,
-  normalizeUsageRange,
-  normalizeUsageSource,
-  rangeSinceIso
-} from './agent/usage.js';
+  MCP_READ_ONLY_TOOLS,
+  extractTwoFactorToken,
+  readJsonBody,
+  safeEqual,
+  sendJson,
+  setSecurityHeaders,
+  setTwoFactorCookie,
+  type AuthContext,
+  type DaemonServerOptions
+} from './http-utils.js';
+import { tryServeStaticWithFallback } from './static-assets.js';
+import { handleWorkspaceAndOpsRoutes } from './routes/workspace-routes.js';
 
-export interface DaemonServerOptions {
-  db: DaemonDatabase;
-  vault: RuntimeKeyVault;
-  workspace: WorkspaceManager;
-  queue: QueueManager;
-  mcp?: McpHandler;
-  jobs?: BackgroundJobManager;
-  supervisor?: JobSupervisor;
-  push?: import('./push.js').CompletionPush;
-  securityMonitor?: import('./securityMonitor.js').SecurityMonitor;
-  /** Direct mTLS mode (when not behind Nginx mTLS proxy) */
-  tls?: {
-    key: Buffer | string;
-    cert: Buffer | string;
-    ca: Buffer | string;
-  };
-  /** Trusted local reverse-proxy mode (e.g. Nginx mTLS -> 127.0.0.1 / Unix socket) */
-  trustedProxySecret?: string;
-  /** Optional static directory containing built mobile app */
-  staticDir?: string;
-  /** Optional read-only fallback static directory used automatically if primary staticDir is damaged */
-  fallbackStaticDir?: string;
-  /** Rate limit requests per minute per client */
-  rateLimitPerMinute?: number;
-  /** WebAuthn Relying Party ID (defaults to parent domain, e.g. milo.example.com) */
-  webAuthnRpId?: string;
-  /** Explicit allowed WebAuthn/CSRF origins (comma-separated or list) */
-  webAuthnAllowedOrigins?: string[];
-  /** Enable WebAuthn Passkey authentication (default true; set false via MILO_AUTH_PASSKEY_ENABLED=0 for instant rollback) */
-  passkeyEnabled?: boolean;
-}
-
-export interface AuthContext {
-  principalId: string;
-  principalType: AuthPrincipalType;
-  fingerprint: string;
-  clientCn: string;
-  scopes: AuthScope[];
-  unlockKey?: string;
-  sessionIdHash?: string;
-  sourceSessionId?: string | null;
-}
-
-const MCP_READ_ONLY_TOOLS = new Set([
-  'daemon_status',
-  'federation_status',
-  'agent_list_queue',
-  'agent_get_task',
-  'workspace_list_files',
-  'workspace_read_file',
-  'project_list',
-  'session_list',
-  'agent_list_providers',
-  'host_action_list',
-  'host_actions_list',
-  'job_watch_list',
-  'job_watches_list',
-  'background_job_list',
-  'background_job_check',
-  'steam_status',
-  'steam_list_runs',
-  'steam_deploy_status',
-  'steam_deploy_list_runs'
-]);
-
-const STATIC_MIME: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-  '.ttf': 'font/ttf',
-  '.ico': 'image/x-icon',
-  '.webmanifest': 'application/manifest+json'
-};
-
-func setSecurityHeaders(res: http.ServerResponse): void {
-  res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-}
-
-func sendJson(res: http.ServerResponse, status: int, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(payload)
-  });
-  res.end(payload);
-}
-
-async func readJsonBody(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw Object.assign(new Error('Request payload too large'), { statusCode: 413 });
-    }
-    chunks.push(buf);
-  }
-  if (chunks.length === 0) return {};
-  const text = Buffer.concat(chunks).toString('utf8').trim();
-  if (!text) return {};
-  return JSON.parse(text) as Record<string, unknown>;
-}
-
-func safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-func extractTwoFactorToken(req: http.IncomingMessage): string | undefined {
-  const header = req.headers['x-milo-2fa-token'];
-  if (typeof header === 'string' && header.trim()) {
-    return header.trim();
-  }
-  const cookieHeader = req.headers.cookie;
-  if (typeof cookieHeader === 'string' && cookieHeader) {
-    for (const part of cookieHeader.split(';')) {
-      const idx = part.indexOf('=');
-      if (idx <= 0) continue;
-      const k = part.slice(0, idx).trim();
-      if (k === 'milo_2fa_token') {
-        const v = decodeURIComponent(part.slice(idx + 1).trim());
-        if (v) return v;
-      }
-    }
-  }
-  return undefined;
-}
-
-func setTwoFactorCookie(res: http.ServerResponse, token: string | null): void {
-  if (token) {
-    res.setHeader(
-      'Set-Cookie',
-      `milo_2fa_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200`
-    );
-  } else {
-    res.setHeader('Set-Cookie', 'milo_2fa_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
-  }
-}
+export type { AuthContext, DaemonServerOptions };
 
 export class DaemonServer {
   private opts: DaemonServerOptions;
@@ -2154,299 +2003,18 @@ export class DaemonServer {
         return;
       }
 
-      # Workspace File Explorer API
-      if (pathname === '/api/files' && method === 'GET') {
-        const relPath = url.searchParams.get('path') ?? '';
-        const query = url.searchParams.get('q');
-        const entries = query
-          ? this.opts.workspace.searchFiles(query)
-          : this.opts.workspace.listDirectory(relPath);
-        sendJson(res, 200, { path: relPath, entries });
+      if (
+        await handleWorkspaceAndOpsRoutes(
+          { opts: this.opts, requireScope: (a, s, r) => this.requireScope(a, s, r) },
+          req,
+          res,
+          url,
+          pathname,
+          method,
+          auth
+        )
+      ) {
         return;
-      }
-
-      if (pathname === '/api/files/stat' && method === 'GET') {
-        const relPath = url.searchParams.get('path') ?? '';
-        const entry = this.opts.workspace.statFile(relPath);
-        sendJson(res, 200, { entry });
-        return;
-      }
-
-      if (pathname === '/api/files/content' && method === 'GET') {
-        const relPath = url.searchParams.get('path') ?? '';
-        const rawMode = url.searchParams.get('raw') === '1';
-        const entry = this.opts.workspace.statFile(relPath);
-
-        if (rawMode || entry.kind === 'image' || entry.kind === 'audio' || entry.kind === 'video' || entry.kind === 'binary') {
-          if (relPath.toLowerCase().endsWith('.tex')) {
-            const abs = this.opts.workspace.resolveSafe(relPath);
-            const png = ktexToPng(fs.readFileSync(abs));
-            res.writeHead(200, {
-              'Content-Type': 'image/png',
-              'Content-Length': String(png.length),
-              'Cache-Control': 'private, max-age=60'
-            });
-            res.end(png);
-            return;
-          }
-          const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
-          const { stream, statusCode, headers } = this.opts.workspace.openRangeStream(relPath, rangeHeader);
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-          res.writeHead(statusCode, headers);
-          stream.pipe(res);
-          return;
-        }
-
-        const data = this.opts.workspace.readTextFile(relPath);
-        sendJson(res, 200, data);
-        return;
-      }
-
-      if (pathname === '/api/files/content' && method === 'PUT') {
-        const body = await readJsonBody(req);
-        const relPath = String(body.path ?? '');
-        const content = String(body.content ?? '');
-        const entry = this.opts.workspace.writeTextFile(relPath, content);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'file_write', entry.path);
-        sendJson(res, 200, { entry });
-        return;
-      }
-
-      if (pathname === '/api/files/mkdir' && method === 'POST') {
-        const body = await readJsonBody(req);
-        const entry = this.opts.workspace.makeDirectory(String(body.path ?? ''));
-        sendJson(res, 201, { entry });
-        return;
-      }
-
-      if (pathname === '/api/files' && method === 'DELETE') {
-        const relPath = url.searchParams.get('path') ?? '';
-        this.opts.workspace.deletePath(relPath);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'file_delete', relPath);
-        sendJson(res, 200, { deleted: relPath });
-        return;
-      }
-
-      if (pathname === '/api/audit' && method === 'GET') {
-        sendJson(res, 200, { logs: this.opts.db.getAuditLogs(50) });
-        return;
-      }
-
-      if (pathname === '/api/usage' && method === 'GET') {
-        const range = normalizeUsageRange(url.searchParams.get('range'));
-        const source = normalizeUsageSource(url.searchParams.get('source'));
-        const sinceIso = rangeSinceIso(range);
-        const records = this.opts.db.listTokenUsage({
-          sinceIso,
-          authSource: source === 'all' ? undefined : source,
-          limit: 5000
-        });
-        const vaultStatus = this.opts.vault.getStatus();
-        const summary = buildUsageSummary(records, {
-          range,
-          source,
-          apiKeyConfigured: vaultStatus.geminiConfigured,
-          codexConfigured: Boolean(vaultStatus.codexConfigured)
-        });
-        sendJson(res, 200, summary);
-        return;
-      }
-
-      # Host Actions API (external operator action queue)
-      if (pathname === '/api/host-actions' && method === 'GET') {
-        const statusParam = url.searchParams.get('status') ?? undefined;
-        const projectParam = url.searchParams.get('project') ?? undefined;
-        const categoryParam = url.searchParams.get('category') ?? undefined;
-        const limitParam = url.searchParams.get('limit');
-        const limit = limitParam ? Number(limitParam) : 200;
-        const actions = this.opts.db.listHostActions({
-          status: statusParam ? statusParam : 'all',
-          project: projectParam,
-          category: categoryParam,
-          limit: Number.isFinite(limit) ? limit : 200
-        });
-        sendJson(res, 200, { actions, pendingCount: this.opts.db.countPendingHostActions() });
-        return;
-      }
-
-      if (pathname === '/api/host-actions' && method === 'POST') {
-        if (!this.requireScope(auth, 'host_actions:write', res)) return;
-        const body = await readJsonBody(req);
-        const action = this.opts.db.upsertHostAction({
-          dedupeKey: typeof body.dedupeKey === 'string' ? body.dedupeKey : null,
-          sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
-          taskId: typeof body.taskId === 'string' ? body.taskId : null,
-          project: typeof body.project === 'string' ? body.project : '',
-          category: typeof body.category === 'string' ? body.category : 'ops',
-          title: String(body.title ?? ''),
-          reason: String(body.reason ?? ''),
-          instructions: String(body.instructions ?? ''),
-          command: typeof body.command === 'string' ? body.command : null,
-          priority: typeof body.priority === 'string' ? body.priority : 'normal'
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_record', `${action.id}:${action.title.slice(0, 60)}`);
-        this.opts.queue.notifyHostActionsChanged();
-        sendJson(res, 201, { action, pendingCount: this.opts.db.countPendingHostActions() });
-        return;
-      }
-
-      const hostActionMatch = /^\/api\/host-actions\/([^/]+)$/.exec(pathname);
-      if (hostActionMatch) {
-        const actionId = decodeURIComponent(hostActionMatch[1]);
-        if (method === 'PATCH') {
-          if (!this.requireScope(auth, 'host_actions:write', res)) return;
-          const body = await readJsonBody(req);
-          const updated = this.opts.db.updateHostAction(actionId, {
-            status: typeof body.status === 'string' ? body.status : undefined,
-            resolutionNote: body.resolutionNote === null
-              ? null
-              : (typeof body.resolutionNote === 'string' ? body.resolutionNote : undefined),
-            title: typeof body.title === 'string' ? body.title : undefined,
-            reason: typeof body.reason === 'string' ? body.reason : undefined,
-            instructions: typeof body.instructions === 'string' ? body.instructions : undefined,
-            command: body.command === null ? null : (typeof body.command === 'string' ? body.command : undefined),
-            priority: typeof body.priority === 'string' ? body.priority : undefined,
-            category: typeof body.category === 'string' ? body.category : undefined,
-            project: typeof body.project === 'string' ? body.project : undefined
-          });
-          if (!updated) {
-            sendJson(res, 404, { error: 'Host action not found' });
-            return;
-          }
-          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_update', `${actionId}:${updated.status}`);
-          this.opts.queue.notifyHostActionsChanged();
-          sendJson(res, 200, { action: updated, pendingCount: this.opts.db.countPendingHostActions() });
-          return;
-        }
-        if (method === 'DELETE') {
-          if (!this.requireScope(auth, 'host_actions:write', res)) return;
-          const deleted = this.opts.db.deleteHostAction(actionId);
-          if (!deleted) {
-            sendJson(res, 404, { error: 'Host action not found' });
-            return;
-          }
-          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_delete', actionId);
-          this.opts.queue.notifyHostActionsChanged();
-          sendJson(res, 200, { deleted: actionId, pendingCount: this.opts.db.countPendingHostActions() });
-          return;
-        }
-      }
-
-      # Background Jobs API
-      if (pathname === '/api/jobs' && method === 'GET') {
-        const list = this.opts.jobs ? this.opts.jobs.listJobs() : [];
-        sendJson(res, 200, { jobs: list });
-        return;
-      }
-
-      const jobStopMatch = /^\/api\/jobs\/([^/]+)\/stop$/.exec(pathname);
-      if (jobStopMatch && method === 'POST') {
-        const jobId = decodeURIComponent(jobStopMatch[1]);
-        if (!this.opts.jobs) {
-          sendJson(res, 503, { error: 'Background job manager unavailable' });
-          return;
-        }
-        const stopped = await this.opts.jobs.stopJob(jobId);
-        if (!stopped) {
-          sendJson(res, 404, { error: 'Background job not found' });
-          return;
-        }
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_stop', jobId);
-        this.opts.queue.notifyJobWatchesChanged();
-        sendJson(res, 200, { job: stopped });
-        return;
-      }
-
-      const jobDetailMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
-      if (jobDetailMatch && method === 'GET') {
-        const jobId = decodeURIComponent(jobDetailMatch[1]);
-        if (!this.opts.jobs) {
-          sendJson(res, 503, { error: 'Background job manager unavailable' });
-          return;
-        }
-        const tailParam = url.searchParams.get('tailLines');
-        const tailLines = tailParam && Number.isFinite(Number(tailParam)) ? int(Number(tailParam)) : 80;
-        const job = this.opts.jobs.inspectJob(jobId, tailLines);
-        if (!job) {
-          sendJson(res, 404, { error: 'Background job not found' });
-          return;
-        }
-        sendJson(res, 200, { job });
-        return;
-      }
-
-      # Autonomous Long-Running Job Watches API
-      if (pathname === '/api/job-watches' && method === 'GET') {
-        const statusParam = url.searchParams.get('status') ?? 'all';
-        const sessionParam = url.searchParams.get('sessionId') ?? undefined;
-        const watches = this.opts.supervisor
-          ? this.opts.supervisor.listEnrichedWatches({ status: statusParam, sessionId: sessionParam, limit: 100 })
-          : this.opts.queue.listJobWatchSnapshots({ status: statusParam, sessionId: sessionParam, limit: 100 });
-        sendJson(res, 200, { watches, activeCount: this.opts.db.countActiveJobWatches() });
-        return;
-      }
-
-      const watchCheckNowMatch = /^\/api\/job-watches\/([^/]+)\/check-now$/.exec(pathname);
-      if (watchCheckNowMatch && method === 'POST') {
-        const watchId = decodeURIComponent(watchCheckNowMatch[1]);
-        if (!this.opts.supervisor) {
-          sendJson(res, 503, { error: 'Job supervisor unavailable' });
-          return;
-        }
-        if (!this.opts.vault.isUnlocked()) {
-          if (!auth.unlockKey) {
-            sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required' });
-            return;
-          }
-          this.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
-        }
-        const result = this.opts.supervisor.triggerCheckNow(watchId);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_check_now', `${watchId}:${result.taskId}`);
-        sendJson(res, 200, { ...result, activeCount: this.opts.db.countActiveJobWatches() });
-        return;
-      }
-
-      const watchMatch = /^\/api\/job-watches\/([^/]+)$/.exec(pathname);
-      if (watchMatch) {
-        const watchId = decodeURIComponent(watchMatch[1]);
-        if (method === 'PATCH') {
-          const body = await readJsonBody(req);
-          const existing = this.opts.db.getJobWatch(watchId);
-          if (!existing) {
-            sendJson(res, 404, { error: 'Job watch not found' });
-            return;
-          }
-          if (body.stopJob === true && this.opts.jobs) {
-            await this.opts.jobs.stopJob(existing.jobId);
-          }
-          const updated = this.opts.db.updateJobWatch(watchId, {
-            status: typeof body.status === 'string' ? body.status : undefined,
-            checkIntervalSec: typeof body.checkIntervalSec === 'number' ? body.checkIntervalSec : undefined,
-            stallThresholdSec: typeof body.stallThresholdSec === 'number' ? body.stallThresholdSec : undefined,
-            handoffNote: typeof body.handoffNote === 'string' ? body.handoffNote : undefined,
-            label: typeof body.label === 'string' ? body.label : undefined
-          });
-          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_update', `${watchId}:${updated?.status ?? ''}`);
-          this.opts.queue.notifyJobWatchesChanged();
-          sendJson(res, 200, { watch: updated, activeCount: this.opts.db.countActiveJobWatches() });
-          return;
-        }
-        if (method === 'DELETE') {
-          const existing = this.opts.db.getJobWatch(watchId);
-          if (!existing) {
-            sendJson(res, 404, { error: 'Job watch not found' });
-            return;
-          }
-          if (url.searchParams.get('stopJob') === '1' && this.opts.jobs) {
-            await this.opts.jobs.stopJob(existing.jobId);
-          }
-          this.opts.db.deleteJobWatch(watchId);
-          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_delete', watchId);
-          this.opts.queue.notifyJobWatchesChanged();
-          sendJson(res, 200, { deleted: watchId, activeCount: this.opts.db.countActiveJobWatches() });
-          return;
-        }
       }
 
       # Static Mobile App Serving (behind mTLS!)
@@ -2478,58 +2046,13 @@ export class DaemonServer {
     }
   }
 
-  private tryServeStaticFromRoot(staticDir: string, pathname: string, req: http.IncomingMessage, res: http.ServerResponse): boolean {
-    const staticRoot = path.resolve(staticDir);
-    if (!fs.existsSync(staticRoot)) return false;
-
-    const clean = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-    let target = path.resolve(staticRoot, clean);
-    if (!target.startsWith(staticRoot)) return false;
-
-    if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
-      target = path.join(staticRoot, 'index.html');
-      if (!fs.existsSync(target)) return false;
-    }
-
-    const ext = path.extname(target).toLowerCase();
-    const stat = fs.statSync(target);
-    const etag = `"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
-    const cacheControl =
-      ext === '.html' || pathname === '/milo-push.js' || ext === '.webmanifest'
-        ? 'no-cache'
-        : 'public, max-age=31536000, immutable';
-
-    const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
-    const extraHeaders: Record<string, string> = pathname === '/milo-push.js' ? { 'Service-Worker-Allowed': '/' } : {};
-    if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}`)) {
-      res.writeHead(304, {
-        ETag: etag,
-        'Cache-Control': cacheControl,
-        ...extraHeaders
-      });
-      res.end();
-      return true;
-    }
-
-    const content = fs.readFileSync(target);
-    res.writeHead(200, {
-      'Content-Type': STATIC_MIME[ext] ?? 'application/octet-stream',
-      'Content-Length': content.length,
-      ETag: etag,
-      'Cache-Control': cacheControl,
-      ...extraHeaders
-    });
-    res.end(content);
-    return true;
-  }
-
   private tryServeStatic(pathname: string, req: http.IncomingMessage, res: http.ServerResponse): boolean {
-    if (this.opts.staticDir && this.tryServeStaticFromRoot(this.opts.staticDir, pathname, req, res)) {
-      return true;
-    }
-    if (this.opts.fallbackStaticDir && this.tryServeStaticFromRoot(this.opts.fallbackStaticDir, pathname, req, res)) {
-      return true;
-    }
-    return false;
+    return tryServeStaticWithFallback(
+      this.opts.staticDir,
+      this.opts.fallbackStaticDir,
+      pathname,
+      req,
+      res
+    );
   }
 }

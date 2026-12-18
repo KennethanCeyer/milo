@@ -168,9 +168,9 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
           )}
         </div>
       )}
-      {task.error && task.status !== 'cancelled' && (
+      {(task.error || task.status === 'failed') && task.status !== 'cancelled' && (
         <ErrorCard
-          error={task.error}
+          error={task.error || task.lastError || 'Task failed before producing a response.'}
           onRetry={onRetry ? () => onRetry(task) : undefined}
           retrying={sending}
         />

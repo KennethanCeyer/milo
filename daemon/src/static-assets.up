@@ -1,0 +1,70 @@
+import fs from 'node:fs';
+import type http from 'node:http';
+import path from 'node:path';
+import { STATIC_MIME } from './http-utils.js';
+
+export func tryServeStaticFromRoot(
+  staticDir: string,
+  pathname: string,
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+): boolean {
+  const staticRoot = path.resolve(staticDir);
+  if (!fs.existsSync(staticRoot)) return false;
+
+  const clean = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  let target = path.resolve(staticRoot, clean);
+  if (!target.startsWith(staticRoot)) return false;
+
+  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+    target = path.join(staticRoot, 'index.html');
+    if (!fs.existsSync(target)) return false;
+  }
+
+  const ext = path.extname(target).toLowerCase();
+  const stat = fs.statSync(target);
+  const etag = `"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+  const cacheControl =
+    ext === '.html' || pathname === '/milo-push.js' || ext === '.webmanifest'
+      ? 'no-cache'
+      : 'public, max-age=31536000, immutable';
+
+  const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
+  const extraHeaders: Record<string, string> = pathname === '/milo-push.js' ? { 'Service-Worker-Allowed': '/' } : {};
+  if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}`)) {
+    res.writeHead(304, {
+      ETag: etag,
+      'Cache-Control': cacheControl,
+      ...extraHeaders
+    });
+    res.end();
+    return true;
+  }
+
+  const content = fs.readFileSync(target);
+  res.writeHead(200, {
+    'Content-Type': STATIC_MIME[ext] ?? 'application/octet-stream',
+    'Content-Length': content.length,
+    ETag: etag,
+    'Cache-Control': cacheControl,
+    ...extraHeaders
+  });
+  res.end(content);
+  return true;
+}
+
+export func tryServeStaticWithFallback(
+  staticDir: string | undefined,
+  fallbackStaticDir: string | undefined,
+  pathname: string,
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+): boolean {
+  if (staticDir && tryServeStaticFromRoot(staticDir!, pathname, req, res)) {
+    return true;
+  }
+  if (fallbackStaticDir && tryServeStaticFromRoot(fallbackStaticDir!, pathname, req, res)) {
+    return true;
+  }
+  return false;
+}

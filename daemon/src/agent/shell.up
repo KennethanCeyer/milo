@@ -1,0 +1,182 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { appendBounded } from './errors.js';
+import { killProcessGroup } from './jobs.js';
+import { getEnvFirst } from './providers.js';
+
+export interface ShellCommandResult {
+  ok: boolean;
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
+export async func runShellCommand(params: {
+  command: string;
+  cwd: string;
+  env: Record<string, string>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<ShellCommandResult> {
+  const started = Date.now();
+  return new Promise<ShellCommandResult>((resolve) => {
+    const child = spawn('/bin/sh', ['-c', params.command], {
+      cwd: params.cwd,
+      env: params.env,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let aborted = false;
+    let killForceTimer: NodeJS.Timeout | null = null;
+
+    const terminateTree = () => {
+      if (!child.pid) return;
+      killProcessGroup(child.pid, 'SIGTERM');
+      if (!killForceTimer) {
+        killForceTimer = setTimeout(() => {
+          if (child.pid) killProcessGroup(child.pid, 'SIGKILL');
+        }, 1500);
+        killForceTimer.unref?.();
+      }
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      terminateTree();
+    }, params.timeoutMs);
+    timeoutTimer.unref?.();
+
+    const onAbort = () => {
+      aborted = true;
+      terminateTree();
+    };
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onAbort();
+      } else {
+        params.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      stdout = appendBounded(stdout, chunk.toString(), 24_000);
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderr = appendBounded(stderr, chunk.toString(), 12_000);
+    });
+
+    const cleanup = () => {
+      clearTimeout(timeoutTimer);
+      if (killForceTimer) {
+        clearTimeout(killForceTimer);
+        killForceTimer = null;
+      }
+      params.signal?.removeEventListener('abort', onAbort);
+    };
+
+    child.once('error', (err) => {
+      cleanup();
+      resolve({
+        ok: false,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        durationMs: Date.now() - started,
+        stdout: stdout.slice(-16_000),
+        stderr: stderr.slice(-8_000),
+        error: err.message
+      });
+    });
+
+    child.once('close', (code, sig) => {
+      cleanup();
+      const durationMs = Date.now() - started;
+      const trimmedOut = stdout.slice(-16_000);
+      const trimmedErr = stderr.slice(-8_000);
+      if (aborted) {
+        resolve({
+          ok: false,
+          exitCode: code,
+          signal: sig,
+          timedOut: false,
+          durationMs,
+          stdout: trimmedOut,
+          stderr: trimmedErr,
+          error: 'Command cancelled'
+        });
+        return;
+      }
+      if (timedOut) {
+        resolve({
+          ok: false,
+          exitCode: code,
+          signal: sig,
+          timedOut: true,
+          durationMs,
+          stdout: trimmedOut,
+          stderr: trimmedErr,
+          error: `Command timed out after ${Math.round(params.timeoutMs / 1000.0)}s. Use start_background_job for longer tasks.`
+        });
+        return;
+      }
+      if (code === 0) {
+        resolve({
+          ok: true,
+          exitCode: 0,
+          signal: sig,
+          timedOut: false,
+          durationMs,
+          stdout: trimmedOut,
+          stderr: trimmedErr
+        });
+        return;
+      }
+      resolve({
+        ok: false,
+        exitCode: code,
+        signal: sig,
+        timedOut: false,
+        durationMs,
+        stdout: trimmedOut,
+        stderr: trimmedErr,
+        error: `Command exited with code ${code ?? 'unknown'}${sig ? ` (${sig})` : ''}`
+      });
+    });
+  });
+}
+
+export func buildSafeEnv(workspaceRoot: string): Record<string, string> {
+  const homeDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']) ?? workspaceRoot;
+  const basePath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const localBin = path.join(homeDir, '.local', 'bin');
+  const pathParts = basePath.split(path.delimiter).filter(Boolean);
+  const effectivePath = fs.existsSync(localBin) && !pathParts.includes(localBin)
+    ? `${localBin}${path.delimiter}${basePath}`
+    : basePath;
+  return {
+    PATH: effectivePath,
+    HOME: homeDir,
+    LANG: 'C.UTF-8',
+    TERM: 'dumb',
+    ...(process.env.GH_CONFIG_DIR ? { GH_CONFIG_DIR: process.env.GH_CONFIG_DIR } : {})
+  };
+}
+
+export func extractFileReferences(text: string): string[] {
+  const found = new Set<string>();
+  const linkRe = /\[[^\]]+\]\((?:workspace:\/\/|file:\/\/\/?)([^)\s]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = linkRe.exec(text)) !== null) {
+    found.add(m[1].replace(/^\/+/, ''));
+  }
+  return [...found];
+}

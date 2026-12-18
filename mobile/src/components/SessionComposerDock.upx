@@ -1,0 +1,354 @@
+import { StatusBadge } from 'wrapup';
+import { TapButton } from './TapButton';
+import { ExecutionHostBadge } from './ExecutionHostBadge';
+import { DraftFiles } from './Attachments';
+import { AgentPicker } from './AgentPicker';
+import { EffortLevelBars, EffortSlider } from './EffortSlider';
+import { effortLabel, modelLabel, type AgentProviderInfo, type ModelOption } from '../utils/formatError';
+import type { SessionRecord, TaskRecord } from '../api/client';
+import type { OutboxItem } from '../utils/outbox';
+
+interface SessionComposerDockProps {
+  activeSession: SessionRecord;
+  activeTask: TaskRecord | null;
+  queued: TaskRecord[];
+  pendingTotal: number;
+  showJump: boolean;
+  connected: boolean | null;
+  sessionOutbox: OutboxItem[];
+  steerMode: boolean;
+  stopping: boolean;
+  sending: boolean;
+  modelUnavailable: boolean;
+  modelsLoading: boolean;
+  sendError: { session: string; message: string } | null;
+  files: File[];
+  composerText: string;
+  effortTrayOpen: boolean;
+  effort: string;
+  efforts: string[];
+  model: string;
+  models: ModelOption[];
+  codexConfigured: boolean;
+  activeProviders?: AgentProviderInfo[];
+  pickerRef: { current: HTMLInputElement | null };
+  inputRef: { current: HTMLTextAreaElement | null };
+  onJumpToLatest: () => void;
+  onFlushOutbox: () => void;
+  onDiscardOutboxFirst: () => void;
+  onOpenQueueSheet: () => void;
+  onToggleSteerMode: () => void;
+  onStopTask: (taskId: string) => void;
+  onUpdateFiles: (next: File[]) => void;
+  onComposerChange: (text: string) => void;
+  onComposerFocus: () => void;
+  onChangeModel: (model: string) => void;
+  onChangeEffort: (effort: string) => void;
+  onToggleEffortTray: () => void;
+  onCloseEffortTray: () => void;
+  onSubmit: (forceSteer?: boolean) => void;
+  onBranch: () => void;
+}
+
+export func SessionComposerDock({
+  activeSession,
+  activeTask,
+  queued,
+  pendingTotal,
+  showJump,
+  connected,
+  sessionOutbox,
+  steerMode,
+  stopping,
+  sending,
+  modelUnavailable,
+  modelsLoading,
+  sendError,
+  files,
+  composerText,
+  effortTrayOpen,
+  effort,
+  efforts,
+  model,
+  models,
+  codexConfigured,
+  activeProviders,
+  pickerRef,
+  inputRef,
+  onJumpToLatest,
+  onFlushOutbox,
+  onDiscardOutboxFirst,
+  onOpenQueueSheet,
+  onToggleSteerMode,
+  onStopTask,
+  onUpdateFiles,
+  onComposerChange,
+  onComposerFocus,
+  onChangeModel,
+  onChangeEffort,
+  onToggleEffortTray,
+  onCloseEffortTray,
+  onSubmit,
+  onBranch
+}: SessionComposerDockProps) {
+  const queuedCount = queued.length;
+  const bannerTask = activeTask ?? queued[0] ?? null;
+
+  return (
+    <div className="session-bottom-dock" data-testid="session-bottom-dock">
+      {showJump && (
+        <button
+          type="button"
+          className="scroll-compose-fab"
+          data-testid="scroll-compose-fab"
+          aria-label="Jump to latest"
+          onClick={onJumpToLatest}
+        >
+          <i className="ri-arrow-down-line" aria-hidden="true" />
+          <span className="scroll-compose-fab-label">{activeTask ? 'Streaming' : 'Latest'}</span>
+        </button>
+      )}
+      {connected === false && (
+        <div className="stream-reconnecting" role="status">
+          <i className="ri-refresh-line" aria-hidden="true" /> Reconnecting to live updates…
+        </div>
+      )}
+      {sessionOutbox.length > 0 && (
+        <div className="offline-outbox-banner" data-testid="offline-outbox-banner" role="status">
+          <div className="offline-outbox-text">
+            <i className="ri-cloud-off-line" aria-hidden="true" />
+            <span>
+              <strong>{sessionOutbox.length} queued locally</strong>
+              {` - Waiting to sync: ${sessionOutbox[0].prompt.slice(0, 60)}`}
+            </span>
+          </div>
+          <div className="offline-outbox-actions">
+            <button type="button" className="offline-outbox-btn" onClick={onFlushOutbox}>
+              Sync now
+            </button>
+            <button
+              type="button"
+              className="offline-outbox-btn subtle"
+              aria-label="Discard local queued request"
+              onClick={onDiscardOutboxFirst}
+            >
+              <i className="ri-close-line" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+      {pendingTotal > 0 && (
+        <div className="queue-banner" data-testid="queue-banner">
+          <TapButton type="button" className="queue-banner-left" onClick={onOpenQueueSheet}>
+            <StatusBadge tone={activeTask ? 'running' : 'online'} dot={true} />
+            <span className="queue-banner-text">
+              {queuedCount > 0 ? `${queuedCount} queued` : activeTask && modelLabel(activeTask.model) + ' running'}
+              {queuedCount > 0 && <span className="queue-preview">Next · {queued[0].prompt}</span>}
+            </span>
+            {bannerTask && (
+              <ExecutionHostBadge
+                executionTarget={bannerTask.executionTarget}
+                hostName={bannerTask.hostName}
+                hostOs={bannerTask.hostOs}
+                peerId={bannerTask.peerId}
+                compact
+                testId="queue-banner-host-badge"
+              />
+            )}
+            <i className="ri-arrow-right-s-line" aria-hidden="true" />
+          </TapButton>
+          {activeTask && (
+            <>
+              <TapButton
+                type="button"
+                className={`composer-mode-btn ${steerMode ? 'steer' : ''}`}
+                disabled={files.length > 0}
+                aria-pressed={steerMode}
+                onClick={onToggleSteerMode}
+              >
+                <i className="ri-compass-3-line" aria-hidden="true" />
+                {steerMode ? 'Steering' : 'Steer'}
+              </TapButton>
+              <button
+                type="button"
+                className="stop-task"
+                aria-label="Stop response"
+                disabled={stopping}
+                onClick={() => onStopTask(activeTask.id)}
+              >
+                <i className="ri-stop-fill" aria-hidden="true" />Stop
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      <form
+        className="composer-dock"
+        data-testid="composer-dock"
+        onSubmit={(e) => {
+          e.preventDefault();
+          onSubmit(false);
+        }}
+      >
+        {(modelUnavailable || sendError?.session === activeSession.id) && (
+          <div className="send-error" role="alert">
+            <i className="ri-error-warning-line" aria-hidden="true" />
+            {modelUnavailable
+              ? (modelsLoading ? 'Loading models…' : 'Model unavailable. Choose another model or refresh in Settings.')
+              : sendError?.message}
+          </div>
+        )}
+        <DraftFiles files={files} update={onUpdateFiles} disabled={sending} />
+        <input
+          type="file"
+          ref={pickerRef}
+          hidden
+          multiple
+          aria-label="Choose attachments"
+          disabled={sending || steerMode}
+          onChange={(e) => {
+            onUpdateFiles([...files, ...Array.from(e.currentTarget.files ?? [])]);
+            e.currentTarget.value = '';
+          }}
+        />
+        <textarea
+          onPaste={(e) => {
+            if (!steerMode && !sending && e.clipboardData.files?.length) {
+              e.preventDefault();
+              onUpdateFiles([...files, ...Array.from(e.clipboardData.files)]);
+            }
+          }}
+          ref={inputRef}
+          rows={1}
+          className="composer-input-area"
+          value={composerText}
+          readOnly={sending}
+          onFocus={onComposerFocus}
+          onChange={(e) => onComposerChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229.0 || e.repeat) return;
+            if (e.key !== 'Enter' || e.shiftKey) return;
+            if (e.altKey && !e.ctrlKey && !e.metaKey) {
+              e.preventDefault();
+              onBranch();
+              return;
+            }
+            if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+              e.preventDefault();
+              if (activeTask) {
+                onSubmit(true);
+              } else if (!modelUnavailable) {
+                onSubmit(false);
+              }
+              return;
+            }
+            const touch = window.matchMedia?.('(pointer: coarse)').matches;
+            if (!touch) {
+              e.preventDefault();
+              if (!modelUnavailable || steerMode) onSubmit(false);
+            }
+          }}
+          placeholder={
+            steerMode
+              ? 'Guide the running task…'
+              : activeTask
+                ? 'Queue next (Enter) · Steer (Ctrl/⌘+Enter) · Branch (Alt+Enter)…'
+                : 'Message Milo… (Alt+Enter to branch)'
+          }
+          aria-label="Message input"
+        />
+
+        {effortTrayOpen && (
+          <EffortSlider
+            value={effort}
+            onChange={onChangeEffort}
+            compact
+            efforts={efforts}
+            onClose={onCloseEffortTray}
+          />
+        )}
+
+        <div className="composer-bar">
+          <div className="composer-controls">
+            {steerMode && activeTask ? (
+              <span className="steer-label">Steering {modelLabel(activeTask.model)}</span>
+            ) : (
+              <>
+                <button
+                  className="attach-button"
+                  type="button"
+                  aria-label="Attach files"
+                  disabled={sending}
+                  onClick={() => pickerRef.current?.click()}
+                >
+                  <i className="ri-attachment-2" />
+                </button>
+                <AgentPicker
+                  compact
+                  models={models}
+                  model={model}
+                  connected={codexConfigured}
+                  providers={activeProviders}
+                  onChange={onChangeModel}
+                />
+                <TapButton
+                  type="button"
+                  className={`effort-trigger-pill ${effortTrayOpen ? 'open' : ''}`}
+                  aria-label={'Effort · ' + effortLabel(effort)}
+                  aria-expanded={effortTrayOpen}
+                  data-testid="effort-trigger-btn"
+                  onClick={onToggleEffortTray}
+                >
+                  <EffortLevelBars value={effort} efforts={efforts} />
+                  <span>{effortLabel(effort)}</span>
+                </TapButton>
+              </>
+            )}
+          </div>
+
+          <div className="composer-actions">
+            <TapButton
+              type="button"
+              className="composer-branch-btn"
+              data-testid="composer-branch-btn"
+              aria-label="Branch session (Alt+Enter)"
+              title="Branch into a new session with conversation context (Alt+Enter)"
+              disabled={sending || (Boolean(composerText.trim() || files.length) && modelUnavailable)}
+              onClick={onBranch}
+            >
+              <i className="ri-git-branch-line" aria-hidden="true" />
+            </TapButton>
+            <button
+              type="submit"
+              className="composer-send"
+              aria-label="Send"
+              title={
+                steerMode
+                  ? 'Send steering'
+                  : activeTask
+                    ? 'Enter: Queue · Ctrl/⌘+Enter: Steer · Alt+Enter: Branch'
+                    : 'Enter: Send · Alt+Enter: Branch'
+              }
+              aria-busy={sending}
+              disabled={sending || (!composerText.trim() && !files.length) || modelUnavailable}
+            >
+              <i
+                className={
+                  sending
+                    ? 'ri-loader-4-line spin'
+                    : steerMode
+                      ? 'ri-compass-3-line'
+                      : pendingTotal
+                        ? 'ri-play-list-add-line'
+                        : 'ri-arrow-up-line'
+                }
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}

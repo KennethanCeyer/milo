@@ -1,0 +1,327 @@
+import fs from 'node:fs';
+import type http from 'node:http';
+import type { AuthScope } from '../crypto/webauthn.js';
+import { ktexToPng } from '../files/ktex.js';
+import {
+  buildUsageSummary,
+  normalizeUsageRange,
+  normalizeUsageSource,
+  rangeSinceIso
+} from '../agent/usage.js';
+import {
+  readJsonBody,
+  sendJson,
+  type AuthContext,
+  type DaemonServerOptions
+} from '../http-utils.js';
+
+export interface WorkspaceRouteContext {
+  opts: DaemonServerOptions;
+  requireScope: (auth: AuthContext, required: AuthScope, res: http.ServerResponse) => boolean;
+}
+
+export async func handleWorkspaceAndOpsRoutes(
+  ctx: WorkspaceRouteContext,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  # Workspace File Explorer API
+  if (pathname === '/api/files' && method === 'GET') {
+    const relPath = url.searchParams.get('path') ?? '';
+    const query = url.searchParams.get('q');
+    const entries = query
+      ? ctx.opts.workspace.searchFiles(query)
+      : ctx.opts.workspace.listDirectory(relPath);
+    sendJson(res, 200, { path: relPath, entries });
+    return true;
+  }
+
+  if (pathname === '/api/files/stat' && method === 'GET') {
+    const relPath = url.searchParams.get('path') ?? '';
+    const entry = ctx.opts.workspace.statFile(relPath);
+    sendJson(res, 200, { entry });
+    return true;
+  }
+
+  if (pathname === '/api/files/content' && method === 'GET') {
+    const relPath = url.searchParams.get('path') ?? '';
+    const rawMode = url.searchParams.get('raw') === '1';
+    const entry = ctx.opts.workspace.statFile(relPath);
+
+    if (rawMode || entry.kind === 'image' || entry.kind === 'audio' || entry.kind === 'video' || entry.kind === 'binary') {
+      if (relPath.toLowerCase().endsWith('.tex')) {
+        const abs = ctx.opts.workspace.resolveSafe(relPath);
+        const png = ktexToPng(fs.readFileSync(abs));
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(png.length),
+          'Cache-Control': 'private, max-age=60'
+        });
+        res.end(png);
+        return true;
+      }
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      const { stream, statusCode, headers } = ctx.opts.workspace.openRangeStream(relPath, rangeHeader);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.writeHead(statusCode, headers);
+      stream.pipe(res);
+      return true;
+    }
+
+    const data = ctx.opts.workspace.readTextFile(relPath);
+    sendJson(res, 200, data);
+    return true;
+  }
+
+  if (pathname === '/api/files/content' && method === 'PUT') {
+    const body = await readJsonBody(req);
+    const relPath = String(body.path ?? '');
+    const content = String(body.content ?? '');
+    const entry = ctx.opts.workspace.writeTextFile(relPath, content);
+    ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'file_write', entry.path);
+    sendJson(res, 200, { entry });
+    return true;
+  }
+
+  if (pathname === '/api/files/mkdir' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const entry = ctx.opts.workspace.makeDirectory(String(body.path ?? ''));
+    sendJson(res, 201, { entry });
+    return true;
+  }
+
+  if (pathname === '/api/files' && method === 'DELETE') {
+    const relPath = url.searchParams.get('path') ?? '';
+    ctx.opts.workspace.deletePath(relPath);
+    ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'file_delete', relPath);
+    sendJson(res, 200, { deleted: relPath });
+    return true;
+  }
+
+  if (pathname === '/api/audit' && method === 'GET') {
+    sendJson(res, 200, { logs: ctx.opts.db.getAuditLogs(50) });
+    return true;
+  }
+
+  if (pathname === '/api/usage' && method === 'GET') {
+    const range = normalizeUsageRange(url.searchParams.get('range'));
+    const source = normalizeUsageSource(url.searchParams.get('source'));
+    const sinceIso = rangeSinceIso(range);
+    const records = ctx.opts.db.listTokenUsage({
+      sinceIso,
+      authSource: source === 'all' ? undefined : source,
+      limit: 5000
+    });
+    const vaultStatus = ctx.opts.vault.getStatus();
+    const summary = buildUsageSummary(records, {
+      range,
+      source,
+      apiKeyConfigured: vaultStatus.geminiConfigured,
+      codexConfigured: Boolean(vaultStatus.codexConfigured)
+    });
+    sendJson(res, 200, summary);
+    return true;
+  }
+
+  # Host Actions API (external operator action queue)
+  if (pathname === '/api/host-actions' && method === 'GET') {
+    const statusParam = url.searchParams.get('status') ?? undefined;
+    const projectParam = url.searchParams.get('project') ?? undefined;
+    const categoryParam = url.searchParams.get('category') ?? undefined;
+    const limitParam = url.searchParams.get('limit');
+    const limit = limitParam ? Number(limitParam) : 200;
+    const actions = ctx.opts.db.listHostActions({
+      status: statusParam ? statusParam : 'all',
+      project: projectParam,
+      category: categoryParam,
+      limit: Number.isFinite(limit) ? limit : 200
+    });
+    sendJson(res, 200, { actions, pendingCount: ctx.opts.db.countPendingHostActions() });
+    return true;
+  }
+
+  if (pathname === '/api/host-actions' && method === 'POST') {
+    if (!ctx.requireScope(auth, 'host_actions:write', res)) return true;
+    const body = await readJsonBody(req);
+    const action = ctx.opts.db.upsertHostAction({
+      dedupeKey: typeof body.dedupeKey === 'string' ? body.dedupeKey : null,
+      sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
+      taskId: typeof body.taskId === 'string' ? body.taskId : null,
+      project: typeof body.project === 'string' ? body.project : '',
+      category: typeof body.category === 'string' ? body.category : 'ops',
+      title: String(body.title ?? ''),
+      reason: String(body.reason ?? ''),
+      instructions: String(body.instructions ?? ''),
+      command: typeof body.command === 'string' ? body.command : null,
+      priority: typeof body.priority === 'string' ? body.priority : 'normal'
+    });
+    ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_record', `${action.id}:${action.title.slice(0, 60)}`);
+    ctx.opts.queue.notifyHostActionsChanged();
+    sendJson(res, 201, { action, pendingCount: ctx.opts.db.countPendingHostActions() });
+    return true;
+  }
+
+  const hostActionMatch = /^\/api\/host-actions\/([^/]+)$/.exec(pathname);
+  if (hostActionMatch) {
+    const actionId = decodeURIComponent(hostActionMatch[1]);
+    if (method === 'PATCH') {
+      if (!ctx.requireScope(auth, 'host_actions:write', res)) return true;
+      const body = await readJsonBody(req);
+      const updated = ctx.opts.db.updateHostAction(actionId, {
+        status: typeof body.status === 'string' ? body.status : undefined,
+        resolutionNote: body.resolutionNote === null
+          ? null
+          : (typeof body.resolutionNote === 'string' ? body.resolutionNote : undefined),
+        title: typeof body.title === 'string' ? body.title : undefined,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        instructions: typeof body.instructions === 'string' ? body.instructions : undefined,
+        command: body.command === null ? null : (typeof body.command === 'string' ? body.command : undefined),
+        priority: typeof body.priority === 'string' ? body.priority : undefined,
+        category: typeof body.category === 'string' ? body.category : undefined,
+        project: typeof body.project === 'string' ? body.project : undefined
+      });
+      if (!updated) {
+        sendJson(res, 404, { error: 'Host action not found' });
+        return true;
+      }
+      ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_update', `${actionId}:${updated.status}`);
+      ctx.opts.queue.notifyHostActionsChanged();
+      sendJson(res, 200, { action: updated, pendingCount: ctx.opts.db.countPendingHostActions() });
+      return true;
+    }
+    if (method === 'DELETE') {
+      if (!ctx.requireScope(auth, 'host_actions:write', res)) return true;
+      const deleted = ctx.opts.db.deleteHostAction(actionId);
+      if (!deleted) {
+        sendJson(res, 404, { error: 'Host action not found' });
+        return true;
+      }
+      ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'host_action_delete', actionId);
+      ctx.opts.queue.notifyHostActionsChanged();
+      sendJson(res, 200, { deleted: actionId, pendingCount: ctx.opts.db.countPendingHostActions() });
+      return true;
+    }
+  }
+
+  # Background Jobs API
+  if (pathname === '/api/jobs' && method === 'GET') {
+    const list = ctx.opts.jobs ? ctx.opts.jobs.listJobs() : [];
+    sendJson(res, 200, { jobs: list });
+    return true;
+  }
+
+  const jobStopMatch = /^\/api\/jobs\/([^/]+)\/stop$/.exec(pathname);
+  if (jobStopMatch && method === 'POST') {
+    const jobId = decodeURIComponent(jobStopMatch[1]);
+    if (!ctx.opts.jobs) {
+      sendJson(res, 503, { error: 'Background job manager unavailable' });
+      return true;
+    }
+    const stopped = await ctx.opts.jobs.stopJob(jobId);
+    if (!stopped) {
+      sendJson(res, 404, { error: 'Background job not found' });
+      return true;
+    }
+    ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_stop', jobId);
+    ctx.opts.queue.notifyJobWatchesChanged();
+    sendJson(res, 200, { job: stopped });
+    return true;
+  }
+
+  const jobDetailMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+  if (jobDetailMatch && method === 'GET') {
+    const jobId = decodeURIComponent(jobDetailMatch[1]);
+    if (!ctx.opts.jobs) {
+      sendJson(res, 503, { error: 'Background job manager unavailable' });
+      return true;
+    }
+    const tailParam = url.searchParams.get('tailLines');
+    const tailLines = tailParam && Number.isFinite(Number(tailParam)) ? int(Number(tailParam)) : 80;
+    const job = ctx.opts.jobs.inspectJob(jobId, tailLines);
+    if (!job) {
+      sendJson(res, 404, { error: 'Background job not found' });
+      return true;
+    }
+    sendJson(res, 200, { job });
+    return true;
+  }
+
+  # Autonomous Long-Running Job Watches API
+  if (pathname === '/api/job-watches' && method === 'GET') {
+    const statusParam = url.searchParams.get('status') ?? 'all';
+    const sessionParam = url.searchParams.get('sessionId') ?? undefined;
+    const watches = ctx.opts.supervisor
+      ? ctx.opts.supervisor.listEnrichedWatches({ status: statusParam, sessionId: sessionParam, limit: 100 })
+      : ctx.opts.queue.listJobWatchSnapshots({ status: statusParam, sessionId: sessionParam, limit: 100 });
+    sendJson(res, 200, { watches, activeCount: ctx.opts.db.countActiveJobWatches() });
+    return true;
+  }
+
+  const watchCheckNowMatch = /^\/api\/job-watches\/([^/]+)\/check-now$/.exec(pathname);
+  if (watchCheckNowMatch && method === 'POST') {
+    const watchId = decodeURIComponent(watchCheckNowMatch[1]);
+    if (!ctx.opts.supervisor) {
+      sendJson(res, 503, { error: 'Job supervisor unavailable' });
+      return true;
+    }
+    if (!ctx.opts.vault.isUnlocked()) {
+      if (!auth.unlockKey) {
+        sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required' });
+        return true;
+      }
+      ctx.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
+    }
+    const result = ctx.opts.supervisor.triggerCheckNow(watchId);
+    ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_check_now', `${watchId}:${result.taskId}`);
+    sendJson(res, 200, { ...result, activeCount: ctx.opts.db.countActiveJobWatches() });
+    return true;
+  }
+
+  const watchMatch = /^\/api\/job-watches\/([^/]+)$/.exec(pathname);
+  if (watchMatch) {
+    const watchId = decodeURIComponent(watchMatch[1]);
+    if (method === 'PATCH') {
+      const body = await readJsonBody(req);
+      const existing = ctx.opts.db.getJobWatch(watchId);
+      if (!existing) {
+        sendJson(res, 404, { error: 'Job watch not found' });
+        return true;
+      }
+      if (body.stopJob === true && ctx.opts.jobs) {
+        await ctx.opts.jobs.stopJob(existing.jobId);
+      }
+      const updated = ctx.opts.db.updateJobWatch(watchId, {
+        status: typeof body.status === 'string' ? body.status : undefined,
+        checkIntervalSec: typeof body.checkIntervalSec === 'number' ? body.checkIntervalSec : undefined,
+        stallThresholdSec: typeof body.stallThresholdSec === 'number' ? body.stallThresholdSec : undefined,
+        handoffNote: typeof body.handoffNote === 'string' ? body.handoffNote : undefined,
+        label: typeof body.label === 'string' ? body.label : undefined
+      });
+      ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_update', `${watchId}:${updated?.status ?? ''}`);
+      ctx.opts.queue.notifyJobWatchesChanged();
+      sendJson(res, 200, { watch: updated, activeCount: ctx.opts.db.countActiveJobWatches() });
+      return true;
+    }
+    if (method === 'DELETE') {
+      const existing = ctx.opts.db.getJobWatch(watchId);
+      if (!existing) {
+        sendJson(res, 404, { error: 'Job watch not found' });
+        return true;
+      }
+      if (url.searchParams.get('stopJob') === '1' && ctx.opts.jobs) {
+        await ctx.opts.jobs.stopJob(existing.jobId);
+      }
+      ctx.opts.db.deleteJobWatch(watchId);
+      ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_delete', watchId);
+      ctx.opts.queue.notifyJobWatchesChanged();
+      sendJson(res, 200, { deleted: watchId, activeCount: ctx.opts.db.countActiveJobWatches() });
+      return true;
+    }
+  }
+  return false;
+}

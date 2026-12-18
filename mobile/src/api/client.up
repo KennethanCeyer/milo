@@ -613,11 +613,24 @@ export class DaemonApiClient {
   private baseUrl: string;
   private unlockKey: string;
   private twoFactorToken: string;
+  private unauthorizedHandler?: (info: { status: number; path: string; twoFactorRequired: boolean }) => void;
 
-  constructor(opts?: { baseUrl?: string; unlockKey?: string; twoFactorToken?: string }) {
+  constructor(opts?: {
+    baseUrl?: string;
+    unlockKey?: string;
+    twoFactorToken?: string;
+    onUnauthorized?: (info: { status: number; path: string; twoFactorRequired: boolean }) => void;
+  }) {
     this.baseUrl = (opts?.baseUrl ?? getStoredServerUrl()).replace(/\/+$/, '');
     this.unlockKey = opts?.unlockKey ?? getStoredUnlockKey();
     this.twoFactorToken = opts?.twoFactorToken ?? getStoredTwoFactorToken();
+    this.unauthorizedHandler = opts?.onUnauthorized;
+  }
+
+  setUnauthorizedHandler(
+    handler?: (info: { status: number; path: string; twoFactorRequired: boolean }) => void
+  ): void {
+    this.unauthorizedHandler = handler;
   }
 
   setUnlockKey(key: string): void {
@@ -681,13 +694,20 @@ export class DaemonApiClient {
     }
     if (!res.ok) {
       const retryable = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
+      const twoFactorRequired = Boolean(parsed.twoFactorRequired);
+      if (res.status === 401) {
+        if (twoFactorRequired && this.twoFactorToken) {
+          this.setTwoFactorToken('');
+        }
+        this.unauthorizedHandler?.({ status: res.status, path, twoFactorRequired });
+      }
       const err = new ApiRequestError(
         typeof parsed.error === 'string' && parsed.error ? parsed.error : `HTTP ${res.status}`,
         { status: res.status, retryable }
       );
       throw Object.assign(err, {
         statusCode: res.status,
-        twoFactorRequired: Boolean(parsed.twoFactorRequired)
+        twoFactorRequired
       });
     }
     return parsed as unknown as T;

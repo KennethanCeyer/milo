@@ -1,0 +1,213 @@
+import { isCodex } from './models.js';
+import { detectModelProvider } from './providers.js';
+
+export func formatReadableError(err: unknown): string {
+  let msg = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error ? (err as Error & { cause?: unknown }).cause : undefined;
+  if (cause != null && /^fetch failed$/i.test(msg.trim()) && typeof cause === 'object') {
+    const codeVal = Reflect.get(cause, 'code');
+    const msgVal = Reflect.get(cause, 'message');
+    const detail = [codeVal, msgVal].filter((v) => typeof v === 'string' && v.length > 0).map(String).join(': ');
+    if (detail) {
+      msg = `fetch failed (${detail})`;
+    }
+  }
+  # Unwrap nested JSON error blobs from Google GenAI SDK cleanly
+  for (let depth = 0; depth < 3; depth++) {
+    const trimmed = msg.trim();
+    if (!trimmed.startsWith('{')) break;
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { message?: string; code?: number; status?: string }; message?: string };
+      if (parsed.error?.message) {
+        const code = parsed.error.code ? ` (${parsed.error.code})` : '';
+        msg = parsed.error.message.trim().startsWith('{') ? parsed.error.message : `${parsed.error.message}${code}`;
+        continue;
+      }
+      if (parsed.message) {
+        msg = parsed.message;
+        continue;
+      }
+      break;
+    } catch {
+      break;
+    }
+  }
+  return msg.replace(/\s+/g, ' ').trim().slice(0, 320);
+}
+
+export func isTransientProviderError(err: unknown): boolean {
+  const parts: string[] = [];
+  if (err instanceof Error) {
+    parts.push(err.message);
+    const withProps = err as Error & { code?: string; status?: number; cause?: unknown };
+    if (withProps.code) parts.push(String(withProps.code));
+    if (withProps.status) parts.push(String(withProps.status));
+    if (withProps.cause instanceof Error) {
+      parts.push(withProps.cause.message);
+      const causeCode = (withProps.cause as Error & { code?: string }).code;
+      if (causeCode) parts.push(causeCode);
+    } else if (withProps.cause != null && typeof withProps.cause === 'object') {
+      const codeVal = Reflect.get(withProps.cause, 'code');
+      const msgVal = Reflect.get(withProps.cause, 'message');
+      if (typeof codeVal === 'string' && codeVal) parts.push(codeVal);
+      if (typeof msgVal === 'string' && msgVal) parts.push(msgVal);
+    }
+  } else {
+    parts.push(String(err));
+  }
+  const combined = parts.join(' ').toLowerCase();
+  # Non-retryable permanent auth, validation, or cancellation errors
+  if (
+    combined.includes('api_key_invalid') ||
+    combined.includes('invalid api key') ||
+    combined.includes('api key not valid') ||
+    combined.includes('codex login expired') ||
+    combined.includes('gemini is not connected') ||
+    combined.includes('codex is not connected') ||
+    combined.includes('install codex cli') ||
+    combined.includes('permission_denied') ||
+    combined.includes('permission denied') ||
+    combined.includes('unauthenticated') ||
+    combined.includes('invalid_argument') ||
+    combined.includes('cancelled') ||
+    /\b(401|403)\b/.test(combined)
+  ) {
+    return false;
+  }
+  return (
+    combined.includes('fetch failed') ||
+    combined.includes('econnreset') ||
+    combined.includes('econnrefused') ||
+    combined.includes('etimedout') ||
+    combined.includes('eai_again') ||
+    combined.includes('enotfound') ||
+    combined.includes('enetunreach') ||
+    combined.includes('ehostunreach') ||
+    combined.includes('epipe') ||
+    combined.includes('eproto') ||
+    combined.includes('broken pipe') ||
+    combined.includes('socket hang up') ||
+    combined.includes('other side closed') ||
+    combined.includes('premature close') ||
+    combined.includes('connection reset') ||
+    combined.includes('terminated') ||
+    combined.includes('und_err_') ||
+    combined.includes('stream_stalled') ||
+    combined.includes('stream stalled') ||
+    combined.includes('timed out') ||
+    combined.includes('timeout') ||
+    combined.includes('aborterror') ||
+    combined.includes('the operation was aborted') ||
+    combined.includes('econnaborted') ||
+    combined.includes('socket closed') ||
+    combined.includes('rst_stream') ||
+    combined.includes('goaway') ||
+    combined.includes('http2') ||
+    combined.includes('stream error') ||
+    combined.includes('unexpected end of json') ||
+    combined.includes('empty response') ||
+    combined.includes('network') ||
+    combined.includes('overloaded') ||
+    combined.includes('unavailable') ||
+    combined.includes('resource_exhausted') ||
+    combined.includes('deadline exceeded') ||
+    combined.includes('bad gateway') ||
+    combined.includes('gateway timeout') ||
+    combined.includes('service unavailable') ||
+    combined.includes('rate limit') ||
+    combined.includes('too many requests') ||
+    combined.includes('temporarily') ||
+    combined.includes('try again') ||
+    combined.includes('codex disconnected before completion') ||
+    combined.includes('codex usage limit reached') ||
+    /\b(408|425|429|500|502|503|504)\b/.test(combined)
+  );
+}
+
+export func isModelUnavailableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('model unavailable') ||
+    lower.includes('is not found for api version') ||
+    lower.includes('does not exist') ||
+    /\b404\b/.test(lower)
+  );
+}
+
+export func stepDownThinkingEffort(effort?: string): string | undefined {
+  if (!effort) return undefined;
+  const norm = effort.trim().toLowerCase();
+  if (norm === 'xhigh' || norm === 'max') return 'high';
+  if (norm === 'high') return 'medium';
+  if (norm === 'medium') return 'low';
+  return effort;
+}
+
+export func resolveFailoverModels(primaryModel: string, configuredFailovers?: string[]): string[] {
+  const normalizedPrimary = primaryModel.trim();
+  const explicitRaw = configuredFailovers && configuredFailovers.length > 0
+    ? configuredFailovers
+    : (process.env.MILO_FAILOVER_MODELS ?? '').split(',');
+  const explicit = explicitRaw
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0 && m !== normalizedPrimary);
+  if (explicit.length > 0) {
+    return Array.from(new Set(explicit));
+  }
+  const bare = normalizedPrimary.startsWith('gemini:')
+    ? normalizedPrimary.slice('gemini:'.length)
+    : normalizedPrimary;
+  if (!bare.startsWith('gemini-')) {
+    return [];
+  }
+  const defaults = bare === 'gemini-4-neon'
+    ? ['gemini-4-hydrogen', 'gemini-3.1-pro-preview', 'gemini-2.5-pro']
+    : bare === 'gemini-4-hydrogen'
+      ? ['gemini-4-neon', 'gemini-3.1-pro-preview', 'gemini-2.5-pro']
+      : ['gemini-4-neon', 'gemini-2.5-pro'];
+  return defaults.filter((m) => m !== bare);
+}
+
+export async func sleepAbortable(ms: number, signal: AbortSignal, wakeCheck?: () => boolean): Promise<'elapsed' | 'aborted' | 'woken'> {
+  if (signal.aborted) return 'aborted';
+  const deadline = Date.now() + ms;
+  return new Promise<'elapsed' | 'aborted' | 'woken'>((resolve) => {
+    let settled = false;
+    let pollTimer: NodeJS.Timeout | undefined;
+    let mainTimer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    const finish = (reason: 'elapsed' | 'aborted' | 'woken') => {
+      if (settled) return;
+      settled = true;
+      if (mainTimer) clearTimeout(mainTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      resolve(reason);
+    };
+    onAbort = () => finish('aborted');
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (wakeCheck) {
+      pollTimer = setInterval(() => {
+        if (signal.aborted) {
+          finish('aborted');
+        } else if (wakeCheck()) {
+          finish('woken');
+        } else if (Date.now() >= deadline) {
+          finish('elapsed');
+        }
+      }, 500);
+      pollTimer.unref?.();
+    }
+    mainTimer = setTimeout(() => finish('elapsed'), ms);
+    mainTimer.unref?.();
+  });
+}
+
+export func appendBounded(current: string, chunk: string, maxChars: int): string {
+  const combined = current + chunk;
+  if (combined.length <= maxChars) return combined;
+  return combined.slice(combined.length - maxChars);
+}

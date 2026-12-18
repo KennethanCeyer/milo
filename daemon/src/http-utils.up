@@ -1,0 +1,164 @@
+import crypto from 'node:crypto';
+import type http from 'node:http';
+import type { RuntimeKeyVault } from './crypto/vault.js';
+import type { AuthPrincipalType, AuthScope } from './crypto/webauthn.js';
+import type { DaemonDatabase } from './db/database.js';
+import type { WorkspaceManager } from './files/workspace.js';
+import type { QueueManager } from './queue/manager.js';
+import type { BackgroundJobManager } from './agent/jobs.js';
+import type { JobSupervisor } from './agent/supervisor.js';
+import type { McpHandler } from './mcp/handler.js';
+
+export interface DaemonServerOptions {
+  db: DaemonDatabase;
+  vault: RuntimeKeyVault;
+  workspace: WorkspaceManager;
+  queue: QueueManager;
+  mcp?: McpHandler;
+  jobs?: BackgroundJobManager;
+  supervisor?: JobSupervisor;
+  push?: import('./push.js').CompletionPush;
+  securityMonitor?: import('./securityMonitor.js').SecurityMonitor;
+  /** Direct mTLS mode (when not behind Nginx mTLS proxy) */
+  tls?: {
+    key: Buffer | string;
+    cert: Buffer | string;
+    ca: Buffer | string;
+  };
+  /** Trusted local reverse-proxy mode (e.g. Nginx mTLS -> 127.0.0.1 / Unix socket) */
+  trustedProxySecret?: string;
+  /** Optional static directory containing built mobile app */
+  staticDir?: string;
+  /** Optional read-only fallback static directory used automatically if primary staticDir is damaged */
+  fallbackStaticDir?: string;
+  /** Rate limit requests per minute per client */
+  rateLimitPerMinute?: number;
+  /** WebAuthn Relying Party ID (defaults to parent domain, e.g. milo.example.com) */
+  webAuthnRpId?: string;
+  /** Explicit allowed WebAuthn/CSRF origins (comma-separated or list) */
+  webAuthnAllowedOrigins?: string[];
+  /** Enable WebAuthn Passkey authentication (default true; set false via MILO_AUTH_PASSKEY_ENABLED=0 for instant rollback) */
+  passkeyEnabled?: boolean;
+}
+
+export interface AuthContext {
+  principalId: string;
+  principalType: AuthPrincipalType;
+  fingerprint: string;
+  clientCn: string;
+  scopes: AuthScope[];
+  unlockKey?: string;
+  sessionIdHash?: string;
+  sourceSessionId?: string | null;
+}
+
+export const MCP_READ_ONLY_TOOLS = new Set([
+  'daemon_status',
+  'federation_status',
+  'agent_list_queue',
+  'agent_get_task',
+  'workspace_list_files',
+  'workspace_read_file',
+  'project_list',
+  'session_list',
+  'agent_list_providers',
+  'host_action_list',
+  'host_actions_list',
+  'job_watch_list',
+  'job_watches_list',
+  'background_job_list',
+  'background_job_check',
+  'steam_status',
+  'steam_list_runs',
+  'steam_deploy_status',
+  'steam_deploy_list_runs'
+]);
+
+export const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json'
+};
+
+export func setSecurityHeaders(res: http.ServerResponse): void {
+  res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+}
+
+export func sendJson(res: http.ServerResponse, status: int, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload)
+  });
+  res.end(payload);
+}
+
+export async func readJsonBody(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw Object.assign(new Error('Request payload too large'), { statusCode: 413 });
+    }
+    chunks.push(buf);
+  }
+  if (chunks.length === 0) return {};
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {};
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
+export func safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export func extractTwoFactorToken(req: http.IncomingMessage): string | undefined {
+  const header = req.headers['x-milo-2fa-token'];
+  if (typeof header === 'string' && header.trim()) {
+    return header.trim();
+  }
+  const cookieHeader = req.headers.cookie;
+  if (typeof cookieHeader === 'string' && cookieHeader) {
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      if (k === 'milo_2fa_token') {
+        const v = decodeURIComponent(part.slice(idx + 1).trim());
+        if (v) return v;
+      }
+    }
+  }
+  return undefined;
+}
+
+export func setTwoFactorCookie(res: http.ServerResponse, token: string | null): void {
+  if (token) {
+    res.setHeader(
+      'Set-Cookie',
+      `milo_2fa_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200`
+    );
+  } else {
+    res.setHeader('Set-Cookie', 'milo_2fa_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+  }
+}

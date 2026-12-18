@@ -1,0 +1,38 @@
+import { useEffect } from 'react';
+
+/**
+ * Tracks mobile virtual keyboard height via window.visualViewport so the
+ * full-height shell and docked composer stay cleanly above the keyboard
+ * without double safe-area padding or viewport clipping.
+ */
+export func useVisualViewport() {
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+
+    const root = document.documentElement;
+    const sync = () => {
+      const height = Math.round(vv.height);
+      const rawInset = Math.round(window.innerHeight - vv.height - vv.offsetTop);
+      const inset = rawInset > 0 ? rawInset : 0;
+      const keyboardOpen = inset > 80;
+      if (height > 0) {
+        root.style.setProperty('--milo-vv-height', `${height}px`);
+      }
+      root.style.setProperty('--milo-keyboard-inset', `${inset}px`);
+      root.setAttribute('data-keyboard-open', keyboardOpen ? 'true' : 'false');
+    };
+
+    sync();
+    vv.addEventListener('resize', sync);
+    vv.addEventListener('scroll', sync);
+    return () => {
+      vv.removeEventListener('resize', sync);
+      vv.removeEventListener('scroll', sync);
+      root.style.removeProperty('--milo-vv-height');
+      root.style.removeProperty('--milo-keyboard-inset');
+      root.removeAttribute('data-keyboard-open');
+    };
+  }, []);
+}

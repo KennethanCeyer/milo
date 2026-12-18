@@ -1809,16 +1809,50 @@ html[data-theme="dark"] .hero-float-chip {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
   .hero-phone-3d,
   .hero-phone-aura,
   .hero-phone-glare,
-  .hero-chip-dot {
+  .hero-chip-dot,
+  .fed-pulse-ring,
+  .fed-node-dot {
     animation: none !important;
   }
   .hero-phone-screen,
-  .phone-frame {
+  .phone-frame,
+  a,
+  button {
     transition: none !important;
   }
+}
+
+/* Accessibility: Skip to content link */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 9999;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background-color: var(--text-primary);
+  color: var(--bg-canvas);
+  border: 1px solid var(--border-strong, var(--text-primary));
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 12px;
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+
+main#main-content:focus {
+  outline: none;
 }
 
 /* Interactive 60fps 4-OS Federation Component */

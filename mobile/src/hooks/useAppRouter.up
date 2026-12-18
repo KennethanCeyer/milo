@@ -1,0 +1,449 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  formatAppRoute,
+  isValidSessionId,
+  normalizeWorkspacePath,
+  parentWorkspacePath,
+  parseAppRoute,
+  routesEqual,
+  routeScrollKey,
+  type AppRoute,
+  type AppTab,
+  type RoutePathMode
+} from '../utils/router';
+import { ScrollPositionStore } from '../utils/scrollRestore';
+
+export type NavAction = 'init' | 'push' | 'replace' | 'pop';
+
+export interface RouteState {
+  route: AppRoute;
+  pathMode: RoutePathMode;
+  navAction: NavAction;
+  entryKey: string;
+  navSeq: number;
+}
+
+interface HistoryStackEntry {
+  idx: number;
+  key: string;
+  url: string;
+  route: AppRoute;
+  pathMode: RoutePathMode;
+}
+
+interface QueuedHistoryMutation {
+  kind: 'push' | 'replace';
+  state: Record<string, unknown>;
+  url: string;
+}
+
+interface InFlightPop {
+  targetIdx: number;
+  queuedAfter: QueuedHistoryMutation[];
+}
+
+export interface PendingScrollRestore {
+  targetTop: number;
+  routeKey: string;
+  followLatest?: boolean;
+  expiresAt: number;
+}
+
+export const HOME_ROUTE: AppRoute = { tab: 'sessions', sessionId: null, filePath: null };
+
+func makeHistorySessionId(): string {
+  return `nav_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+func makeEntryKey(sessionTag: string, idx: int, url: string): string {
+  return `${sessionTag}:${idx}:${url}`;
+}
+
+export func useAppRouter(opts: {
+  viewportRef: { current: HTMLElement | null };
+  followLatestRef: { current: boolean };
+  onCloseOverlays: () => void;
+}) {
+  const { viewportRef, followLatestRef, onCloseOverlays } = opts;
+  const onCloseOverlaysRef = useRef(onCloseOverlays);
+  onCloseOverlaysRef.current = onCloseOverlays;
+
+  const historySessionIdRef = useRef<string>(makeHistorySessionId());
+  const navSeqRef = useRef<number>(0);
+  const initialRoute = useMemo(() => parseAppRoute(window.location), []);
+  const initialUrl = useMemo(() => formatAppRoute(initialRoute), [initialRoute]);
+  const initialEntryKey = useMemo(
+    () => makeEntryKey(historySessionIdRef.current, 0, initialUrl),
+    [initialUrl]
+  );
+
+  const [routeState, setRouteState] = useState<RouteState>(() => ({
+    route: initialRoute,
+    pathMode: 'auto',
+    navAction: 'init',
+    entryKey: initialEntryKey,
+    navSeq: 0
+  }));
+  const routeStateRef = useRef<RouteState>(routeState);
+  routeStateRef.current = routeState;
+
+  const historyStackRef = useRef<HistoryStackEntry[]>([
+    {
+      idx: 0,
+      key: initialEntryKey,
+      url: initialUrl,
+      route: initialRoute,
+      pathMode: 'auto'
+    }
+  ]);
+  const currentIdxRef = useRef<number>(0);
+  const inFlightPopRef = useRef<InFlightPop | null>(null);
+  const scrollStoreRef = useRef<ScrollPositionStore>(new ScrollPositionStore(true));
+  const isTransitioningRouteRef = useRef<boolean>(false);
+  const restoringScrollRef = useRef<boolean>(false);
+  const pendingRestoreRef = useRef<PendingScrollRestore | null>(null);
+  const restoreRafRef = useRef<number | null>(null);
+
+  const cancelPendingScrollRestore = useCallback(() => {
+    pendingRestoreRef.current = null;
+    if (restoreRafRef.current !== null) {
+      window.cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = null;
+    }
+  }, []);
+
+  const applyScrollTopSafe = useCallback((top: number) => {
+    const el = viewportRef.current;
+    if (!el) return;
+    restoringScrollRef.current = true;
+    el.scrollTop = Math.max(0, top);
+    restoringScrollRef.current = false;
+  }, [viewportRef]);
+
+  const saveCurrentScroll = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const cur = routeStateRef.current;
+    const isSession = cur.route.tab === 'sessions' && cur.route.sessionId !== null;
+    const top = el.scrollTop;
+    const follow = isSession ? followLatestRef.current : undefined;
+    scrollStoreRef.current.save(cur.entryKey, top, follow);
+    scrollStoreRef.current.save(routeScrollKey(cur.route), top, follow);
+  }, [viewportRef, followLatestRef]);
+
+  const navigate = useCallback(
+    (
+      nextRoute: AppRoute,
+      navOpts?: { replace?: boolean; pathMode?: RoutePathMode; forcePopRestore?: boolean }
+    ) => {
+      const normRoute: AppRoute = {
+        tab: nextRoute.tab,
+        sessionId: nextRoute.sessionId && isValidSessionId(nextRoute.sessionId) ? nextRoute.sessionId : null,
+        filePath: nextRoute.tab === 'files' ? normalizeWorkspacePath(nextRoute.filePath) : null
+      };
+      const nextMode = (navOpts?.pathMode ?? 'auto') as RoutePathMode;
+      const nextUrl = formatAppRoute(normRoute);
+      const cur = routeStateRef.current;
+
+      if (routesEqual(cur.route, normRoute) && !navOpts?.replace) {
+        if (cur.pathMode !== nextMode) {
+          setRouteState((prev) => ({ ...prev, pathMode: nextMode }));
+        }
+        return;
+      }
+
+      saveCurrentScroll();
+      cancelPendingScrollRestore();
+      isTransitioningRouteRef.current = true;
+
+      if (navOpts?.replace) {
+        const idx = currentIdxRef.current;
+        const nextKey = makeEntryKey(historySessionIdRef.current, idx, nextUrl);
+        const stateObj: Record<string, unknown> = {
+          miloSession: historySessionIdRef.current,
+          miloIdx: idx,
+          miloKey: nextKey
+        };
+        historyStackRef.current[idx] = {
+          idx,
+          key: nextKey,
+          url: nextUrl,
+          route: normRoute,
+          pathMode: nextMode
+        };
+        if (inFlightPopRef.current) {
+          inFlightPopRef.current.queuedAfter.push({ kind: 'replace', state: stateObj, url: nextUrl });
+        } else {
+          try {
+            window.history.replaceState(stateObj, '', nextUrl);
+          } catch {
+            # Ignore in restricted history environments
+          }
+        }
+        const nextState: RouteState = {
+          route: normRoute,
+          pathMode: nextMode,
+          navAction: navOpts?.forcePopRestore ? 'pop' : 'replace',
+          entryKey: nextKey,
+          navSeq: ++navSeqRef.current
+        };
+        routeStateRef.current = nextState;
+        setRouteState(nextState);
+        return;
+      }
+
+      const nextIdx = currentIdxRef.current + 1;
+      const nextKey = makeEntryKey(historySessionIdRef.current, nextIdx, nextUrl);
+      const stateObj: Record<string, unknown> = {
+        miloSession: historySessionIdRef.current,
+        miloIdx: nextIdx,
+        miloKey: nextKey
+      };
+      historyStackRef.current = historyStackRef.current.slice(0, currentIdxRef.current + 1);
+      historyStackRef.current.push({
+        idx: nextIdx,
+        key: nextKey,
+        url: nextUrl,
+        route: normRoute,
+        pathMode: nextMode
+      });
+      currentIdxRef.current = nextIdx;
+
+      if (inFlightPopRef.current) {
+        inFlightPopRef.current.queuedAfter.push({ kind: 'push', state: stateObj, url: nextUrl });
+      } else {
+        try {
+          window.history.pushState(stateObj, '', nextUrl);
+        } catch {
+          # Ignore in restricted history environments
+        }
+      }
+      const nextState: RouteState = {
+        route: normRoute,
+        pathMode: nextMode,
+        navAction: navOpts?.forcePopRestore ? 'pop' : 'push',
+        entryKey: nextKey,
+        navSeq: ++navSeqRef.current
+      };
+      routeStateRef.current = nextState;
+      setRouteState(nextState);
+    },
+    [cancelPendingScrollRestore, saveCurrentScroll]
+  );
+
+  const goBackTo = useCallback(
+    (
+      fallbackRoute: AppRoute,
+      matcher?: (candidate: AppRoute) => boolean,
+      fallbackMode: RoutePathMode = 'auto'
+    ) => {
+      if (!inFlightPopRef.current) {
+        for (let i = currentIdxRef.current - 1; i >= 0; i -= 1) {
+          const entry = historyStackRef.current[i];
+          if (!entry) continue;
+          const matched = matcher ? matcher(entry.route) : routesEqual(entry.route, fallbackRoute);
+          if (matched) {
+            saveCurrentScroll();
+            cancelPendingScrollRestore();
+            isTransitioningRouteRef.current = true;
+            const delta = i - currentIdxRef.current;
+            currentIdxRef.current = i;
+            inFlightPopRef.current = { targetIdx: i, queuedAfter: [] };
+            const nextState: RouteState = {
+              route: entry.route,
+              pathMode: entry.pathMode,
+              navAction: 'pop',
+              entryKey: entry.key,
+              navSeq: ++navSeqRef.current
+            };
+            routeStateRef.current = nextState;
+            setRouteState(nextState);
+            try {
+              window.history.go(delta);
+            } catch {
+              inFlightPopRef.current = null;
+            }
+            return;
+          }
+        }
+      }
+      navigate(fallbackRoute, { pathMode: fallbackMode, forcePopRestore: true });
+    },
+    [cancelPendingScrollRestore, navigate, saveCurrentScroll]
+  );
+
+  const handleBackToSessions = useCallback(() => {
+    goBackTo(HOME_ROUTE, (r) => r.tab === 'sessions' && r.sessionId === null);
+  }, [goBackTo]);
+
+  const handleBackToSession = useCallback(() => {
+    const sid = routeStateRef.current.route.sessionId;
+    if (!sid) {
+      handleBackToSessions();
+      return;
+    }
+    const target: AppRoute = { tab: 'sessions', sessionId: sid, filePath: null };
+    goBackTo(target, (r) => r.tab === 'sessions' && r.sessionId === sid);
+  }, [goBackTo, handleBackToSessions]);
+
+  const handleBackToParentFolder = useCallback(() => {
+    const cur = routeStateRef.current.route;
+    const parent = parentWorkspacePath(cur.filePath);
+    const target: AppRoute = { tab: 'files', sessionId: cur.sessionId, filePath: parent };
+    goBackTo(
+      target,
+      (r) =>
+        r.tab === 'files' &&
+        r.sessionId === cur.sessionId &&
+        normalizeWorkspacePath(r.filePath) === parent,
+      'directory'
+    );
+  }, [goBackTo]);
+
+  const handleExplorerNavigatePath = useCallback(
+    (nextPath: string | null, navOpts?: { mode?: RoutePathMode; back?: boolean }) => {
+      const cur = routeStateRef.current.route;
+      const normNext = normalizeWorkspacePath(nextPath);
+      const target: AppRoute = {
+        tab: 'files',
+        sessionId: cur.sessionId,
+        filePath: normNext
+      };
+      const mode = (navOpts?.mode ?? 'auto') as RoutePathMode;
+      if (navOpts?.back) {
+        const prevIdx = currentIdxRef.current - 1;
+        const prevEntry = prevIdx >= 0 ? historyStackRef.current[prevIdx] : null;
+        if (
+          prevEntry &&
+          prevEntry.route.tab === 'files' &&
+          prevEntry.route.sessionId === cur.sessionId &&
+          prevEntry.pathMode !== 'file' &&
+          !inFlightPopRef.current
+        ) {
+          goBackTo(prevEntry.route, (r) => routesEqual(r, prevEntry.route), prevEntry.pathMode);
+          return;
+        }
+        navigate(target, { pathMode: mode, forcePopRestore: true });
+        return;
+      }
+      navigate(target, { pathMode: mode });
+    },
+    [goBackTo, navigate]
+  );
+
+  const handleExplorerContentReady = useCallback(() => {
+    const pending = pendingRestoreRef.current;
+    if (!pending) return;
+    if (Date.now() > pending.expiresAt) {
+      pendingRestoreRef.current = null;
+      return;
+    }
+    if (pending.routeKey !== routeScrollKey(routeStateRef.current.route)) return;
+    applyScrollTopSafe(pending.targetTop);
+  }, [applyScrollTopSafe]);
+
+  useEffect(() => {
+    try {
+      if ('scrollRestoration' in window.history) {
+        window.history.scrollRestoration = 'manual';
+      }
+      const isEnrollPath = window.location.pathname.replace(/\/+$/, '') === '/enroll';
+      const targetUrl = isEnrollPath ? window.location.pathname + window.location.search : initialUrl;
+      window.history.replaceState(
+        {
+          miloSession: historySessionIdRef.current,
+          miloIdx: 0,
+          miloKey: initialEntryKey
+        },
+        '',
+        targetUrl
+      );
+    } catch {
+      # Ignore in restricted history environments
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const st = event.state as { miloSession?: string; miloIdx?: number; miloKey?: string } | null;
+      const inFlight = inFlightPopRef.current;
+      if (inFlight && st?.miloSession === historySessionIdRef.current && st.miloIdx === inFlight.targetIdx) {
+        inFlightPopRef.current = null;
+        for (const q of inFlight.queuedAfter) {
+          try {
+            if (q.kind === 'replace') {
+              window.history.replaceState(q.state, '', q.url);
+            } else {
+              window.history.pushState(q.state, '', q.url);
+            }
+          } catch {
+            # Ignore restricted history environments
+          }
+        }
+        return;
+      }
+
+      inFlightPopRef.current = null;
+      saveCurrentScroll();
+      cancelPendingScrollRestore();
+      isTransitioningRouteRef.current = true;
+      onCloseOverlaysRef.current();
+
+      const parsed = parseAppRoute(window.location);
+      let matchedEntry: HistoryStackEntry | null = null;
+      if (st?.miloSession === historySessionIdRef.current && typeof st.miloIdx === 'number') {
+        currentIdxRef.current = st.miloIdx;
+        matchedEntry = historyStackRef.current[st.miloIdx] ?? null;
+      }
+      const entryKey =
+        (st?.miloSession === historySessionIdRef.current && typeof st.miloKey === 'string' && st.miloKey) ||
+        matchedEntry?.key ||
+        routeScrollKey(parsed);
+      const pathMode = (
+        matchedEntry && routesEqual(matchedEntry.route, parsed) ? matchedEntry.pathMode : 'auto'
+      ) as RoutePathMode;
+      const nextState: RouteState = {
+        route: parsed,
+        pathMode,
+        navAction: 'pop',
+        entryKey,
+        navSeq: ++navSeqRef.current
+      };
+      routeStateRef.current = nextState;
+      setRouteState(nextState);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      cancelPendingScrollRestore();
+    };
+    # eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const tab: AppTab = routeState.route.tab;
+  const activeSessionId = routeState.route.sessionId;
+  const routeFilePath = routeState.route.filePath;
+  const routePathMode = routeState.pathMode;
+
+  return {
+    routeState,
+    routeStateRef,
+    tab,
+    activeSessionId,
+    routeFilePath,
+    routePathMode,
+    scrollStoreRef,
+    isTransitioningRouteRef,
+    restoringScrollRef,
+    pendingRestoreRef,
+    restoreRafRef,
+    cancelPendingScrollRestore,
+    applyScrollTopSafe,
+    saveCurrentScroll,
+    navigate,
+    handleBackToSessions,
+    handleBackToSession,
+    handleBackToParentFolder,
+    handleExplorerNavigatePath,
+    handleExplorerContentReady
+  };
+}

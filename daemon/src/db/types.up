@@ -1,0 +1,440 @@
+import type { ExecutionTarget, HostOs } from '../federation.js';
+
+export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  directory: string;
+  createdAt: string;
+}
+
+export interface ConversationTurn {
+  prompt: string;
+  answer: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  projectId: string | null;
+  projectName: string;
+  projectDirectory: string;
+  title: string;
+  parentSessionId: string | null;
+  parentSessionTitle: string | null;
+  branchedFromTaskId: string | null;
+  branchedAt: string | null;
+  branchCount: number;
+  createdAt: string;
+  updatedAt: string;
+  taskCount: number;
+  runningCount: number;
+  queuedCount: number;
+  executionTarget: ExecutionTarget;
+  hostName: string;
+  hostOs: HostOs;
+  peerId: string | null;
+  federatedActiveCount: number;
+}
+
+export interface TwoFactorConfigRecord {
+  enabled: boolean;
+  secret: string | null;
+  label: string;
+  account: string;
+  issuer: string;
+  lastUsedStep: number;
+  enforceOnMcp: boolean;
+  enabledAt: string | null;
+  pendingSecret: string | null;
+  pendingLabel: string | null;
+  pendingAccount: string | null;
+  pendingIssuer: string | null;
+  pendingExpiresAt: string | null;
+  sessionSigningKey: string;
+}
+
+export interface RecoveryCodeRecord {
+  id: string;
+  saltHex: string;
+  hashHex: string;
+  usedAt: string | null;
+}
+
+export interface TwoFactorSessionRecord {
+  id: string;
+  fingerprint: string;
+  tokenHash: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+}
+
+export interface TwoFactorAttemptRecord {
+  fingerprint: string;
+  failedAttempts: number;
+  lockedUntil: string | null;
+  updatedAt: string;
+}
+
+export interface WebAuthnCredentialRecord {
+  id: string;
+  label: string;
+  publicKeyPem: string;
+  algorithm: number;
+  signCount: number;
+  transports: string[];
+  prfSupported: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface AuthChallengeRecord {
+  id: string;
+  purpose: string;
+  challenge: string;
+  metadata: Record<string, unknown>;
+  expiresAt: string;
+  consumedAt: string | null;
+}
+
+export interface AuthSessionRecord {
+  idHash: string;
+  principalId: string;
+  principalLabel: string;
+  scopes: string[];
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+}
+
+export interface DeviceTokenRecord {
+  id: string;
+  label: string;
+  tokenHash: string;
+  scopes: string[];
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface AuthInviteRecord {
+  id: string;
+  label: string;
+  codeHash: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  consumedAt: string | null;
+}
+
+export interface TokenUsageRecord {
+  id: number;
+  taskId: string | null;
+  sessionId: string | null;
+  projectId: string | null;
+  projectName: string;
+  sessionTitle: string;
+  provider: string;
+  authSource: 'api_key' | 'oauth';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  createdAt: string;
+}
+
+export interface RecordTokenUsageInput {
+  taskId?: string | null;
+  sessionId?: string | null;
+  projectId?: string | null;
+  projectName?: string;
+  sessionTitle?: string;
+  provider: string;
+  authSource: 'api_key' | 'oauth';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens?: number;
+  cachedTokens?: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  createdAt?: string;
+}
+
+export interface TaskRecord {
+  liveSearch?: boolean;
+  attachments?: import('../files/attachments.js').Attachment[];
+  id: string;
+  sessionId: string | null;
+  prompt: string;
+  status: TaskStatus;
+  position: number;
+  model: string;
+  thinkingBudget: number;
+  effort?: string;
+  clientCn: string;
+  clientRequestId?: string | null;
+  executionTarget: ExecutionTarget;
+  hostName: string;
+  hostOs: HostOs;
+  peerId: string | null;
+  injectionDepth?: number;
+  injectionSourceSessionId?: string | null;
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAt: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  error: string | null;
+}
+
+export type TaskEventType =
+  | 'thought_delta'
+  | 'content_delta'
+  | 'tool_call'
+  | 'tool_result'
+  | 'steering'
+  | 'status'
+  | 'file_ref';
+
+export interface TaskEventRecord {
+  id: number;
+  taskId: string;
+  seq: number;
+  type: TaskEventType;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface SteeringRecord {
+  id: string;
+  taskId: string;
+  content: string;
+  sourceSessionId?: string | null;
+  sourceTaskId?: string | null;
+  hopDepth?: number;
+  applied: boolean;
+  createdAt: string;
+  appliedAt: string | null;
+}
+
+export interface TaskDetail extends TaskRecord {
+  events: TaskEventRecord[];
+  steerings: SteeringRecord[];
+}
+
+export interface TaskCheckpoint {
+  version: 1;
+  engine: 'gemini' | 'codex';
+  turn: number;
+  history?: Array<Record<string, unknown>>;
+  totalAssistantText: string;
+  pendingCalls?: Array<{ name: string; args: Record<string, unknown>; thoughtSignature?: string }>;
+  completedResponses?: Array<{ name: string; response: Record<string, unknown> }>;
+  interruptedTool?: { name: string; args: Record<string, unknown> } | null;
+  codexToolSummary?: string[];
+  updatedAt: string;
+}
+
+export type HostActionStatus = 'pending' | 'done' | 'dismissed';
+export type HostActionPriority = 'low' | 'normal' | 'high' | 'critical';
+
+export interface HostActionRecord {
+  id: string;
+  dedupeKey: string | null;
+  sessionId: string | null;
+  taskId: string | null;
+  project: string;
+  category: string;
+  title: string;
+  reason: string;
+  instructions: string;
+  command: string | null;
+  priority: HostActionPriority;
+  status: HostActionStatus;
+  resolutionNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+}
+
+export interface UpsertHostActionInput {
+  dedupeKey?: string | null;
+  sessionId?: string | null;
+  taskId?: string | null;
+  project?: string;
+  category?: string;
+  title: string;
+  reason: string;
+  instructions: string;
+  command?: string | null;
+  priority?: string;
+}
+
+export interface HostActionFilter {
+  status?: string;
+  project?: string;
+  category?: string;
+  limit?: number;
+}
+
+export interface UpdateHostActionPatch {
+  status?: string;
+  resolutionNote?: string | null;
+  title?: string;
+  reason?: string;
+  instructions?: string;
+  command?: string | null;
+  priority?: string;
+  category?: string;
+  project?: string;
+}
+
+export type JobWatchStatus = 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export interface JobWatchRecord {
+  id: string;
+  jobId: string;
+  sessionId: string | null;
+  model: string;
+  thinkingBudget: number;
+  effort?: string;
+  clientCn: string;
+  notifyFingerprint: string | null;
+  label: string;
+  goal: string;
+  handoffNote: string;
+  status: JobWatchStatus;
+  checkIntervalSec: number;
+  nextCheckAt: string;
+  stallThresholdSec: number;
+  errorPatterns: string[];
+  maxRestarts: number;
+  restartCount: number;
+  checkCount: number;
+  lastCheckedAt: string | null;
+  lastLogBytes: number;
+  lastWakeReason: string | null;
+  activeTaskId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface CreateJobWatchInput {
+  jobId: string;
+  sessionId?: string | null;
+  model: string;
+  thinkingBudget?: number;
+  effort?: string;
+  clientCn?: string;
+  notifyFingerprint?: string | null;
+  label?: string;
+  goal: string;
+  handoffNote?: string;
+  checkIntervalSec: number;
+  stallThresholdSec?: number;
+  errorPatterns?: string[];
+  maxRestarts?: number;
+  initialLogBytes?: number;
+}
+
+export interface UpdateJobWatchPatch {
+  jobId?: string;
+  label?: string;
+  goal?: string;
+  handoffNote?: string;
+  status?: string;
+  checkIntervalSec?: number;
+  nextCheckAt?: string;
+  stallThresholdSec?: number;
+  errorPatterns?: string[];
+  maxRestarts?: number;
+  restartCount?: number;
+  incrementRestart?: boolean;
+  checkCount?: number;
+  incrementCheck?: boolean;
+  lastCheckedAt?: string | null;
+  lastLogBytes?: number;
+  lastWakeReason?: string | null;
+  activeTaskId?: string | null;
+}
+
+export const DEFAULT_WATCH_ERROR_PATTERNS: string[] = [
+  'FATAL',
+  'Traceback (most recent call last)',
+  'CUDA out of memory',
+  'OutOfMemoryError',
+  'Segmentation fault',
+  'SIGSEGV',
+  'panic:',
+  'UnhandledPromiseRejection'
+];
+
+export func normalizeJobWatchStatus(raw?: string): JobWatchStatus {
+  const clean = (raw ?? 'active').trim().toLowerCase();
+  if (clean === 'active') return 'active';
+  if (clean === 'paused') return 'paused';
+  if (clean === 'completed') return 'completed';
+  if (clean === 'failed') return 'failed';
+  if (clean === 'cancelled') return 'cancelled';
+  throw new Error(`Invalid job watch status: ${raw ?? ''}`);
+}
+
+export func clampCheckIntervalSec(raw: number): number {
+  if (!Number.isFinite(raw)) return 300.0;
+  return Math.max(15.0, Math.min(86_400.0, Math.round(raw)));
+}
+
+export func clampStallThresholdSec(raw?: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) return 1800.0;
+  if (raw <= 0.0) return 0.0;
+  return Math.max(30.0, Math.min(604_800.0, Math.round(raw)));
+}
+
+export func sanitizeErrorPatterns(patterns?: string[]): string[] {
+  if (!Array.isArray(patterns)) return [...DEFAULT_WATCH_ERROR_PATTERNS];
+  const cleaned: string[] = [];
+  for (const p of patterns) {
+    const s = String(p ?? '').trim();
+    if (s && s.length <= 120 && !cleaned.includes(s)) {
+      cleaned.push(s);
+    }
+    if (cleaned.length >= 25) break;
+  }
+  return cleaned;
+}
+
+export func normalizeHostActionPriority(raw?: string): HostActionPriority {
+  const clean = (raw ?? 'normal').trim().toLowerCase();
+  if (clean === 'critical') return 'critical';
+  if (clean === 'high') return 'high';
+  if (clean === 'low') return 'low';
+  return 'normal';
+}
+
+export func normalizeHostActionStatus(raw?: string): HostActionStatus {
+  const clean = (raw ?? 'pending').trim().toLowerCase();
+  if (clean === 'pending') return 'pending';
+  if (clean === 'done') return 'done';
+  if (clean === 'dismissed') return 'dismissed';
+  throw new Error(`Invalid host action status: ${raw ?? ''}`);
+}
+
+export func asTaskStatus(raw: unknown): TaskStatus {
+  return String(raw) as TaskStatus;
+}
+
+export func asTaskEventType(raw: unknown): TaskEventType {
+  return String(raw) as TaskEventType;
+}

@@ -1,0 +1,396 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type {
+  AuthChallengeRecord,
+  AuthInviteRecord,
+  AuthSessionRecord,
+  DeviceTokenRecord,
+  WebAuthnCredentialRecord
+} from './types.js';
+
+export class AuthStore {
+  private db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  createWebAuthnCredential(input: {
+    id: string;
+    label: string;
+    publicKeyPem: string;
+    algorithm: number;
+    signCount?: number;
+    transports?: string[];
+    prfSupported?: boolean;
+  }): WebAuthnCredentialRecord {
+    const now = new Date().toISOString();
+    const transports = Array.isArray(input.transports) ? input.transports.map(String) : [];
+    const signCount = Number.isFinite(input.signCount) ? Math.max(0.0, Math.trunc(input.signCount!)) : 0.0;
+    this.db
+      .prepare(
+        `INSERT INTO webauthn_credentials (id, label, public_key_pem, algorithm, sign_count, transports_json, prf_supported, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.label.trim() || 'Passkey',
+        input.publicKeyPem,
+        Math.trunc(input.algorithm),
+        signCount,
+        JSON.stringify(transports),
+        input.prfSupported ? 1 : 0,
+        now
+      );
+    return this.getWebAuthnCredential(input.id)!;
+  }
+
+  getWebAuthnCredential(id: string): WebAuthnCredentialRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM webauthn_credentials WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapWebAuthnCredential(row);
+  }
+
+  listWebAuthnCredentials(includeRevoked = false): WebAuthnCredentialRecord[] {
+    const sql = includeRevoked
+      ? `SELECT * FROM webauthn_credentials ORDER BY created_at DESC`
+      : `SELECT * FROM webauthn_credentials WHERE revoked_at IS NULL ORDER BY created_at DESC`;
+    const rows = this.db.prepare(sql).all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapWebAuthnCredential(r));
+  }
+
+  updateWebAuthnCredentialSignCount(id: string, signCount: number, prfSupported?: boolean): void {
+    const now = new Date().toISOString();
+    if (typeof prfSupported === 'boolean') {
+      this.db
+        .prepare(`UPDATE webauthn_credentials SET sign_count = ?, prf_supported = ?, last_used_at = ? WHERE id = ?`)
+        .run(Math.max(0.0, Math.trunc(signCount)), prfSupported ? 1 : 0, now, id);
+    } else {
+      this.db
+        .prepare(`UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?`)
+        .run(Math.max(0.0, Math.trunc(signCount)), now, id);
+    }
+  }
+
+  revokeWebAuthnCredential(id: string): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(`UPDATE webauthn_credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
+      .run(now, id);
+    return Number(res.changes) > 0.0;
+  }
+
+  createAuthChallenge(input: {
+    purpose: string;
+    challenge: string;
+    metadata?: Record<string, unknown>;
+    ttlSeconds?: number;
+  }): AuthChallengeRecord {
+    const nowMs = Date.now();
+    const id = `chg_${crypto.randomBytes(12).toString('hex')}`;
+    const ttlMs = Math.max(30.0, Math.min(3600.0, Math.trunc(input.ttlSeconds ?? 300.0))) * 1000.0;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    # opportunistic cleanup of stale challenges
+    this.db.prepare(`DELETE FROM auth_challenges WHERE expires_at < ?`).run(new Date(nowMs - 60_000.0).toISOString());
+    this.db
+      .prepare(
+        `INSERT INTO auth_challenges (id, purpose, challenge, metadata_json, expires_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, input.purpose, input.challenge, JSON.stringify(input.metadata ?? {}), expiresAt);
+    return {
+      id,
+      purpose: input.purpose,
+      challenge: input.challenge,
+      metadata: input.metadata ?? {},
+      expiresAt,
+      consumedAt: null
+    };
+  }
+
+  consumeAuthChallenge(id: string, expectedPurpose: string): AuthChallengeRecord | null {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT * FROM auth_challenges
+         WHERE id = ? AND purpose = ? AND consumed_at IS NULL AND expires_at > ?`
+      )
+      .get(id, expectedPurpose, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const res = this.db
+      .prepare(`UPDATE auth_challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
+      .run(now, id);
+    if (Number(res.changes) === 0.0) return null;
+    let metadata: Record<string, unknown> = {};
+    if (row.metadata_json) {
+      try { metadata = JSON.parse(String(row.metadata_json)) as Record<string, unknown>; } catch { /* ignore */ }
+    }
+    return {
+      id: String(row.id),
+      purpose: String(row.purpose),
+      challenge: String(row.challenge),
+      metadata,
+      expiresAt: String(row.expires_at),
+      consumedAt: now
+    };
+  }
+
+  createAuthSession(input: {
+    idHash: string;
+    principalId: string;
+    principalLabel: string;
+    scopes: string[];
+    ttlSeconds?: number;
+  }): AuthSessionRecord {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const ttlMs = Math.max(300.0, Math.trunc(input.ttlSeconds ?? 604800.0)) * 1000.0;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO auth_sessions (id_hash, principal_id, principal_label, scopes_json, created_at, last_seen_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(input.idHash, input.principalId, input.principalLabel, JSON.stringify(input.scopes), now, now, expiresAt);
+    return {
+      idHash: input.idHash,
+      principalId: input.principalId,
+      principalLabel: input.principalLabel,
+      scopes: input.scopes,
+      createdAt: now,
+      lastSeenAt: now,
+      expiresAt,
+      revokedAt: null
+    };
+  }
+
+  getAuthSessionByHash(idHash: string): AuthSessionRecord | null {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT * FROM auth_sessions
+         WHERE id_hash = ? AND revoked_at IS NULL AND expires_at > ?`
+      )
+      .get(idHash, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapAuthSession(row);
+  }
+
+  touchAuthSession(idHash: string): void {
+    const now = new Date().toISOString();
+    this.db.prepare(`UPDATE auth_sessions SET last_seen_at = ? WHERE id_hash = ?`).run(now, idHash);
+  }
+
+  listActiveAuthSessions(): AuthSessionRecord[] {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM auth_sessions
+         WHERE revoked_at IS NULL AND expires_at > ?
+         ORDER BY last_seen_at DESC`
+      )
+      .all(now) as Record<string, unknown>[];
+    return rows.map((r) => this.mapAuthSession(r));
+  }
+
+  revokeAuthSession(idHash: string): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE id_hash = ? AND revoked_at IS NULL`)
+      .run(now, idHash);
+    return Number(res.changes) > 0.0;
+  }
+
+  revokeAuthSessionsByPrincipal(principalId: string): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL`)
+      .run(now, principalId);
+    return Number(res.changes);
+  }
+
+  createDeviceToken(input: {
+    id: string;
+    label: string;
+    tokenHash: string;
+    scopes: string[];
+    createdBy: string;
+    expiresAt?: string | null;
+  }): DeviceTokenRecord {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO device_tokens (id, label, token_hash, scopes_json, created_by, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.label.trim() || 'device-token',
+        input.tokenHash,
+        JSON.stringify(input.scopes),
+        input.createdBy,
+        now,
+        input.expiresAt ?? null
+      );
+    return this.getDeviceToken(input.id)!;
+  }
+
+  getDeviceToken(id: string): DeviceTokenRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM device_tokens WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapDeviceToken(row);
+  }
+
+  listDeviceTokens(includeRevoked = false): DeviceTokenRecord[] {
+    const sql = includeRevoked
+      ? `SELECT * FROM device_tokens ORDER BY created_at DESC`
+      : `SELECT * FROM device_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC`;
+    const rows = this.db.prepare(sql).all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapDeviceToken(r));
+  }
+
+  touchDeviceToken(id: string): void {
+    const now = new Date().toISOString();
+    this.db.prepare(`UPDATE device_tokens SET last_used_at = ? WHERE id = ?`).run(now, id);
+  }
+
+  revokeDeviceToken(id: string): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(`UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
+      .run(now, id);
+    return Number(res.changes) > 0.0;
+  }
+
+  createAuthInvite(input: {
+    label: string;
+    codeHash: string;
+    createdBy: string;
+    ttlSeconds?: number;
+  }): AuthInviteRecord {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const id = `inv_${crypto.randomBytes(8).toString('hex')}`;
+    const ttlMs = Math.max(60.0, Math.min(86400.0, Math.trunc(input.ttlSeconds ?? 600.0))) * 1000.0;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO auth_invites (id, label, code_hash, created_by, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.label.trim() || 'New Device', input.codeHash, input.createdBy, now, expiresAt);
+    return {
+      id,
+      label: input.label.trim() || 'New Device',
+      codeHash: input.codeHash,
+      createdBy: input.createdBy,
+      createdAt: now,
+      expiresAt,
+      consumedAt: null
+    };
+  }
+
+  peekAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(`SELECT * FROM auth_invites WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?`)
+      .get(codeHash, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapAuthInvite(row);
+  }
+
+  consumeAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(`SELECT * FROM auth_invites WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?`)
+      .get(codeHash, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const res = this.db
+      .prepare(`UPDATE auth_invites SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
+      .run(now, String(row.id));
+    if (Number(res.changes) === 0.0) return null;
+    return { ...this.mapAuthInvite(row), consumedAt: now };
+  }
+
+  listAuthInvites(): AuthInviteRecord[] {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(`SELECT * FROM auth_invites WHERE consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC`)
+      .all(now) as Record<string, unknown>[];
+    return rows.map((r) => this.mapAuthInvite(r));
+  }
+
+  revokeAuthInvite(id: string): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(`UPDATE auth_invites SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
+      .run(now, id);
+    return Number(res.changes) > 0.0;
+  }
+
+  private mapWebAuthnCredential(r: Record<string, unknown>): WebAuthnCredentialRecord {
+    let transports: string[] = [];
+    if (r.transports_json) {
+      try { transports = JSON.parse(String(r.transports_json)) as string[]; } catch { /* ignore */ }
+    }
+    return {
+      id: String(r.id),
+      label: String(r.label),
+      publicKeyPem: String(r.public_key_pem),
+      algorithm: Number(r.algorithm),
+      signCount: Number(r.sign_count ?? 0),
+      transports,
+      prfSupported: Number(r.prf_supported ?? 0) === 1.0,
+      createdAt: String(r.created_at),
+      lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
+      revokedAt: r.revoked_at ? String(r.revoked_at) : null
+    };
+  }
+
+  private mapAuthSession(r: Record<string, unknown>): AuthSessionRecord {
+    let scopes: string[] = [];
+    try { scopes = JSON.parse(String(r.scopes_json)) as string[]; } catch { /* ignore */ }
+    return {
+      idHash: String(r.id_hash),
+      principalId: String(r.principal_id),
+      principalLabel: String(r.principal_label),
+      scopes,
+      createdAt: String(r.created_at),
+      lastSeenAt: String(r.last_seen_at),
+      expiresAt: String(r.expires_at),
+      revokedAt: r.revoked_at ? String(r.revoked_at) : null
+    };
+  }
+
+  private mapDeviceToken(r: Record<string, unknown>): DeviceTokenRecord {
+    let scopes: string[] = [];
+    try { scopes = JSON.parse(String(r.scopes_json)) as string[]; } catch { /* ignore */ }
+    return {
+      id: String(r.id),
+      label: String(r.label),
+      tokenHash: String(r.token_hash),
+      scopes,
+      createdBy: String(r.created_by),
+      createdAt: String(r.created_at),
+      expiresAt: r.expires_at ? String(r.expires_at) : null,
+      lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
+      revokedAt: r.revoked_at ? String(r.revoked_at) : null
+    };
+  }
+
+  private mapAuthInvite(r: Record<string, unknown>): AuthInviteRecord {
+    return {
+      id: String(r.id),
+      label: String(r.label),
+      codeHash: String(r.code_hash),
+      createdBy: String(r.created_by),
+      createdAt: String(r.created_at),
+      expiresAt: String(r.expires_at),
+      consumedAt: r.consumed_at ? String(r.consumed_at) : null
+    };
+  }
+}

@@ -6,8 +6,9 @@ import { SessionsHomeView } from '../src/components/SessionsHomeView';
 import type { ProjectRecord, SessionRecord } from '../src/api/client';
 
 describe('Mobile CSS & layout regression guards (no badge wrapping, no stretched toast)', () => {
-  const cssPath = path.resolve(__dirname, '../src/design-system/app.css');
-  const css = fs.readFileSync(cssPath, 'utf8');
+  const cssDir = path.resolve(__dirname, '../src/design-system');
+  const cssFiles = fs.readdirSync(cssDir).filter((f) => f.endsWith('.css')).sort();
+  const css = cssFiles.map((f) => fs.readFileSync(path.join(cssDir, f), 'utf8')).join('\n');
 
   it('enforces white-space: nowrap and flex-shrink: 0 across all badge, pill, chip, and queue status selectors', () => {
     const requiredNowrapSelectors = [

@@ -1,0 +1,39 @@
+const DRAFTS_STORAGE_KEY = 'milo_drafts_v1';
+const MAX_DRAFTS = 24;
+const MAX_DRAFT_CHARS = 12_000;
+
+export func loadDrafts(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.length > 0) {
+        out[k] = v.slice(0, MAX_DRAFT_CHARS);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export func saveDrafts(drafts: Record<string, string>): void {
+  try {
+    const keys = Object.keys(drafts).filter((k) => typeof drafts[k] === 'string' && drafts[k].length > 0);
+    const keepKeys = keys.slice(-MAX_DRAFTS);
+    if (keepKeys.length === 0) {
+      localStorage.removeItem(DRAFTS_STORAGE_KEY);
+      return;
+    }
+    const clean: Record<string, string> = {};
+    for (const k of keepKeys) {
+      clean[k] = drafts[k].slice(0, MAX_DRAFT_CHARS);
+    }
+    localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    # Ignore storage quota or private mode failures
+  }
+}
