@@ -136,8 +136,7 @@ milo_wait_slot_healthy() {
   local port="$1"
   local attempts="${2:-30}"
   local sleep_sec="${3:-0.5}"
-  local i
-  for i in $(seq 1 "$attempts"); do
+  for _ in $(seq 1 "$attempts"); do
     if milo_probe_slot_health "$port" 3; then
       return 0
     fi
@@ -309,8 +308,7 @@ milo_wait_service_inactive() {
   local unit="$1"
   local attempts="${2:-20}"
   local sleep_sec="${3:-0.25}"
-  local i
-  for i in $(seq 1 "$attempts"); do
+  for _ in $(seq 1 "$attempts"); do
     if ! "$MILO_SYSTEMCTL_CMD" is-active --quiet "$unit" 2>/dev/null; then
       return 0
     fi
