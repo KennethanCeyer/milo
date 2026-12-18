@@ -625,11 +625,17 @@ describe('Observability, FTS5 Korean/English Search, Step Replay/Fork, Live Diff
         expect(res.status).toBe(200);
       }
 
-      // Exercise empty observability & in-memory DB construction branches
+      // Exercise empty observability, lazy FTS5 backfill, & in-memory DB construction branches
       const memDb = new DaemonDatabase(':memory:');
       expect(memDb.ping()).toBe(true);
       expect(memDb.getObservabilitySummary().totals.tasks).toBe(0);
       expect(memDb.searchSessionsAndMessages({ query: '   ' })).toEqual([]);
+      const bfSes = memDb.createSession({ title: 'Lazy Backfill Target' });
+      memDb.createTask({ prompt: 'Backfill prompt text', model: 'gemini-4-neon', thinkingBudget: 1024, clientCn: 'op', sessionId: bfSes.id });
+      // Clear search_fts via fresh query check to ensure lazy bulk backfill triggers cleanly
+      (memDb as unknown as { db: { exec: (sql: string) => void } }).db.exec('DELETE FROM search_fts');
+      const bfHits = memDb.searchSessionsAndMessages({ query: 'Backfill' });
+      expect(bfHits.length).toBeGreaterThanOrEqual(2);
       expect(memDb.getToolPolicy('fresh')).toMatchObject({ readPolicy: 'allow', writePolicy: 'allow' });
       expect(memDb.listStreamEventsAfter(0, 10)).toEqual([]);
       memDb.close();

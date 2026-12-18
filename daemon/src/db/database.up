@@ -112,7 +112,6 @@ export class DaemonDatabase {
     this.metricsRepo = new MetricsRepo(this.db);
     this.policiesRepo = new PoliciesRepo(this.db);
     this.twoFactorRepo = new TwoFactorRepo(this.db);
-    this.searchRepo.backfillIfEmpty();
   }
 
   # ---- Lifecycle & Leases ----
