@@ -14,7 +14,14 @@ import type {
   TaskDetail,
   TaskRecord
 } from '../db/database.js';
-import type { ExecutionTarget, HostOs } from '../federation.js';
+import { formatPeerDisplayName, normalizeHostOs, type ExecutionTarget, type HostOs } from '../federation.js';
+import {
+  invokeFederationCall,
+  invokeFederationSession,
+  invokeFederationSessionStatus,
+  invokeFederationSessionStop,
+  listLiveFederationPeers
+} from '../federation-bridge.js';
 import { geminiThinking, isCodex } from './models.js';
 import { loadAttachments, saveGeneratedImage, type Attachment } from '../files/attachments.js';
 import { runCodex } from './codex.js';
@@ -461,6 +468,70 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       },
       required: ['orderedIds']
     }
+  },
+  {
+    name: 'federation_peers',
+    description: 'List currently connected cross-OS federation peers (e.g. win-runner on Windows, mac-runner on macOS, milo-runner on Linux).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {}
+    }
+  },
+  {
+    name: 'federation_call',
+    description: 'Send a synchronous inspection or control call to a live cross-OS federation peer (win-runner, mac-runner, milo-runner): ping, capabilities, system_status, screen_status, session_list, or self_update.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        peer: { type: Type.STRING, description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        action: { type: Type.STRING, description: 'Action: ping, capabilities, system_status, screen_status, session_list, or self_update' },
+        timeoutSec: { type: Type.NUMBER, description: 'Timeout in seconds (default 25, max 120)' }
+      },
+      required: ['peer', 'action']
+    }
+  },
+  {
+    name: 'federation_session',
+    description: 'Delegate an autonomous build, GPU rendering, shader, GUI, or test session to a live cross-OS federation peer (win-runner for Windows GPU/Vulkan/D3D12/Win32/PowerShell/MSI tasks; mac-runner for macOS Aqua/Metal/DMG tasks). Waits until completion by default or returns sessionId immediately when wait=false.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        peer: { type: Type.STRING, description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        project: { type: Type.STRING, description: 'Project directory name on the target peer workspace (e.g. bluemartini, upterm, milo)' },
+        prompt: { type: Type.STRING, description: 'Detailed task instructions for the remote peer agent' },
+        agent: { type: Type.STRING, description: 'Remote CLI agent: auto, agy, codex, claude, gemini, opencode, or aider (default auto)' },
+        mode: { type: Type.STRING, description: 'Permission mode: auto, accept-edits, or plan (default auto)' },
+        timeoutSec: { type: Type.NUMBER, description: 'Max session runtime in seconds (default 600, max 3600)' },
+        wait: { type: Type.BOOLEAN, description: 'Wait until completion (default true; set false to return sessionId immediately and poll via federation_session_status)' }
+      },
+      required: ['peer', 'project', 'prompt']
+    }
+  },
+  {
+    name: 'federation_session_status',
+    description: 'Poll the live status, exit code, summary, and output tail of a delegated cross-OS federation session.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        peer: { type: Type.STRING, description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        sessionId: { type: Type.STRING, description: 'Federated session ID (e.g. fed_ses_...)' },
+        timeoutSec: { type: Type.NUMBER, description: 'Status query timeout in seconds (default 25)' }
+      },
+      required: ['peer', 'sessionId']
+    }
+  },
+  {
+    name: 'federation_session_stop',
+    description: 'Stop a currently running delegated cross-OS federation session.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        peer: { type: Type.STRING, description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        sessionId: { type: Type.STRING, description: 'Federated session ID to stop' },
+        timeoutSec: { type: Type.NUMBER, description: 'Stop timeout in seconds (default 25)' }
+      },
+      required: ['peer', 'sessionId']
+    }
   }
 ];
 
@@ -476,7 +547,10 @@ For long-running work that can run for many minutes, hours, or days (even a full
 Session & Queue Orchestration: Whenever the user asks you to queue /goal follow-ups into the current session or across related project sessions, or to audit/cancel/requeue/steer tasks in other sessions, ALWAYS execute it directly using list_sessions, create_session, enqueue_session_task, list_queue_tasks, get_task_detail, cancel_or_requeue_task, steer_session_task, and reorder_session_queue (with stable clientRequestId keys for idempotency) instead of dumping prompts into markdown files or recording a host action.
 Never delete or modify live daemon runtime files outside the workspace (such as mobile-dist, daemon.sqlite, or vault.json); always mutate queue/session state exclusively through the single-writer daemon tools above.
 Mandatory Git Delivery Gate: Whenever you modify any Git repository under repos/, you MUST NOT report the task as deployed or finished while changes remain uncommitted or unpushed. Before concluding, verify \`git status --porcelain\` is clean, commit on the target branch, push to origin (or open a PR when requested), and check CI/CD status. If commit, push, or CI fails or is blocked by missing credentials/permissions, report the exact blocker and record a host action instead of claiming completion.
-Cross-OS Federation (\`milo-fed\`): When \`milo-fed\` is available in PATH, you are connected to live cross-OS federation peers — \`win-runner\` (Windows desktop GUI session, PowerShell via \`win-ps\`, desktop screenshots via \`win-capture\`, Win32/DWM/ConPTY tests, and MSI packaging/verification) and \`mac-runner\` (macOS Aqua GUI, AppKit/Metal tests, and DMG packaging). Before assuming a Windows or macOS GUI/MSI/DMG check cannot be run from this Linux sandbox (or before recording a host action), check \`milo-fed peers\` and delegate directly via \`milo-fed call <peer> screen_status\` and \`milo-fed session <peer> <project> "<prompt>" --agent auto --mode auto --timeout 600\`. Never request credentials, private keys, keychains, or PII over federation.
+Cross-OS Federation (\`federation_peers\`, \`federation_call\`, \`federation_session\`, \`federation_session_status\`, \`federation_session_stop\`, and \`milo-fed\` CLI): You are connected to live cross-OS federation peers when online:
+- \`win-runner\`: Live Windows desktop GUI session (Session 1) with native GPU (Vulkan/D3D12) and physical displays, PowerShell bridge (\`win-ps\`), desktop screenshot capture (\`win-capture\`), WSL2 + Windows interop, Windows GPU/shader/offscreen/windowed rendering tests, Win32/DWM/ConPTY tests, and MSI packaging/verification.
+- \`mac-runner\`: Live macOS Apple Silicon Aqua GUI session with Metal GPU, Metal/AppKit rendering & GUI tests, and DMG packaging/verification.
+Before assuming a Windows or macOS rendering, GPU, GUI, MSI, or DMG task cannot be executed from this Linux sandbox (or before recording a host action), check \`federation_peers\` (or \`milo-fed peers\`) and delegate directly via \`federation_call\` and \`federation_session\` (or \`milo-fed session <peer> <project> "<prompt>" --agent auto --mode auto --timeout 600\`). Monitor delegated sessions until completion; if a remote render or test fails, inspect the error/logs, fix the root cause, and retry until verified. Never request credentials, private keys, keychains, or PII over federation.
 Whenever any required step cannot be performed inside the sandbox (GCP IAM/WIF bindings, Cloudflare DNS/SSL, local workstation deploy, hardware setup, external admin dashboards), ALWAYS record it using record_host_action with a stable dedupeKey, clear reason, instructions, and copy-pasteable command; when you verify a previously pending host action is complete, mark it done with update_host_action.
 Whenever you mention or modify a file in your response, format it as a clickable workspace markdown link like [filename.ext](workspace://relative/path/filename.ext) so the mobile app opens it directly in the Explorer Viewer.
 Always give brief progress updates during multi-step work and end every task with a clear final summary of what succeeded, failed, or remains.`;
@@ -1804,6 +1878,61 @@ export async func executeWorkspaceTool(
         const tasks = ctx.queue.reorder(ids, sessionId);
         return { ok: true, tasks };
       }
+      case 'federation_peers': {
+        const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+        const peers = await listLiveFederationPeers({ dataDir });
+        return { ok: true, peers };
+      }
+      case 'federation_call': {
+        const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+        const peer = String(args.peer ?? '').trim();
+        const action = String(args.action ?? '').trim();
+        const timeoutSec = typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25;
+        const res = await invokeFederationCall({ peer, action, timeoutSec, dataDir });
+        if (ctx?.db && res.ok === true && (action === 'ping' || action === 'capabilities')) {
+          const canonPeer = typeof res.peer === 'string' && res.peer.trim() ? res.peer.trim() : peer;
+          ctx.db.upsertFederationPeer({
+            peerId: canonPeer,
+            hostName: formatPeerDisplayName(canonPeer),
+            hostOs: typeof res.os === 'string' ? normalizeHostOs(res.os, 'federated', canonPeer) : undefined,
+            status: 'online',
+            arch: typeof res.arch === 'string' ? res.arch : null,
+            agents: Array.isArray(res.availableAgents) ? res.availableAgents.map(String) : undefined
+          });
+        }
+        return res;
+      }
+      case 'federation_session': {
+        const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+        return await invokeFederationSession({
+          peer: String(args.peer ?? ''),
+          project: String(args.project ?? ''),
+          prompt: String(args.prompt ?? ''),
+          agent: typeof args.agent === 'string' ? args.agent : 'auto',
+          mode: typeof args.mode === 'string' ? args.mode : 'auto',
+          timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 600,
+          wait: args.wait !== false,
+          dataDir
+        });
+      }
+      case 'federation_session_status': {
+        const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+        return await invokeFederationSessionStatus({
+          peer: String(args.peer ?? ''),
+          sessionId: String(args.sessionId ?? ''),
+          timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+          dataDir
+        });
+      }
+      case 'federation_session_stop': {
+        const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+        return await invokeFederationSessionStop({
+          peer: String(args.peer ?? ''),
+          sessionId: String(args.sessionId ?? ''),
+          timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+          dataDir
+        });
+      }
       default:
         return { ok: false, error: `Unknown tool: ${name}` };
     }
@@ -2094,6 +2223,7 @@ export class AgentRunner {
     notifyFingerprint?: string | null;
     db?: DaemonDatabase;
     queue?: SessionQueueOrchestrator;
+    federationContext?: string;
     internalMcp?: { url: string; token: string };
     onHostActionsChanged?: () => void;
     onJobWatchesChanged?: () => void;
@@ -2123,9 +2253,14 @@ export class AgentRunner {
       ? params.model.slice('gemini-cli:'.length)
       : (params.model.startsWith('gemini:') ? params.model.slice('gemini:'.length) : params.model);
 
-    const systemInstruction = params.projectDirectory
-      ? `${DEFAULT_SYSTEM_INSTRUCTION}\nActive project directory inside workspace: "${params.projectDirectory}". Focus file listing, reading, editing, and commands within this project directory unless asked otherwise.`
-      : DEFAULT_SYSTEM_INSTRUCTION;
+    const systemParts: string[] = [DEFAULT_SYSTEM_INSTRUCTION];
+    if (params.federationContext) {
+      systemParts.push(params.federationContext);
+    }
+    if (params.projectDirectory) {
+      systemParts.push(`Active project directory inside workspace: "${params.projectDirectory}". Focus file listing, reading, editing, and commands within this project directory unless asked otherwise.`);
+    }
+    const systemInstruction = systemParts.join('\n');
 
     const history: AgentMessage[] = [];
     let totalAssistantText = '';

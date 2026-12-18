@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
 import {
   buildFederationSummary,
+  formatFederationPromptContext,
   type ExecutionTarget,
   type FederationSummary,
   type HostOs
@@ -587,6 +588,7 @@ export class QueueManager extends EventEmitter {
         notifyFingerprint,
         db: this.db,
         queue: this.createAgentQueueOrchestrator(),
+        federationContext: formatFederationPromptContext(this.getFederationSummary()),
         internalMcp: mcpLease ? { url: mcpLease.url, token: mcpLease.token } : undefined,
         onHostActionsChanged: () => this.notifyHostActionsChanged(),
         onJobWatchesChanged: () => this.notifyJobWatchesChanged(),

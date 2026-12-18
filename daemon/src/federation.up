@@ -463,3 +463,20 @@ export func buildFederationSummary(opts: {
     queuedLocalTasks
   };
 }
+
+export func formatFederationPromptContext(summary?: FederationSummary | null): string {
+  if (!summary || !Array.isArray(summary.nodes)) return '';
+  const remote = summary.nodes.filter((n) => !n.isLocal);
+  if (remote.length === 0) return '';
+  const online = remote.filter((n) => n.status === 'online');
+  const formatNode = (n: FederationNodeInfo): string => {
+    const parts: string[] = [String(n.hostOs)];
+    if (n.arch) parts.push(n.arch!);
+    const agentStr = n.agents.length > 0 ? `, agents: ${n.agents.join(',')}` : '';
+    return `${n.peerId} (${n.hostName}, ${parts.join('/')}${agentStr}, status: ${n.status})`;
+  };
+  if (online.length > 0) {
+    return `Live Cross-OS Federation Peers Online (${online.length}): ${online.map(formatNode).join('; ')}.`;
+  }
+  return `Known Federation Peers (currently offline/idle): ${remote.map(formatNode).join('; ')}. Check federation_status / milo-fed peers before assuming availability.`;
+}

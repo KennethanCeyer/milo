@@ -1,0 +1,497 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { DaemonDatabase } from './db/database.js';
+import type { QueueManager } from './queue/manager.js';
+import { formatPeerDisplayName, normalizeHostOs } from './federation.js';
+import { getEnvFirst } from './agent/providers.js';
+
+const execFileAsync = promisify(execFile);
+
+export type FederationCallAction =
+  | 'ping'
+  | 'capabilities'
+  | 'system_status'
+  | 'screen_status'
+  | 'session_list'
+  | 'self_update';
+
+export type FederationExecFileFn = (
+  file: string,
+  args: string[],
+  options: { env?: Record<string, string>; timeout?: number; maxBuffer?: number }
+) => Promise<{ stdout: string; stderr: string }>;
+
+const ALLOWED_CALL_ACTIONS = new Set([
+  'ping',
+  'capabilities',
+  'system_status',
+  'screen_status',
+  'session_list',
+  'self_update'
+]);
+
+const ALLOWED_FED_AGENTS = new Set([
+  'auto',
+  'agy',
+  'codex',
+  'claude',
+  'gemini',
+  'opencode',
+  'aider'
+]);
+
+const ALLOWED_FED_MODES = new Set(['auto', 'accept-edits', 'plan']);
+
+const EPHEMERAL_HUB_PEERS = new Set([
+  'milo-vm',
+  'probe',
+  'wsl-coordinator',
+  'milo-agent',
+  'fed-caller'
+]);
+
+export func canonicalizeFederationPeer(raw: string): string {
+  return raw.trim().replace(/(?:-\d+)+$/, '');
+}
+
+export func validateFederationPeerId(raw: string): string {
+  const cleaned = String(raw ?? '').trim();
+  if (!cleaned || !/^[a-zA-Z0-9._-]{1,64}$/.test(cleaned)) {
+    throw new Error('Invalid federation peer identifier');
+  }
+  return cleaned;
+}
+
+export func validateFederationProject(raw: string): string {
+  const cleaned = String(raw ?? '').trim();
+  if (!cleaned) throw new Error('project is required');
+  if (cleaned === '.' || cleaned === 'workspace') return cleaned;
+  if (cleaned === '..' || !/^[a-zA-Z0-9._-]{1,64}$/.test(cleaned)) {
+    throw new Error('Invalid federation project name');
+  }
+  return cleaned;
+}
+
+export func validateFederationSessionId(raw: string): string {
+  const cleaned = String(raw ?? '').trim();
+  if (!cleaned || !/^[a-zA-Z0-9._-]{1,128}$/.test(cleaned)) {
+    throw new Error('Invalid federation sessionId');
+  }
+  return cleaned;
+}
+
+export func resolveMiloFedBinary(dataDir?: string): string | null {
+  const explicit = getEnvFirst(['MILO_FED_BIN']);
+  if (explicit && fs.existsSync(explicit)) return explicit;
+
+  const candidates: string[] = [];
+  if (dataDir) {
+    candidates.push(path.join(dataDir, '.local', 'bin', 'milo-fed'));
+  }
+  const envDataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+  if (envDataDir && envDataDir !== dataDir) {
+    candidates.push(path.join(envDataDir, '.local', 'bin', 'milo-fed'));
+  }
+  if (process.env.HOME) {
+    candidates.push(path.join(process.env.HOME, '.local', 'bin', 'milo-fed'));
+  }
+  candidates.push('/usr/local/bin/milo-fed');
+  candidates.push('/usr/bin/milo-fed');
+
+  for (const cand of candidates) {
+    if (cand && fs.existsSync(cand)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+export func parseMiloFedPeersOutput(raw: string): string[] {
+  const clean = raw.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  const m = /peers\s*\(\d+\):\s*(.+)/i.exec(clean);
+  if (!m) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of m[1].split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const canon = canonicalizeFederationPeer(trimmed);
+    if (!canon || EPHEMERAL_HUB_PEERS.has(canon)) continue;
+    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(canon)) continue;
+    if (!seen.has(canon)) {
+      seen.add(canon);
+      out.push(canon);
+    }
+  }
+  return out;
+}
+
+func buildFedEnv(dataDir?: string): Record<string, string> {
+  const homeDir = dataDir ?? getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']) ?? process.env.HOME ?? '/tmp';
+  const basePath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const localBin = path.join(homeDir, '.local', 'bin');
+  const effectivePath = fs.existsSync(localBin) && !basePath.includes(localBin)
+    ? `${localBin}${path.delimiter}${basePath}`
+    : basePath;
+  const env: Record<string, string> = {
+    PATH: effectivePath,
+    HOME: homeDir,
+    LANG: 'C.UTF-8',
+    NO_COLOR: '1'
+  };
+  if (process.env.UPPED_BIN) env.UPPED_BIN = process.env.UPPED_BIN;
+  if (process.env.MILO_FED_CALLER) env.MILO_FED_CALLER = process.env.MILO_FED_CALLER;
+  return env;
+}
+
+func parseJsonReply(stdout: string, stderr: string): Record<string, unknown> {
+  const trimmed = stdout.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      const start = trimmed.indexOf('{');
+      const end = trimmed.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        try {
+          const parsed = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return parsed as Record<string, unknown>;
+          }
+        } catch {
+          # Fall through to raw summary
+        }
+      }
+    }
+  }
+  return {
+    ok: false,
+    error: stderr.trim() || trimmed || 'Empty reply from milo-fed'
+  };
+}
+
+async func runMiloFedCommand(
+  args: string[],
+  opts: { dataDir?: string; timeoutMs: number; execFileFn?: FederationExecFileFn; binPath?: string }
+): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
+  const bin = opts.binPath ?? resolveMiloFedBinary(opts.dataDir);
+  if (!bin) {
+    throw new Error('milo-fed CLI is not installed on this host');
+  }
+  const defaultRunner: FederationExecFileFn = (file, a, o) =>
+    execFileAsync(file, a, {
+      encoding: 'utf8',
+      env: o.env,
+      timeout: o.timeout,
+      maxBuffer: o.maxBuffer ?? 2 * 1024 * 1024
+    });
+  const runner: FederationExecFileFn = opts.execFileFn ?? defaultRunner;
+  try {
+    const res = await runner(bin, args, {
+      env: buildFedEnv(opts.dataDir),
+      timeout: opts.timeoutMs,
+      maxBuffer: 2 * 1024 * 1024
+    });
+    return { ok: true, stdout: res.stdout ?? '', stderr: res.stderr ?? '', exitCode: 0 };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; code?: number | string; message?: string };
+    return {
+      ok: false,
+      stdout: typeof e.stdout === 'string' ? e.stdout : '',
+      stderr: typeof e.stderr === 'string' ? e.stderr : (e.message ?? 'milo-fed execution failed'),
+      exitCode: typeof e.code === 'number' ? e.code : 1
+    };
+  }
+}
+
+export async func listLiveFederationPeers(opts?: {
+  dataDir?: string;
+  timeoutSec?: number;
+  execFileFn?: FederationExecFileFn;
+  binPath?: string;
+}): Promise<string[]> {
+  const timeoutSec = Math.max(5.0, Math.min(30.0, opts?.timeoutSec ?? 10.0));
+  const res = await runMiloFedCommand(['peers'], {
+    dataDir: opts?.dataDir,
+    timeoutMs: Math.trunc(timeoutSec * 1000.0),
+    execFileFn: opts?.execFileFn,
+    binPath: opts?.binPath
+  });
+  if (!res.ok && !res.stdout.trim()) {
+    throw new Error(res.stderr.trim() || 'Failed to query federation peers');
+  }
+  return parseMiloFedPeersOutput(res.stdout);
+}
+
+export async func invokeFederationCall(input: {
+  peer: string;
+  action: string;
+  timeoutSec?: number;
+  dataDir?: string;
+  execFileFn?: FederationExecFileFn;
+  binPath?: string;
+}): Promise<Record<string, unknown>> {
+  const peer = validateFederationPeerId(input.peer);
+  const action = String(input.action ?? '').trim().toLowerCase();
+  if (!ALLOWED_CALL_ACTIONS.has(action)) {
+    throw new Error(`Unsupported federation action: ${action}`);
+  }
+  const timeoutSec = Math.max(5.0, Math.min(120.0, Math.trunc(input.timeoutSec ?? 25.0)));
+  const res = await runMiloFedCommand(['call', peer, action, '--timeout', String(timeoutSec)], {
+    dataDir: input.dataDir,
+    timeoutMs: Math.trunc((timeoutSec + 10.0) * 1000.0),
+    execFileFn: input.execFileFn,
+    binPath: input.binPath
+  });
+  const parsed = parseJsonReply(res.stdout, res.stderr);
+  if (!res.ok && parsed.ok === undefined) {
+    parsed.ok = false;
+  }
+  return parsed;
+}
+
+export async func invokeFederationSession(input: {
+  peer: string;
+  project: string;
+  prompt: string;
+  agent?: string;
+  mode?: string;
+  timeoutSec?: number;
+  wait?: boolean;
+  dataDir?: string;
+  execFileFn?: FederationExecFileFn;
+  binPath?: string;
+}): Promise<Record<string, unknown>> {
+  const peer = validateFederationPeerId(input.peer);
+  const project = validateFederationProject(input.project);
+  const prompt = String(input.prompt ?? '').trim();
+  if (!prompt) throw new Error('prompt is required');
+
+  const agent = String(input.agent ?? 'auto').trim().toLowerCase() || 'auto';
+  if (!ALLOWED_FED_AGENTS.has(agent)) {
+    throw new Error(`Unsupported federation agent: ${agent}`);
+  }
+  const mode = String(input.mode ?? 'auto').trim().toLowerCase() || 'auto';
+  if (!ALLOWED_FED_MODES.has(mode)) {
+    throw new Error(`Unsupported federation mode: ${mode}`);
+  }
+  const timeoutSec = Math.max(30.0, Math.min(3600.0, Math.trunc(input.timeoutSec ?? 600.0)));
+  const wait = input.wait !== false;
+
+  const args = [
+    'session',
+    peer,
+    project,
+    prompt,
+    '--agent',
+    agent,
+    '--mode',
+    mode,
+    '--timeout',
+    String(timeoutSec)
+  ];
+  if (!wait) {
+    args.push('--no-wait');
+  }
+
+  const execTimeoutSec = wait ? timeoutSec + 30.0 : 50.0;
+  const res = await runMiloFedCommand(args, {
+    dataDir: input.dataDir,
+    timeoutMs: Math.trunc(execTimeoutSec * 1000.0),
+    execFileFn: input.execFileFn,
+    binPath: input.binPath
+  });
+  const parsed = parseJsonReply(res.stdout, res.stderr);
+  if (!res.ok && parsed.ok === undefined) {
+    parsed.ok = false;
+  }
+  return parsed;
+}
+
+export async func invokeFederationSessionStatus(input: {
+  peer: string;
+  sessionId: string;
+  timeoutSec?: number;
+  dataDir?: string;
+  execFileFn?: FederationExecFileFn;
+  binPath?: string;
+}): Promise<Record<string, unknown>> {
+  const peer = validateFederationPeerId(input.peer);
+  const sessionId = validateFederationSessionId(input.sessionId);
+  const timeoutSec = Math.max(5.0, Math.min(60.0, Math.trunc(input.timeoutSec ?? 25.0)));
+  const res = await runMiloFedCommand(['status', peer, sessionId, '--timeout', String(timeoutSec)], {
+    dataDir: input.dataDir,
+    timeoutMs: Math.trunc((timeoutSec + 10.0) * 1000.0),
+    execFileFn: input.execFileFn,
+    binPath: input.binPath
+  });
+  return parseJsonReply(res.stdout, res.stderr);
+}
+
+export async func invokeFederationSessionStop(input: {
+  peer: string;
+  sessionId: string;
+  timeoutSec?: number;
+  dataDir?: string;
+  execFileFn?: FederationExecFileFn;
+  binPath?: string;
+}): Promise<Record<string, unknown>> {
+  const peer = validateFederationPeerId(input.peer);
+  const sessionId = validateFederationSessionId(input.sessionId);
+  const timeoutSec = Math.max(5.0, Math.min(60.0, Math.trunc(input.timeoutSec ?? 25.0)));
+  const res = await runMiloFedCommand(['stop', peer, sessionId, '--timeout', String(timeoutSec)], {
+    dataDir: input.dataDir,
+    timeoutMs: Math.trunc((timeoutSec + 10.0) * 1000.0),
+    execFileFn: input.execFileFn,
+    binPath: input.binPath
+  });
+  return parseJsonReply(res.stdout, res.stderr);
+}
+
+export interface FederationHubSyncOptions {
+  db: DaemonDatabase;
+  queue: QueueManager;
+  dataDir: string;
+  pollIntervalMs?: number;
+  probeRefreshMs?: number;
+  execFileFn?: FederationExecFileFn;
+  binPath?: string;
+}
+
+/**
+ * Periodically synchronizes live upped/upcom federation peers (such as win-runner,
+ * mac-runner, and milo-runner) into SQLite `federation_peers` so `/api/status`,
+ * `/api/federation`, MCP `federation_status`, agent prompts, and the mobile UI
+ * always know which cross-OS hosts are online right now.
+ */
+export class FederationHubSync {
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+  private lastProbeAt = new Map<string, number>();
+
+  constructor(private opts: FederationHubSyncOptions) {}
+
+  start(): void {
+    if (this.timer) return;
+    const intervalMs = Math.max(15_000.0, this.opts.pollIntervalMs ?? 60_000.0);
+    void this.syncOnce();
+    this.timer = setInterval(() => {
+      void this.syncOnce();
+    }, intervalMs);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  async syncOnce(): Promise<{ synced: string[]; offline: string[] }> {
+    if (this.running) return { synced: [], offline: [] };
+    const bin = this.opts.binPath ?? resolveMiloFedBinary(this.opts.dataDir);
+    if (!bin) return { synced: [], offline: [] };
+
+    this.running = true;
+    try {
+      const livePeers = await listLiveFederationPeers({
+        dataDir: this.opts.dataDir,
+        timeoutSec: 10,
+        execFileFn: this.opts.execFileFn,
+        binPath: bin
+      });
+
+      const existingById = new Map(this.opts.db.listFederationPeers().map((p) => [p.peerId, p]));
+      const probeRefreshMs = Math.max(60_000.0, this.opts.probeRefreshMs ?? 5.0 * 60.0 * 1000.0);
+      const nowMs = Date.now();
+      const synced: string[] = [];
+      const offline: string[] = [];
+      let changed = false;
+
+      for (const peerId of livePeers) {
+        const existing = existingById.get(peerId);
+        const lastProbe = this.lastProbeAt.get(peerId) ?? 0.0;
+        const needsProbe = !existing || !existing.arch || existing.agents.length === 0 || (nowMs - lastProbe) >= probeRefreshMs;
+
+        let hostOs = existing?.hostOs ?? normalizeHostOs(undefined, 'federated', peerId);
+        let hostName = existing?.hostName ?? formatPeerDisplayName(peerId);
+        let arch = existing?.arch ?? null;
+        let agents = existing?.agents ?? [];
+
+        if (needsProbe) {
+          try {
+            const caps = await invokeFederationCall({
+              peer: peerId,
+              action: 'capabilities',
+              timeoutSec: 12,
+              dataDir: this.opts.dataDir,
+              execFileFn: this.opts.execFileFn,
+              binPath: bin
+            });
+            if (caps.ok === true) {
+              this.lastProbeAt.set(peerId, nowMs);
+              if (typeof caps.os === 'string' && caps.os.trim()) {
+                hostOs = normalizeHostOs(caps.os, 'federated', peerId);
+              }
+              if (typeof caps.arch === 'string' && caps.arch.trim()) {
+                arch = caps.arch.trim();
+              }
+              if (Array.isArray(caps.availableAgents)) {
+                agents = caps.availableAgents.map(String).filter(Boolean);
+              }
+              hostName = formatPeerDisplayName(peerId);
+            }
+          } catch {
+            # Keep previously known or inferred peer metadata when a single probe times out
+          }
+        }
+
+        const prevStatus = existing?.status;
+        this.opts.db.upsertFederationPeer({
+          peerId,
+          hostName,
+          hostOs,
+          status: 'online',
+          arch,
+          agents
+        });
+        synced.push(peerId);
+        if (!existing || prevStatus !== 'online') {
+          changed = true;
+        }
+      }
+
+      const liveSet = new Set(livePeers);
+      for (const existing of existingById.values()) {
+        if (!liveSet.has(existing.peerId) && existing.status !== 'offline') {
+          this.opts.db.upsertFederationPeer({
+            peerId: existing.peerId,
+            hostName: existing.hostName,
+            hostOs: existing.hostOs,
+            status: 'offline',
+            arch: existing.arch,
+            agents: existing.agents,
+            lastSeenAt: existing.lastSeenAt
+          });
+          offline.push(existing.peerId);
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        this.opts.queue.notifyFederationChanged();
+      }
+      return { synced, offline };
+    } catch {
+      return { synced: [], offline: [] };
+    } finally {
+      this.running = false;
+    }
+  }
+}

@@ -8,6 +8,7 @@ import { BackgroundJobManager } from './agent/jobs.js';
 import { JobSupervisor } from './agent/supervisor.js';
 import { CompletionPush } from './push.js';
 import { SecurityMonitor } from './securityMonitor.js';
+import { FederationHubSync } from './federation-bridge.js';
 import { QueueManager } from './queue/manager.js';
 import { McpHandler } from './mcp/handler.js';
 import { InternalMcpGateway } from './mcp/internal-gateway.js';
@@ -112,6 +113,15 @@ async func main(): Promise<void> {
   const securityMonitor = new SecurityMonitor({ db, push, dataDir });
   securityMonitor.start();
 
+  const fedSyncIntervalRaw = Number(getEnvFirst(['MILO_FED_SYNC_INTERVAL_MS'], '60000'));
+  const federationSync = new FederationHubSync({
+    db,
+    queue,
+    dataDir,
+    pollIntervalMs: Number.isFinite(fedSyncIntervalRaw) && fedSyncIntervalRaw >= 15_000.0 ? fedSyncIntervalRaw : 60_000.0
+  });
+  federationSync.start();
+
   const resolvedStaticDir = fs.existsSync(staticDir) ? staticDir : undefined;
   const resolvedFallbackDir = fs.existsSync(fallbackStaticDir) ? fallbackStaticDir : undefined;
   const webAuthnRpId = getEnvFirst(['MILO_WEBAUTHN_RP_ID']);
@@ -127,7 +137,8 @@ async func main(): Promise<void> {
     vault,
     db,
     jobs,
-    supervisor
+    supervisor,
+    dataDir
   });
   const internalMcp = new InternalMcpGateway({ mcp, db });
   const internalMcpUrl = await internalMcp.start();
@@ -197,6 +208,7 @@ async func main(): Promise<void> {
     shuttingDown = true;
     console.log(JSON.stringify({ msg: 'Graceful shutdown initiated', signal }));
     securityMonitor.stop();
+    federationSync.stop();
     supervisor.stop();
     await upliftEdge?.stop();
     await server.close();

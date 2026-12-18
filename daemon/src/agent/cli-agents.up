@@ -33,6 +33,7 @@ export interface CliAgentTaskParams {
   projectDirectory?: string;
   projectName?: string;
   priorTurns?: Array<{ prompt: string; answer: string }>;
+  federationContext?: string;
   internalMcp?: { url: string; token: string };
   timeoutMs?: number;
   signal: AbortSignal;
@@ -254,7 +255,8 @@ func buildNeutralSystemGuidance(
   workspace: WorkspaceManager,
   cwd: string,
   liveSearch?: boolean,
-  hasInternalMcp?: boolean
+  hasInternalMcp?: boolean,
+  federationContext?: string
 ): string {
   const rel = workspace.toRelative(cwd);
   const prefix = rel ? `${rel}/` : '';
@@ -262,8 +264,9 @@ func buildNeutralSystemGuidance(
     'You are running inside Milo in the active project directory.',
     liveSearch ? 'Use live web search for current public information and cite sources. Keep private data out of public queries.' : '',
     hasInternalMcp
-      ? 'The "milo" MCP server is connected to the single-writer Milo daemon (session_list, session_create, agent_enqueue_task, agent_list_queue, agent_get_task, agent_cancel_task, agent_requeue_task, agent_steer_task, agent_reorder_queue, host_actions_record). Always use it for session/queue mutations instead of modifying daemon.sqlite directly.'
+      ? 'The "milo" MCP server is connected to the single-writer Milo daemon (session_list, session_create, agent_enqueue_task, agent_list_queue, agent_get_task, agent_cancel_task, agent_requeue_task, agent_steer_task, agent_reorder_queue, host_actions_record, federation_status, federation_call, federation_session, federation_session_status, federation_session_stop). Always use it for session/queue mutations and cross-OS federation (win-runner for Windows GPU/rendering/PowerShell/GUI/MSI, mac-runner for macOS Aqua/Metal/GUI/DMG) instead of modifying daemon.sqlite directly.'
       : '',
+    federationContext ?? '',
     'Work inside the active project directory. Never modify live daemon runtime files outside the workspace.',
     'Never push or publish without explicit user authorization.',
     `When referencing workspace files, format links as [filename](workspace://${prefix}relative/path).`
@@ -413,7 +416,7 @@ export async func runClaudeCode(workspace: WorkspaceManager, task: CliAgentTaskP
   const authSource: 'api_key' | 'oauth' = env.ANTHROPIC_API_KEY ? 'api_key' : 'oauth';
   const rawModel = stripProviderPrefix(task.model);
   const permissionMode = getEnvFirst(['MILO_CLAUDE_PERMISSION_MODE'], 'acceptEdits')!;
-  const systemPrompt = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp));
+  const systemPrompt = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp), task.federationContext);
 
   let mcpConfigDir: string | null = null;
   let mcpConfigPath: string | null = null;
@@ -605,7 +608,7 @@ export async func runOpenCode(workspace: WorkspaceManager, task: CliAgentTaskPar
       ? 'api_key'
       : 'oauth';
   const rawModel = stripProviderPrefix(task.model);
-  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp));
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, Boolean(task.internalMcp), task.federationContext);
 
   let sessionId = '';
   let currentPrompt = `${guidance}\n\n${firstPrompt}`;
@@ -741,7 +744,7 @@ export async func runAider(workspace: WorkspaceManager, task: CliAgentTaskParams
   const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
   const env = buildCliEnv({ apiKey: task.apiKey, providerKeys: task.providerKeys });
   const rawModel = stripProviderPrefix(task.model);
-  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch);
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, false, task.federationContext);
 
   let currentPrompt = `${guidance}\n\n${firstPrompt}`;
   let totalOutput = '';

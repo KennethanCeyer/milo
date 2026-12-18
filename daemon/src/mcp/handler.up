@@ -8,6 +8,13 @@ import { MAX_AGENT_ENQUEUES_PER_TASK } from '../agent/runner.js';
 import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
 import { addOrGetProject, addWorkspaceRepo, autoSyncWorkspaceProjects } from './projects.js';
 import { inspectProviders } from '../agent/providers.js';
+import { formatPeerDisplayName, normalizeHostOs } from '../federation.js';
+import {
+  invokeFederationCall,
+  invokeFederationSession,
+  invokeFederationSessionStatus,
+  invokeFederationSessionStop
+} from '../federation-bridge.js';
 
 export interface McpAuthContext {
   clientCn: string;
@@ -34,6 +41,10 @@ export interface McpAuthContext {
 export const INTERNAL_AGENT_MCP_TOOLS = new Set([
   'daemon_status',
   'federation_status',
+  'federation_call',
+  'federation_session',
+  'federation_session_status',
+  'federation_session_stop',
   'project_list',
   'project_add',
   'project_auto_sync',
@@ -227,6 +238,62 @@ export const MCP_TOOLS = [
         agents: { type: 'array', items: { type: 'string' }, description: 'Optional list of installed agents on the peer' }
       },
       required: ['peerId']
+    }
+  },
+  {
+    name: 'federation_call',
+    description: 'Send a synchronous inspection or control call to a live cross-OS federation peer (such as win-runner on Windows or mac-runner on macOS): ping, capabilities, system_status, screen_status, session_list, or self_update.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner, milo-runner)' },
+        action: { type: 'string', enum: ['ping', 'capabilities', 'system_status', 'screen_status', 'session_list', 'self_update'], description: 'Federation RPC action to invoke' },
+        timeoutSec: { type: 'number', description: 'Timeout in seconds (default 25, max 120)' }
+      },
+      required: ['peer', 'action']
+    }
+  },
+  {
+    name: 'federation_session',
+    description: 'Delegate an autonomous build, rendering, GUI, shader, or test session to a live cross-OS federation peer (win-runner for Windows GPU/Vulkan/D3D12/Win32/PowerShell/MSI tasks, mac-runner for macOS Aqua/Metal/DMG tasks). Waits until completion by default or returns sessionId immediately when wait=false.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        project: { type: 'string', description: 'Project directory name on the target peer workspace (e.g. bluemartini, upterm, milo)' },
+        prompt: { type: 'string', description: 'Detailed task instructions for the remote peer agent' },
+        agent: { type: 'string', enum: ['auto', 'agy', 'codex', 'claude', 'gemini', 'opencode', 'aider'], description: 'Remote CLI agent to use (default auto)' },
+        mode: { type: 'string', enum: ['auto', 'accept-edits', 'plan'], description: 'Execution permission mode on the peer (default auto)' },
+        timeoutSec: { type: 'number', description: 'Maximum session runtime in seconds (default 600, max 3600)' },
+        wait: { type: 'boolean', description: 'Wait for session completion before returning (default true; set false to return sessionId immediately and poll via federation_session_status)' }
+      },
+      required: ['peer', 'project', 'prompt']
+    }
+  },
+  {
+    name: 'federation_session_status',
+    description: 'Poll the live status, exit code, summary, and output tail of a delegated cross-OS federation session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        sessionId: { type: 'string', description: 'Federated session ID (e.g. fed_ses_...)' },
+        timeoutSec: { type: 'number', description: 'Status query timeout in seconds (default 25)' }
+      },
+      required: ['peer', 'sessionId']
+    }
+  },
+  {
+    name: 'federation_session_stop',
+    description: 'Stop a currently running delegated cross-OS federation session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        sessionId: { type: 'string', description: 'Federated session ID to stop' },
+        timeoutSec: { type: 'number', description: 'Stop command timeout in seconds (default 25)' }
+      },
+      required: ['peer', 'sessionId']
     }
   },
   {
@@ -460,6 +527,7 @@ export class McpHandler {
   private db?: DaemonDatabase;
   private jobs?: BackgroundJobManager;
   private supervisor?: JobSupervisor;
+  private dataDir?: string;
   private startedAt: string;
 
   constructor(deps: {
@@ -469,6 +537,7 @@ export class McpHandler {
     db?: DaemonDatabase;
     jobs?: BackgroundJobManager;
     supervisor?: JobSupervisor;
+    dataDir?: string;
   }) {
     this.queue = deps.queue;
     this.workspace = deps.workspace;
@@ -476,6 +545,7 @@ export class McpHandler {
     this.db = deps.db;
     this.jobs = deps.jobs;
     this.supervisor = deps.supervisor;
+    this.dataDir = deps.dataDir;
     this.startedAt = new Date().toISOString();
   }
 
@@ -782,6 +852,58 @@ export class McpHandler {
         });
         this.queue.notifyFederationChanged();
         return { peer, federation: this.queue.getFederationSummary() };
+      }
+      case 'federation_call': {
+        const peer = String(args.peer ?? '').trim();
+        const action = String(args.action ?? '').trim();
+        const timeoutSec = typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25;
+        const result = await invokeFederationCall({
+          peer,
+          action,
+          timeoutSec,
+          dataDir: this.dataDir
+        });
+        if (this.db && result.ok === true && (action === 'ping' || action === 'capabilities')) {
+          const canonPeer = typeof result.peer === 'string' && result.peer.trim() ? result.peer.trim() : peer;
+          this.db.upsertFederationPeer({
+            peerId: canonPeer,
+            hostName: formatPeerDisplayName(canonPeer),
+            hostOs: typeof result.os === 'string' ? normalizeHostOs(result.os, 'federated', canonPeer) : undefined,
+            status: 'online',
+            arch: typeof result.arch === 'string' ? result.arch : null,
+            agents: Array.isArray(result.availableAgents) ? result.availableAgents.map(String) : undefined
+          });
+          this.queue.notifyFederationChanged();
+        }
+        return result;
+      }
+      case 'federation_session': {
+        return await invokeFederationSession({
+          peer: String(args.peer ?? ''),
+          project: String(args.project ?? ''),
+          prompt: String(args.prompt ?? ''),
+          agent: typeof args.agent === 'string' ? args.agent : 'auto',
+          mode: typeof args.mode === 'string' ? args.mode : 'auto',
+          timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 600,
+          wait: args.wait !== false,
+          dataDir: this.dataDir
+        });
+      }
+      case 'federation_session_status': {
+        return await invokeFederationSessionStatus({
+          peer: String(args.peer ?? ''),
+          sessionId: String(args.sessionId ?? ''),
+          timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+          dataDir: this.dataDir
+        });
+      }
+      case 'federation_session_stop': {
+        return await invokeFederationSessionStop({
+          peer: String(args.peer ?? ''),
+          sessionId: String(args.sessionId ?? ''),
+          timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+          dataDir: this.dataDir
+        });
       }
       case 'agent_list_providers': {
         const vaultStatus = this.vault.getStatus();
