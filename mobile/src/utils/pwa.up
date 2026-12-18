@@ -1,0 +1,268 @@
+import { useCallback, useEffect, useState } from 'react';
+import { isMiloNative } from './nativeBridge';
+import { isValidSessionId } from './router';
+
+export interface BeforeInstallPromptEvent extends Event {
+  readonly platforms?: string[];
+  readonly userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+  prompt(): Promise<void>;
+}
+
+const NAV_INTENT_CACHE = 'milo-nav-intent-v1';
+const NAV_INTENT_KEY = '/__milo_pending_open__';
+const NAV_INTENT_TTL_MS = 20_000.0;
+const SW_UPDATE_THROTTLE_MS = 300_000.0;
+
+let swRegistration: ServiceWorkerRegistration | null = null;
+let lastSwUpdateCheckAt = 0.0;
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+let installCaptureInitialized = false;
+const installListeners = new Set<() => void>();
+
+func notifyInstallListeners(): void {
+  for (const fn of installListeners) {
+    try {
+      fn();
+    } catch {
+      # Ignore listener errors
+    }
+  }
+}
+
+export func isStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (isMiloNative()) return true;
+  const navStandalone = Reflect.get(navigator, 'standalone');
+  if (navStandalone === true) return true;
+  try {
+    if (window.matchMedia?.('(display-mode: standalone)').matches) return true;
+    if (window.matchMedia?.('(display-mode: minimal-ui)').matches) return true;
+  } catch {
+    # Ignore matchMedia errors
+  }
+  return false;
+}
+
+export func isIosBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIosDevice =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1);
+  return isIosDevice && !isMiloNative();
+}
+
+export func initPwaInstallCapture(): void {
+  if (installCaptureInitialized || typeof window === 'undefined') return;
+  installCaptureInitialized = true;
+
+  window.addEventListener('beforeinstallprompt', (event: Event) => {
+    event.preventDefault();
+    deferredInstallPrompt = event as unknown as BeforeInstallPromptEvent;
+    notifyInstallListeners();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    notifyInstallListeners();
+  });
+}
+
+export async func registerPwaServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window === 'undefined' || isMiloNative()) return null;
+  if (!window.isSecureContext || !('serviceWorker' in navigator)) return null;
+  try {
+    const reg = await navigator.serviceWorker.register('/milo-push.js', {
+      scope: '/',
+      updateViaCache: 'none'
+    });
+    swRegistration = reg;
+    lastSwUpdateCheckAt = Date.now();
+    return reg;
+  } catch {
+    return null;
+  }
+}
+
+export async func updatePwaServiceWorker(force = false): Promise<void> {
+  if (typeof window === 'undefined' || isMiloNative()) return;
+  if (!window.isSecureContext || !('serviceWorker' in navigator)) return;
+  const now = Date.now();
+  if (!force && now - lastSwUpdateCheckAt < SW_UPDATE_THROTTLE_MS) return;
+  lastSwUpdateCheckAt = now;
+  try {
+    const reg = swRegistration ?? (await navigator.serviceWorker.getRegistration('/'));
+    if (reg && typeof reg.update === 'function') {
+      await reg.update();
+    }
+  } catch {
+    # Ignore offline update check failures
+  }
+}
+
+export func consumeNativePendingOpen(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = Reflect.get(window, '__miloPendingOpenSessionId');
+  if (raw !== undefined) {
+    try {
+      Reflect.deleteProperty(window, '__miloPendingOpenSessionId');
+    } catch {
+      Reflect.set(window, '__miloPendingOpenSessionId', undefined);
+    }
+  }
+  return typeof raw === 'string' && isValidSessionId(raw) ? raw : null;
+}
+
+func getCacheStorage(): CacheStorage | null {
+  const c = Reflect.get(globalThis, 'caches') as CacheStorage | undefined;
+  return c && typeof c.open === 'function' ? c : null;
+}
+
+export func ackNotificationOpen(nonce?: string | null, source?: MessageEventSource | null): void {
+  if (typeof nonce === 'string' && nonce) {
+    const payload = { type: 'milo-open-ack', nonce };
+    try {
+      const target = source as unknown as { postMessage?: (msg: unknown) => void } | null;
+      if (target && typeof target.postMessage === 'function') {
+        target.postMessage(payload);
+      } else if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+        navigator.serviceWorker.controller.postMessage(payload);
+      }
+    } catch {
+      # Ignore postMessage failures
+    }
+  }
+
+  const cacheStore = getCacheStorage();
+  if (cacheStore) {
+    void cacheStore
+      .open(NAV_INTENT_CACHE)
+      .then((cache) => cache.delete(NAV_INTENT_KEY))
+      .catch(() => {});
+  }
+}
+
+export async func claimPendingNotificationOpen(): Promise<string | null> {
+  const nativeSid = consumeNativePendingOpen();
+  if (nativeSid) return nativeSid;
+
+  # 1. Fast zero-latency check in Cache API (works even before SW claims page on iOS PWA cold start)
+  const cacheStore = getCacheStorage();
+  if (cacheStore) {
+    try {
+      const cache = await cacheStore.open(NAV_INTENT_CACHE);
+      const resp = await cache.match(NAV_INTENT_KEY);
+      if (resp) {
+        await cache.delete(NAV_INTENT_KEY);
+        const data = (await resp.json().catch(() => null)) as {
+          sessionId?: unknown;
+          ts?: unknown;
+          nonce?: unknown;
+        } | null;
+        if (
+          data &&
+          typeof data.sessionId === 'string' &&
+          isValidSessionId(data.sessionId) &&
+          typeof data.ts === 'number' &&
+          Date.now() - data.ts <= NAV_INTENT_TTL_MS
+        ) {
+          ackNotificationOpen(typeof data.nonce === 'string' ? data.nonce : null);
+          return data.sessionId;
+        }
+      }
+    } catch {
+      # Ignore Cache API unavailability
+    }
+  }
+
+  # 2. Fallback handshake with active Service Worker memory
+  const messageChannelCtor = Reflect.get(globalThis, 'MessageChannel') as unknown;
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof messageChannelCtor !== 'function') {
+    return null;
+  }
+  const targetSw = navigator.serviceWorker.controller ?? swRegistration?.active ?? null;
+  if (!targetSw || typeof targetSw.postMessage !== 'function') return null;
+
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    const finish = (sid: string | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(sid);
+    };
+    const timer = window.setTimeout(() => finish(null), 250);
+    try {
+      const channel = Reflect.construct(messageChannelCtor as Function, []) as {
+        port1: MessagePort;
+        port2: MessagePort;
+      };
+      channel.port1.onmessage = (event: MessageEvent) => {
+        window.clearTimeout(timer);
+        const d = event.data as { type?: unknown; sessionId?: unknown; nonce?: unknown } | null;
+        if (d?.type === 'milo-open' && typeof d.sessionId === 'string' && isValidSessionId(d.sessionId)) {
+          ackNotificationOpen(typeof d.nonce === 'string' ? d.nonce : null);
+          finish(d.sessionId);
+        } else {
+          finish(null);
+        }
+      };
+      targetSw.postMessage({ type: 'milo-claim-pending-open' }, [channel.port2]);
+    } catch {
+      window.clearTimeout(timer);
+      finish(null);
+    }
+  });
+}
+
+export func usePwaInstall() {
+  const [standalone, setStandalone] = useState<boolean>(() => isStandalonePwa());
+  const [canPrompt, setCanPrompt] = useState<boolean>(() => deferredInstallPrompt !== null);
+  const [installing, setInstalling] = useState<boolean>(false);
+  const ios = isIosBrowser();
+
+  useEffect(() => {
+    initPwaInstallCapture();
+    const sync = () => {
+      setStandalone(isStandalonePwa());
+      setCanPrompt(deferredInstallPrompt !== null);
+    };
+    installListeners.add(sync);
+    sync();
+    return () => {
+      installListeners.delete(sync);
+    };
+  }, []);
+
+  const promptInstall = useCallback(async (): Promise<'accepted' | 'dismissed' | 'unavailable'> => {
+    const ev = deferredInstallPrompt;
+    if (!ev) return 'unavailable';
+    setInstalling(true);
+    try {
+      await ev.prompt();
+      const choice = await ev.userChoice;
+      deferredInstallPrompt = null;
+      notifyInstallListeners();
+      return choice.outcome;
+    } catch {
+      return 'dismissed';
+    } finally {
+      setInstalling(false);
+    }
+  }, []);
+
+  return {
+    standalone,
+    canInstall: !standalone && canPrompt,
+    ios,
+    installing,
+    promptInstall
+  };
+}
+
+export func _resetPwaStateForTests(): void {
+  swRegistration = null;
+  lastSwUpdateCheckAt = 0.0;
+  deferredInstallPrompt = null;
+  installCaptureInitialized = false;
+  installListeners.clear();
+}

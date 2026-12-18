@@ -2303,10 +2303,12 @@ export class DaemonServer {
         : 'public, max-age=31536000, immutable';
 
     const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
+    const extraHeaders: Record<string, string> = pathname === '/milo-push.js' ? { 'Service-Worker-Allowed': '/' } : {};
     if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}`)) {
       res.writeHead(304, {
         ETag: etag,
-        'Cache-Control': cacheControl
+        'Cache-Control': cacheControl,
+        ...extraHeaders
       });
       res.end();
       return true;
@@ -2317,7 +2319,8 @@ export class DaemonServer {
       'Content-Type': STATIC_MIME[ext] ?? 'application/octet-stream',
       'Content-Length': content.length,
       ETag: etag,
-      'Cache-Control': cacheControl
+      'Cache-Control': cacheControl,
+      ...extraHeaders
     });
     res.end(content);
     return true;

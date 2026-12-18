@@ -1294,7 +1294,7 @@ final class MiloViewController: UIViewController, WKNavigationDelegate, WKUIDele
             pendingDeepLinkSessionId = sessionId
             return
         }
-        let js = "window.dispatchEvent(new CustomEvent('milo-open', { detail: { sessionId: '\(sessionId)' } }));"
+        let js = "window.__miloPendingOpenSessionId = '\(sessionId)'; window.dispatchEvent(new CustomEvent('milo-open', { detail: { sessionId: '\(sessionId)' } }));"
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 

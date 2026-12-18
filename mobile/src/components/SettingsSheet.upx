@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { BottomSheet, SegmentedControl, StatusBadge } from 'wrapup';
 import { hapticSupport, pulse, setHaptics, setSwitch, useHaptics } from '../utils/haptics';
 import { isMiloNative, nativeOpenProfileImporter } from '../utils/nativeBridge';
+import { usePwaInstall } from '../utils/pwa';
 import { PushSettings } from './PushSettings';
 import { TwoFactorSettings } from './TwoFactorSettings';
 import { SecurityDevicesSettings } from './SecurityDevicesSettings';
@@ -59,6 +60,7 @@ export func SettingsSheet({
   onToast
 }: SettingsSheetProps) {
   const haptics = useHaptics();
+  const pwa = usePwaInstall();
   const [draftKey, setDraftKey] = useState(unlockKey);
   const [savingConcurrency, setSavingConcurrency] = useState(false);
 
@@ -230,6 +232,42 @@ export func SettingsSheet({
         </span>
       </div>
       <PushSettings api={api} />
+      {!isMiloNative() && (
+        <div className="field-group" data-testid="pwa-install-section">
+          <div className="model-settings-head">
+            <span className="field-label">Install App (PWA)</span>
+            {pwa.standalone ? (
+              <StatusBadge tone="completed" label="Installed" />
+            ) : pwa.canInstall ? (
+              <button
+                type="button"
+                className="push-toggle"
+                data-testid="pwa-install-btn"
+                disabled={pwa.installing}
+                onClick={async () => {
+                  pulse('step');
+                  const outcome = await pwa.promptInstall();
+                  if (outcome === 'accepted') {
+                    onToast?.('Milo installed');
+                  }
+                }}
+              >
+                <i className="ri-download-2-line" aria-hidden="true" />
+                {pwa.installing ? 'Installing…' : 'Install'}
+              </button>
+            ) : null}
+          </div>
+          <span className="agent-note">
+            {pwa.standalone
+              ? 'Running in standalone app mode with cached app shell and offline resilience.'
+              : pwa.canInstall
+                ? 'Install Milo to your Home Screen or desktop for instant cold starts and push notifications.'
+                : pwa.ios
+                  ? 'In Safari, tap Share → Add to Home Screen to install Milo as a full-screen app with push alerts.'
+                  : 'Open in a PWA-compatible browser (Chrome, Edge, or Safari) to install Milo to your device.'}
+          </span>
+        </div>
+      )}
       {onOpenUsage && (
         <div className="field-group">
           <span className="field-label">Usage & Cost</span>

@@ -1,0 +1,76 @@
+import type { ProjectRecord, SessionRecord } from '../api/client';
+
+const HOME_SNAPSHOT_KEY = 'milo_home_snapshot_v1';
+const SNAPSHOT_MAX_AGE_MS = 86_400_000.0;
+
+export interface HomeSnapshot {
+  projects: ProjectRecord[];
+  sessions: SessionRecord[];
+  savedAt: number;
+}
+
+export func loadHomeSnapshot(): HomeSnapshot | null {
+  try {
+    const raw = localStorage.getItem(HOME_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<HomeSnapshot> | null;
+    if (!parsed || typeof parsed.savedAt !== 'number') return null;
+    if (Date.now() - parsed.savedAt > SNAPSHOT_MAX_AGE_MS) {
+      localStorage.removeItem(HOME_SNAPSHOT_KEY);
+      return null;
+    }
+    if (!Array.isArray(parsed.projects) || !Array.isArray(parsed.sessions)) return null;
+    return {
+      projects: parsed.projects,
+      sessions: parsed.sessions,
+      savedAt: parsed.savedAt
+    };
+  } catch {
+    return null;
+  }
+}
+
+export func saveHomeSnapshot(projects: ProjectRecord[], sessions: SessionRecord[]): void {
+  try {
+    # Store lightweight non-sensitive list metadata only (never secrets, tokens, or message bodies)
+    const compactProjects: ProjectRecord[] = projects.slice(0, 100).map((p) => ({
+      id: p.id,
+      name: p.name,
+      directory: p.directory,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    }));
+    const compactSessions: SessionRecord[] = sessions.slice(0, 200).map((s) => ({
+      id: s.id,
+      projectId: s.projectId,
+      projectName: s.projectName,
+      projectDirectory: s.projectDirectory,
+      title: s.title,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      taskCount: s.taskCount,
+      runningCount: s.runningCount,
+      queuedCount: s.queuedCount,
+      executionTarget: s.executionTarget,
+      hostName: s.hostName,
+      hostOs: s.hostOs,
+      peerId: s.peerId
+    }));
+    const payload: HomeSnapshot = {
+      projects: compactProjects,
+      sessions: compactSessions,
+      savedAt: Date.now()
+    };
+    localStorage.setItem(HOME_SNAPSHOT_KEY, JSON.stringify(payload));
+  } catch {
+    # Ignore storage quota or private mode failures
+  }
+}
+
+export func clearHomeSnapshot(): void {
+  try {
+    localStorage.removeItem(HOME_SNAPSHOT_KEY);
+  } catch {
+    # Ignore storage errors
+  }
+}

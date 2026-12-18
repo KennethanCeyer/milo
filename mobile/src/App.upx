@@ -52,6 +52,14 @@ import {
   type RoutePathMode
 } from './utils/router';
 import { ScrollPositionStore } from './utils/scrollRestore';
+import {
+  ackNotificationOpen,
+  claimPendingNotificationOpen,
+  initPwaInstallCapture,
+  registerPwaServiceWorker,
+  updatePwaServiceWorker
+} from './utils/pwa';
+import { clearHomeSnapshot, loadHomeSnapshot, saveHomeSnapshot } from './utils/uiCache';
 import { useModels } from './useModels';
 
 const STATUS_RANK: Record<TaskStatus, number> = {
@@ -217,9 +225,20 @@ export func App({ apiClient }: AppProps) {
   const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null);
   const [initialInviteCode, setInitialInviteCode] = useState<string | null>(() => extractEnrollInviteCodeFromHash());
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const initialSnapshot = useMemo(() => (apiClient ? null : loadHomeSnapshot()), [apiClient]);
+  const [projects, setProjects] = useState<ProjectRecord[]>(() => initialSnapshot?.projects ?? []);
+  const [sessions, setSessions] = useState<SessionRecord[]>(() => initialSnapshot?.sessions ?? []);
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [tasksLoaded, setTasksLoaded] = useState(false);
+  const [resolvingSessionId, setResolvingSessionId] = useState<string | null>(null);
+
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  sessionsRef.current = sessions;
+  const sessionsLoadedRef = useRef<boolean>(sessionsLoaded);
+  sessionsLoadedRef.current = sessionsLoaded;
+  const lastNotificationOpenAtRef = useRef<number>(0.0);
+  const coldRetryTimerRef = useRef<number | null>(null);
+  const coldRetryAttemptRef = useRef<number>(0);
 
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [outbox, setOutbox] = useState<OutboxItem[]>(() => loadOutbox());
@@ -679,30 +698,65 @@ export func App({ apiClient }: AppProps) {
     changeTheme(effectiveTheme === 'dark' ? 'light' : 'dark');
   };
 
+  const applyProjectsAndSessions = (nextProjects: ProjectRecord[], nextSessions: SessionRecord[]) => {
+    setProjects(nextProjects);
+    setSessions(nextSessions);
+    setSessionsLoaded(true);
+    coldRetryAttemptRef.current = 0;
+    if (coldRetryTimerRef.current !== null) {
+      window.clearTimeout(coldRetryTimerRef.current);
+      coldRetryTimerRef.current = null;
+    }
+    if (!apiClient) {
+      saveHomeSnapshot(nextProjects, nextSessions);
+    }
+  };
+
+  const clearCachedSessionState = () => {
+    clearHomeSnapshot();
+    setProjects([]);
+    setSessions([]);
+    setTasks([]);
+    setSessionsLoaded(false);
+    setTasksLoaded(false);
+  };
+
+  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
+
+  const scheduleColdRetry = () => {
+    if (coldRetryTimerRef.current !== null || sessionsLoadedRef.current) return;
+    if (coldRetryAttemptRef.current >= 4) return;
+    const delays = [800, 1800, 3500, 6000];
+    const delay = delays[Math.min(coldRetryAttemptRef.current, delays.length - 1)];
+    coldRetryAttemptRef.current += 1;
+    coldRetryTimerRef.current = window.setTimeout(() => {
+      coldRetryTimerRef.current = null;
+      if (!sessionsLoadedRef.current) {
+        void refreshAllRef.current();
+      }
+    }, delay);
+  };
+
   const refreshAll = async () => {
     const revision = queueRevision.current;
+    # Fire all requests concurrently (1 RTT) and apply each section progressively as it arrives
+    const statusPromise = api.getStatus();
+    const sessionsPromise = api.listSessions();
+    const queuePromise = api.listQueue();
+    const hostActionsPromise =
+      typeof api.listHostActions === 'function' ? api.listHostActions('all') : Promise.resolve(null);
+    const jobWatchesPromise =
+      typeof api.listJobWatches === 'function' ? api.listJobWatches('all') : Promise.resolve(null);
+
+    # Suppress unhandled rejections on secondary promises if status check exits early
+    void sessionsPromise.catch(() => {});
+    void queuePromise.catch(() => {});
+    void hostActionsPromise.catch(() => {});
+    void jobWatchesPromise.catch(() => {});
+
+    let st: DaemonStatusResponse;
     try {
-      const st = await api.getStatus();
-      setAuthRequired(false);
-      setStatus(st);
-      if (st.federation) setFederation(st.federation);
-      if (st.twoFactor?.enabled && !st.twoFactor.verified) {
-        return;
-      }
-      const [sesRes, q, ha, jw] = await Promise.all([
-        api.listSessions(),
-        api.listQueue(),
-        api.listHostActions('all').catch(() => null),
-        api.listJobWatches('all').catch(() => null)
-      ]);
-      setProjects(sesRes.projects);
-      setSessions(sesRes.sessions);
-      setSessionsLoaded(true);
-      if (q.federation) setFederation(q.federation);
-      if (ha) setHostActions(ha.actions);
-      if (jw) setJobWatches(jw.watches);
-      if (queueRevision.current === revision) setTasks(q.tasks);
-      reconcile();
+      st = await statusPromise;
     } catch (err) {
       const e = err as { statusCode?: number; status?: number; twoFactorRequired?: boolean };
       const code = e?.statusCode ?? e?.status;
@@ -711,34 +765,96 @@ export func App({ apiClient }: AppProps) {
           const sess = await api.getAuthSession();
           setAuthSession(sess);
           if (!sess.authenticated) {
+            clearCachedSessionState();
             setAuthRequired(true);
+            setResolvingSessionId(null);
             return;
           }
         } catch {
+          clearCachedSessionState();
           setAuthRequired(true);
+          setResolvingSessionId(null);
           return;
         }
       }
-      # Transient connectivity error handled on next poll/visibility change
+      try {
+        const sesRes = await sessionsPromise;
+        applyProjectsAndSessions(sesRes.projects, sesRes.sessions);
+        setResolvingSessionId(null);
+      } catch {
+        scheduleColdRetry();
+      }
+      return;
     }
+
+    setAuthRequired(false);
+    setStatus(st);
+    if (st.federation) setFederation(st.federation);
+    if (st.twoFactor?.enabled && !st.twoFactor.verified) {
+      clearCachedSessionState();
+      setResolvingSessionId(null);
+      return;
+    }
+
+    const applySessions = sessionsPromise
+      .then((sesRes) => {
+        applyProjectsAndSessions(sesRes.projects, sesRes.sessions);
+        setResolvingSessionId(null);
+      })
+      .catch(() => {
+        scheduleColdRetry();
+      });
+
+    const applyQueue = queuePromise
+      .then((q) => {
+        if (q.federation) setFederation(q.federation);
+        if (queueRevision.current === revision) setTasks(q.tasks);
+        setTasksLoaded(true);
+        reconcile();
+      })
+      .catch(() => {});
+
+    const applyHostActions = hostActionsPromise
+      .then((ha) => {
+        if (ha) setHostActions(ha.actions);
+      })
+      .catch(() => {});
+
+    const applyJobWatches = jobWatchesPromise
+      .then((jw) => {
+        if (jw) setJobWatches(jw.watches);
+      })
+      .catch(() => {});
+
+    await Promise.allSettled([applySessions, applyQueue, applyHostActions, applyJobWatches]);
   };
+  refreshAllRef.current = refreshAll;
 
   useEffect(() => {
+    initPwaInstallCapture();
+    void registerPwaServiceWorker();
     void refreshAll();
     const unsub = api.subscribeEvents({
       onConnectionChange: setConnected,
       onSnapshot: (snap) => {
         lastStreamAt.current = Date.now();
         queueRevision.current++;
-        if (snap.projects) setProjects(snap.projects);
-        if (snap.sessions) {
-          setSessions(snap.sessions);
-          setSessionsLoaded(true);
+        if (snap.projects && snap.sessions) {
+          applyProjectsAndSessions(snap.projects, snap.sessions);
+          setResolvingSessionId(null);
+        } else {
+          if (snap.projects) setProjects(snap.projects);
+          if (snap.sessions) {
+            setSessions(snap.sessions);
+            setSessionsLoaded(true);
+            setResolvingSessionId(null);
+          }
         }
         if (snap.hostActions) setHostActions(snap.hostActions);
         if (snap.jobWatches) setJobWatches(snap.jobWatches);
         if (snap.federation) setFederation(snap.federation);
         setTasks(snap.tasks);
+        setTasksLoaded(true);
         setStatus((prev) => (prev ? {
           ...prev,
           vault: snap.vault ?? prev.vault,
@@ -750,9 +866,8 @@ export func App({ apiClient }: AppProps) {
         reconcile();
       },
       onSessionsUpdated: ({ projects: nextProjects, sessions: nextSessions }) => {
-        setProjects(nextProjects);
-        setSessions(nextSessions);
-        setSessionsLoaded(true);
+        applyProjectsAndSessions(nextProjects, nextSessions);
+        setResolvingSessionId(null);
       },
       onFederationUpdated: ({ federation: nextFederation }) => {
         setFederation(nextFederation);
@@ -773,6 +888,7 @@ export func App({ apiClient }: AppProps) {
         queueRevision.current++;
         lastStreamAt.current = Date.now();
         setTasks(nextTasks);
+        setTasksLoaded(true);
       },
       onVaultStatus: (vault) => {
         setStatus((prev) => (prev ? { ...prev, vault } : prev));
@@ -817,6 +933,7 @@ export func App({ apiClient }: AppProps) {
 
     const openSessionById = (sessionId: unknown) => {
       if (typeof sessionId !== 'string' || !isValidSessionId(sessionId)) return;
+      lastNotificationOpenAtRef.current = Date.now();
       setSettingsOpen(false);
       setHostActionsOpen(false);
       setJobWatchesOpen(false);
@@ -824,22 +941,46 @@ export func App({ apiClient }: AppProps) {
       setQueueSheetOpen(false);
       setNewSessionOpen(false);
       followLatest.current = true;
+      const known = sessionsRef.current.some((s) => s.id === sessionId);
+      if (!known) {
+        setResolvingSessionId(sessionId);
+      }
       navigate({ tab: 'sessions', sessionId, filePath: null });
       void refreshAll();
     };
+    const claimPendingOpen = async () => {
+      const pendingSid = await claimPendingNotificationOpen();
+      if (!pendingSid) return;
+      const cur = routeStateRef.current.route;
+      if (cur.tab === 'sessions' && cur.sessionId === pendingSid) return;
+      openSessionById(pendingSid);
+    };
     const openNotification = (event: MessageEvent) => {
       if (event.data?.type !== 'milo-open') return;
+      ackNotificationOpen(
+        typeof event.data.nonce === 'string' ? event.data.nonce : null,
+        event.source
+      );
       openSessionById(event.data.sessionId);
     };
     const openNativeNotification = (event: Event) => {
       const detail = Reflect.get(event, 'detail') as { sessionId?: string } | undefined;
+      # Clear native pending marker if set alongside the event
+      try {
+        Reflect.deleteProperty(window, '__miloPendingOpenSessionId');
+      } catch {
+        # ignore
+      }
       openSessionById(detail?.sessionId);
     };
     navigator.serviceWorker?.addEventListener('message', openNotification);
     window.addEventListener('milo-open', openNativeNotification);
+    void claimPendingOpen();
+
     const lastBundleCheckAt = { current: Date.now() };
     const checkForNewFrontendBundle = async () => {
       const now = Date.now();
+      if (now - lastNotificationOpenAtRef.current < 4_000.0) return;
       if (now - lastBundleCheckAt.current < 60_000.0) return;
       lastBundleCheckAt.current = now;
       try {
@@ -854,7 +995,7 @@ export func App({ apiClient }: AppProps) {
           const activeEl = document.activeElement;
           const tag = activeEl?.tagName ?? '';
           const isEditing = tag === 'TEXTAREA' || tag === 'INPUT';
-          if (!isEditing) {
+          if (!isEditing && Date.now() - lastNotificationOpenAtRef.current >= 4_000.0) {
             window.location.reload();
           }
         }
@@ -864,12 +1005,15 @@ export func App({ apiClient }: AppProps) {
     };
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        void claimPendingOpen();
         void refreshAll();
         void flushOutbox();
+        void updatePwaServiceWorker();
         void checkForNewFrontendBundle();
       }
     };
     const handleFocus = () => {
+      void claimPendingOpen();
       void refreshAll();
       void flushOutbox();
       void checkForNewFrontendBundle();
@@ -883,6 +1027,10 @@ export func App({ apiClient }: AppProps) {
     window.addEventListener('online', handleOnline);
 
     return () => {
+      if (coldRetryTimerRef.current !== null) {
+        window.clearTimeout(coldRetryTimerRef.current);
+        coldRetryTimerRef.current = null;
+      }
       navigator.serviceWorker?.removeEventListener('message', openNotification);
       window.removeEventListener('milo-open', openNativeNotification);
       unsub();
@@ -1516,6 +1664,7 @@ export func App({ apiClient }: AppProps) {
           <SessionsHomeView
             projects={projects}
             sessions={sessions}
+            loading={!sessionsLoaded}
             federation={federation}
             tasks={tasks}
             onOpenSession={(id) => {
@@ -1525,7 +1674,9 @@ export func App({ apiClient }: AppProps) {
             onQuickGeneralSession={handleQuickGeneralSession}
             onDeleteSession={async (id) => {
               await api.deleteSession(id);
-              setSessions((prev) => prev.filter((s) => s.id !== id));
+              const nextSessions = sessionsRef.current.filter((s) => s.id !== id);
+              setSessions(nextSessions);
+              if (!apiClient) saveHomeSnapshot(projects, nextSessions);
               if (activeSessionId === id) {
                 navigate(HOME_ROUTE, { replace: true });
               }
@@ -1533,15 +1684,18 @@ export func App({ apiClient }: AppProps) {
             }}
             onDeleteProject={async (id) => {
               await api.deleteProject(id);
-              setProjects((prev) => prev.filter((p) => p.id !== id));
-              setSessions((prev) => prev.filter((s) => s.projectId !== id));
+              const nextProjects = projects.filter((p) => p.id !== id);
+              const nextSessions = sessionsRef.current.filter((s) => s.projectId !== id);
+              setProjects(nextProjects);
+              setSessions(nextSessions);
+              if (!apiClient) saveHomeSnapshot(nextProjects, nextSessions);
               showToast('Project deleted');
             }}
           />
         )}
 
         {missingSessionRoute && (
-          sessionsLoaded ? (
+          sessionsLoaded && resolvingSessionId !== activeSessionId ? (
             <div className="empty-state-stack" data-testid="session-not-found">
               <div className="empty-state-hero">
                 <i className="ri-chat-delete-line empty-state-hero-icon" aria-hidden="true" />
@@ -1560,10 +1714,13 @@ export func App({ apiClient }: AppProps) {
               </div>
             </div>
           ) : (
-            <div className="empty-state-stack" data-testid="session-loading">
-              <span className="mono" style={{ color: 'var(--text-tertiary)', fontSize: 'var(--text-sm)' }}>
-                Loading session…
-              </span>
+            <div className="session-turns-skeleton" data-testid="session-loading" aria-busy="true" aria-label="Loading session">
+              <div className="skeleton-turn-bubble user" />
+              <div className="skeleton-turn-bubble assistant">
+                <div className="skeleton-line skeleton-title" />
+                <div className="skeleton-line skeleton-title short" />
+                <div className="skeleton-line skeleton-sub" />
+              </div>
             </div>
           )
         )}
@@ -1571,57 +1728,68 @@ export func App({ apiClient }: AppProps) {
         {inSessionView && (
           <div className="agent-stream" data-testid="agent-stream">
             {orderedTurns.length === 0 ? (
-              <EmptyState
-                icon={activeSession.projectId ? 'ri-folder-3-line' : 'ri-chat-3-line'}
-                title={activeSession.projectId ? activeSession.projectName : 'General Chat'}
-                subtitle={activeSession.projectId ? '/' + activeSession.projectDirectory : 'Workspace root · No project'}
-                subtitleMono={true}
-                starters={activeSession.projectId ? [
-                  {
-                    id: 'explain',
-                    label: 'Explain this project',
-                    icon: 'ri-book-open-line',
-                    disabled: !!composerText,
-                    onClick: () => { setComposerText('Explain this project'); inputRef.current?.focus(); }
-                  },
-                  {
-                    id: 'review',
-                    label: 'Review recent changes',
-                    icon: 'ri-git-branch-line',
-                    disabled: !!composerText,
-                    onClick: () => { setComposerText('Review recent changes'); inputRef.current?.focus(); }
-                  },
-                  {
-                    id: 'tests',
-                    label: 'Find and run tests',
-                    icon: 'ri-terminal-box-line',
-                    disabled: !!composerText,
-                    onClick: () => { setComposerText('Find and run tests'); inputRef.current?.focus(); }
-                  }
-                ] : [
-                  {
-                    id: 'workspace',
-                    label: 'Summarize workspace repos',
-                    icon: 'ri-folder-3-line',
-                    disabled: !!composerText,
-                    onClick: () => { setComposerText('Summarize workspace repos'); inputRef.current?.focus(); }
-                  },
-                  {
-                    id: 'status',
-                    label: 'Check git status across repos',
-                    icon: 'ri-git-branch-line',
-                    disabled: !!composerText,
-                    onClick: () => { setComposerText('Check git status across repos'); inputRef.current?.focus(); }
-                  },
-                  {
-                    id: 'quick',
-                    label: 'Help me brainstorm an architecture',
-                    icon: 'ri-sparkling-line',
-                    disabled: !!composerText,
-                    onClick: () => { setComposerText('Help me brainstorm an architecture'); inputRef.current?.focus(); }
-                  }
-                ]}
-              />
+              !tasksLoaded ? (
+                <div className="session-turns-skeleton" data-testid="session-turns-loading" aria-busy="true" aria-label="Loading messages">
+                  <div className="skeleton-turn-bubble user" />
+                  <div className="skeleton-turn-bubble assistant">
+                    <div className="skeleton-line skeleton-title" />
+                    <div className="skeleton-line skeleton-title short" />
+                    <div className="skeleton-line skeleton-sub" />
+                  </div>
+                </div>
+              ) : (
+                <EmptyState
+                  icon={activeSession.projectId ? 'ri-folder-3-line' : 'ri-chat-3-line'}
+                  title={activeSession.projectId ? activeSession.projectName : 'General Chat'}
+                  subtitle={activeSession.projectId ? '/' + activeSession.projectDirectory : 'Workspace root · No project'}
+                  subtitleMono={true}
+                  starters={activeSession.projectId ? [
+                    {
+                      id: 'explain',
+                      label: 'Explain this project',
+                      icon: 'ri-book-open-line',
+                      disabled: !!composerText,
+                      onClick: () => { setComposerText('Explain this project'); inputRef.current?.focus(); }
+                    },
+                    {
+                      id: 'review',
+                      label: 'Review recent changes',
+                      icon: 'ri-git-branch-line',
+                      disabled: !!composerText,
+                      onClick: () => { setComposerText('Review recent changes'); inputRef.current?.focus(); }
+                    },
+                    {
+                      id: 'tests',
+                      label: 'Find and run tests',
+                      icon: 'ri-terminal-box-line',
+                      disabled: !!composerText,
+                      onClick: () => { setComposerText('Find and run tests'); inputRef.current?.focus(); }
+                    }
+                  ] : [
+                    {
+                      id: 'workspace',
+                      label: 'Summarize workspace repos',
+                      icon: 'ri-folder-3-line',
+                      disabled: !!composerText,
+                      onClick: () => { setComposerText('Summarize workspace repos'); inputRef.current?.focus(); }
+                    },
+                    {
+                      id: 'status',
+                      label: 'Check git status across repos',
+                      icon: 'ri-git-branch-line',
+                      disabled: !!composerText,
+                      onClick: () => { setComposerText('Check git status across repos'); inputRef.current?.focus(); }
+                    },
+                    {
+                      id: 'quick',
+                      label: 'Help me brainstorm an architecture',
+                      icon: 'ri-sparkling-line',
+                      disabled: !!composerText,
+                      onClick: () => { setComposerText('Help me brainstorm an architecture'); inputRef.current?.focus(); }
+                    }
+                  ]}
+                />
+              )
             ) : (
               orderedTurns.map((task) => (
                 <TaskTurn key={task.id} task={task} events={events[task.id]} sending={sending}
@@ -1978,6 +2146,7 @@ export func App({ apiClient }: AppProps) {
         onSignedOut={() => {
           setSettingsOpen(false);
           setStatus(null);
+          clearCachedSessionState();
           setAuthRequired(true);
           showToast('Signed out');
         }}
