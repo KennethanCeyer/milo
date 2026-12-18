@@ -1,4 +1,4 @@
-# iPhone Native App Install Guide
+# iPhone App Install Guide
 
 Install and pair the native Milo iOS client in under 3 minutes without transferring `.mobileconfig` files manually. A single encrypted QR scan imports your client certificate, unlock key, and server configuration straight into the [iOS Keychain](https://developer.apple.com/documentation/security/keychain_services).
 

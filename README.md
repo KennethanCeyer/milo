@@ -41,7 +41,7 @@ Queue coding tasks for Claude Code, Codex, OpenCode, Gemini, and Aider from your
 
 ## Cross-OS Federation
 
-Connect **iOS**, **macOS**, **Windows**, and **Linux** around one encrypted relay hub with outbound tunnels (no inbound home firewall ports required). Each machine contributes its own native toolchain, such as Xcode on macOS, desktop and WSL2 builds on Windows, headless CI on Linux, and prompt dispatch from iOS.
+Connect **iOS**, **macOS**, **Windows**, and **Linux** around one encrypted relay hub with outbound tunnels (no inbound home firewall ports required). Each machine contributes its local toolchain, such as Xcode on macOS, desktop and WSL2 builds on Windows, headless CI on Linux, and prompt dispatch from iOS.
 
 <p align="center">
   <img src="./docs/assets/federation_live_dark.webp#gh-dark-mode-only" alt="Milo 4 OS federation animation" width="840" />
@@ -52,7 +52,7 @@ Connect **iOS**, **macOS**, **Windows**, and **Linux** around one encrypted rela
 
 ### 1. Provision Offline Keys and Build
 
-Install standalone `up v0.3.0` (pinned in `upkg.toml`, no external C/Zig compiler required) and `uptrans`, then run provisioning on a trusted workstation so the Root CA key (`ca.key`) never touches your remote server. Provider API keys are optional if you use CLI-authenticated agents (`claude`, `codex`, `opencode`, `aider`):
+Install `up v0.3.0` and `uptrans`, then run provisioning on a trusted workstation so the Root CA key (`ca.key`) never touches your remote server. Provider API keys are optional if you use CLI-authenticated agents (`claude`, `codex`, `opencode`, `aider`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.3.0/install.sh | UP_VERSION=0.3.0 sh
@@ -120,7 +120,7 @@ Full guides and the interactive mTLS/MCP inspector live at [milo.uplang.dev](htt
 | --- | --- |
 | [Setup &amp; Federation Guide](./docs/setup-guide.md) | Provisioning, relay hub setup, and connecting macOS/Windows/Linux nodes |
 | [User Guide](./docs/user-guide.md) | Annotated walkthrough of sessions, steering, workspace editing, and analytics |
-| [iPhone Native App Install](./docs/iphone-install.md) | Developer Mode, QR pairing, and macOS USB installation |
+| [iPhone App Install](./docs/iphone-install.md) | Developer Mode, QR pairing, and macOS USB installation |
 | [2FA &amp; Recovery](./docs/security-2fa.md) | TOTP setup, recovery codes, and break-glass CLI recovery |
 | [Passkey &amp; Tunnel Migration](./docs/auth-passkey-tunnel-migration.md) | Zero-`.p12` Passkey auth and Cloudflare Tunnel setup |
 | [MCP Reference](./docs/mcp.md) | All 17 MCP tools and JSON-RPC schemas |
