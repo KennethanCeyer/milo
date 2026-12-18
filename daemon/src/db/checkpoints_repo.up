@@ -1,0 +1,217 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type { EventsRepo } from './events_repo.js';
+import type { SteeringRecord, TaskCheckpoint, TaskStepSnapshotRecord } from './types.js';
+
+export class CheckpointsRepo {
+  private db: DatabaseSync;
+  private events: EventsRepo;
+
+  constructor(db: DatabaseSync, events: EventsRepo) {
+    this.db = db;
+    this.events = events;
+  }
+
+  saveTaskCheckpoint(taskId: string, checkpoint: TaskCheckpoint): void {
+    const now = checkpoint.updatedAt || new Date().toISOString();
+    this.db
+      .prepare(`INSERT OR REPLACE INTO task_checkpoints (task_id, checkpoint_json, updated_at) VALUES (?, ?, ?)`)
+      .run(taskId, JSON.stringify({ ...checkpoint, updatedAt: now }), now);
+  }
+
+  getTaskCheckpoint(taskId: string): TaskCheckpoint | null {
+    const row = this.db
+      .prepare(`SELECT checkpoint_json FROM task_checkpoints WHERE task_id = ?`)
+      .get(taskId) as { checkpoint_json?: string } | undefined;
+    if (!row?.checkpoint_json) return null;
+    try {
+      const parsed = JSON.parse(String(row.checkpoint_json)) as TaskCheckpoint;
+      if (!parsed || parsed.version !== 1) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  deleteTaskCheckpoint(taskId: string): void {
+    this.db.prepare(`DELETE FROM task_checkpoints WHERE task_id = ?`).run(taskId);
+  }
+
+  saveTaskStepSnapshot(input: {
+    taskId: string;
+    stepIndex: number;
+    turn: number;
+    toolName?: string | null;
+    summary: string;
+    assistantText: string;
+    historyJson?: string | null;
+  }): TaskStepSnapshotRecord {
+    const now = new Date().toISOString();
+    const stepIndex = Math.max(0.0, Math.trunc(input.stepIndex));
+    const turn = Math.max(0.0, Math.trunc(input.turn));
+    const toolName = input.toolName ? input.toolName.trim().slice(0, 80) : null;
+    const summary = input.summary.trim().slice(0, 300);
+    const assistantText = input.assistantText.slice(-4000);
+    const historyJson = input.historyJson ?? null;
+
+    this.db
+      .prepare(`
+        INSERT INTO task_step_snapshots (task_id, step_index, turn, tool_name, summary, assistant_text, history_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(task_id, step_index) DO UPDATE SET
+          turn = excluded.turn,
+          tool_name = excluded.tool_name,
+          summary = excluded.summary,
+          assistant_text = excluded.assistant_text,
+          history_json = excluded.history_json,
+          created_at = excluded.created_at
+      `)
+      .run(input.taskId, stepIndex, turn, toolName, summary, assistantText, historyJson, now);
+
+    const row = this.db
+      .prepare(`SELECT * FROM task_step_snapshots WHERE task_id = ? AND step_index = ?`)
+      .get(input.taskId, stepIndex) as Record<string, unknown>;
+    return this.mapStepSnapshot(row);
+  }
+
+  listTaskStepSnapshots(taskId: string): TaskStepSnapshotRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM task_step_snapshots WHERE task_id = ? ORDER BY step_index ASC`)
+      .all(taskId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapStepSnapshot(r));
+  }
+
+  buildFallbackResumeSummary(taskId: string, maxChars = 6000): string | null {
+    const events = this.events.getTaskEvents(taskId);
+    if (events.length === 0) return null;
+
+    const toolLines: string[] = [];
+    let partialOutput = '';
+    for (const ev of events) {
+      if (ev.type === 'tool_call' && typeof ev.payload.name === 'string') {
+        const args = ev.payload.args as Record<string, unknown> | undefined;
+        const hint =
+          typeof args?.command === 'string'
+            ? args.command.replace(/\s+/g, ' ').slice(0, 120)
+            : typeof args?.path === 'string'
+              ? args.path
+              : typeof args?.jobId === 'string'
+                ? args.jobId
+                : '';
+        toolLines.push(`- tool_call ${ev.payload.name}${hint ? `: ${hint}` : ''}`);
+      } else if (ev.type === 'tool_result' && typeof ev.payload.name === 'string') {
+        const res = ev.payload.result as Record<string, unknown> | undefined;
+        const ok = res?.ok === false || res?.error ? 'failed' : 'ok';
+        toolLines.push(`  -> tool_result ${ev.payload.name}: ${ok}`);
+      } else if (ev.type === 'content_delta' && typeof ev.payload.text === 'string') {
+        partialOutput += ev.payload.text;
+      }
+    }
+
+    if (toolLines.length === 0 && !partialOutput.trim()) return null;
+    const parts: string[] = [];
+    if (toolLines.length > 0) {
+      parts.push(`Recorded tool activity (${toolLines.length} events, showing latest):\n${toolLines.slice(-40).join('\n')}`);
+    }
+    if (partialOutput.trim()) {
+      parts.push(`Partial assistant output already streamed:\n${partialOutput.trim().slice(-1500)}`);
+    }
+    const combined = parts.join('\n\n');
+    return combined.length > maxChars ? combined.slice(-maxChars) : combined;
+  }
+
+  addSteering(
+    taskId: string,
+    content: string,
+    clientRequestIdOrMeta?: string | null | { sourceSessionId?: string | null; sourceTaskId?: string | null; hopDepth?: number },
+    explicitMeta?: { sourceSessionId?: string | null; sourceTaskId?: string | null; hopDepth?: number }
+  ): SteeringRecord {
+    const clientRequestId = typeof clientRequestIdOrMeta === 'string' ? clientRequestIdOrMeta : null;
+    const meta =
+      explicitMeta ??
+      (clientRequestIdOrMeta && typeof clientRequestIdOrMeta === 'object' ? clientRequestIdOrMeta : undefined);
+    const cleanReqId = clientRequestId && clientRequestId.trim() ? clientRequestId.trim().slice(0, 128) : null;
+    if (cleanReqId) {
+      const existing = this.db
+        .prepare(`SELECT * FROM steering_messages WHERE task_id = ? AND client_request_id = ? LIMIT 1`)
+        .get(taskId, cleanReqId) as Record<string, unknown> | undefined;
+      if (existing) return this.mapSteering(existing);
+    }
+    const id = `str_${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date().toISOString();
+    const sourceSessionId = meta?.sourceSessionId ?? null;
+    const sourceTaskId = meta?.sourceTaskId ?? null;
+    const hopDepth =
+      typeof meta?.hopDepth === 'number' && Number.isFinite(meta.hopDepth) && meta.hopDepth > 0.0
+        ? Math.trunc(meta.hopDepth)
+        : 0.0;
+    this.db
+      .prepare(`
+        INSERT INTO steering_messages (id, task_id, content, source_session_id, source_task_id, hop_depth, applied, created_at, client_request_id)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `)
+      .run(id, taskId, content, sourceSessionId, sourceTaskId, hopDepth, now, cleanReqId);
+    if (hopDepth > 0.0) {
+      this.db
+        .prepare(`UPDATE tasks SET injection_depth = MAX(COALESCE(injection_depth, 0), ?) WHERE id = ?`)
+        .run(hopDepth, taskId);
+    }
+    return { id, taskId, content, sourceSessionId, sourceTaskId, hopDepth, applied: false, createdAt: now, appliedAt: null };
+  }
+
+  countPendingSteerings(taskId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM steering_messages WHERE task_id = ? AND applied = 0`)
+      .get(taskId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  getPendingSteerings(taskId: string): SteeringRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM steering_messages WHERE task_id = ? AND applied = 0 ORDER BY created_at ASC`)
+      .all(taskId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSteering(r));
+  }
+
+  getAllSteerings(taskId: string): SteeringRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM steering_messages WHERE task_id = ? ORDER BY created_at ASC`)
+      .all(taskId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSteering(r));
+  }
+
+  markSteeringsApplied(ids: string[]): void {
+    if (ids.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(`UPDATE steering_messages SET applied = 1, applied_at = ? WHERE id = ?`);
+    for (const id of ids) stmt.run(now, id);
+  }
+
+  private mapStepSnapshot(r: Record<string, unknown>): TaskStepSnapshotRecord {
+    return {
+      id: Number(r.id),
+      taskId: String(r.task_id),
+      stepIndex: Number(r.step_index),
+      turn: Number(r.turn ?? 0),
+      toolName: r.tool_name ? String(r.tool_name) : null,
+      summary: String(r.summary ?? ''),
+      assistantText: String(r.assistant_text ?? ''),
+      historyJson: r.history_json ? String(r.history_json) : null,
+      createdAt: String(r.created_at)
+    };
+  }
+
+  private mapSteering(r: Record<string, unknown>): SteeringRecord {
+    return {
+      id: String(r.id),
+      taskId: String(r.task_id),
+      content: String(r.content),
+      sourceSessionId: r.source_session_id ? String(r.source_session_id) : null,
+      sourceTaskId: r.source_task_id ? String(r.source_task_id) : null,
+      hopDepth: Number(r.hop_depth ?? 0),
+      applied: Number(r.applied) === 1.0,
+      createdAt: String(r.created_at),
+      appliedAt: r.applied_at ? String(r.applied_at) : null
+    };
+  }
+}

@@ -2,24 +2,7 @@ import { TapButton } from './components/TapButton';
 import { BottomNav, Toast } from 'wrapup';
 import { pulse } from './utils/haptics';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  bootstrapPairFromHash,
-  DaemonApiClient,
-  isRetryableClientError,
-  type AuthSessionResponse,
-  type DaemonStatusResponse,
-  type FederationSummary,
-  type HostActionRecord,
-  type JobWatchSnapshot,
-  type ProjectRecord,
-  type SessionRecord,
-  type TaskRecord,
-  type TaskStatus
-} from './api/client';
-import { createClientRequestId, loadOutbox, saveOutbox, type OutboxItem } from './utils/outbox';
-import { loadDrafts, saveDrafts } from './utils/drafts';
-import { encodeFiles, maxBytes } from './components/Attachments';
-import { useTaskEvents } from './useTaskEvents';
+import { bootstrapPairFromHash, DaemonApiClient } from './api/client';
 import { AppTopBar } from './components/AppTopBar';
 import { AppModals } from './components/AppModals';
 import { SessionChatStream } from './components/SessionChatStream';
@@ -29,37 +12,16 @@ import { SessionsHomeView } from './components/SessionsHomeView';
 import { type ThemePreference } from './components/SettingsSheet';
 import { TwoFactorGate } from './components/TwoFactorGate';
 import { PasskeyAuthGate } from './components/PasskeyAuthGate';
-import { extractEnrollInviteCodeFromHash } from './utils/webauthn';
 import { detectProvider, isCodex, formatErrorMessage } from './utils/formatError';
-import { nativeNotifyCompletion, nativeSetTheme, nativeSyncTasks } from './utils/nativeBridge';
-import { buildClientNotificationSummary } from './utils/notificationSummary';
-import {
-  buildDocumentTitle,
-  isValidSessionId,
-  normalizeWorkspacePath,
-  routeScrollKey,
-  type AppTab
-} from './utils/router';
-import {
-  ackNotificationOpen,
-  claimPendingNotificationOpen,
-  initPwaInstallCapture,
-  registerPwaServiceWorker,
-  updatePwaServiceWorker
-} from './utils/pwa';
-import { clearHomeSnapshot, loadHomeSnapshot, saveHomeSnapshot } from './utils/uiCache';
+import { nativeSetTheme } from './utils/nativeBridge';
+import { buildDocumentTitle, normalizeWorkspacePath, routeScrollKey, type AppTab } from './utils/router';
+import { saveHomeSnapshot } from './utils/uiCache';
 import { useModels } from './useModels';
 import { useToast } from './hooks/useToast';
 import { useVisualViewport } from './hooks/useVisualViewport';
 import { HOME_ROUTE, useAppRouter } from './hooks/useAppRouter';
-
-const STATUS_RANK: Record<TaskStatus, number> = {
-  queued: 0,
-  running: 1,
-  completed: 2,
-  failed: 2,
-  cancelled: 2
-};
+import { applyOptimisticReorder, useDaemonSync } from './hooks/useDaemonSync';
+import { useComposerActions } from './hooks/useComposerActions';
 
 interface AppProps {
   apiClient?: DaemonApiClient;
@@ -67,45 +29,10 @@ interface AppProps {
 
 const THEME_STORAGE_KEY = 'milo_theme_pref_v1';
 
-func applyOptimisticReorder(tasks: TaskRecord[], orderedIds: string[]): TaskRecord[] {
-  const queued = tasks
-    .filter((t) => t.status === 'queued')
-    .sort((a, b) => a.position - b.position);
-  const queuedSet = new Set(queued.map((t) => t.id));
-  const validOrdered: string[] = [];
-  const validSet = new Set<string>();
-  for (const id of orderedIds) {
-    if (queuedSet.has(id) && !validSet.has(id)) {
-      validOrdered.push(id);
-      validSet.add(id);
-    }
-  }
-  if (validOrdered.length < 2) return tasks;
-
-  const finalOrder = queued.map((t) => t.id);
-  const slots: int[] = [];
-  for (let i: int = 0; i < queued.length; i += 1) {
-    if (validSet.has(queued[i].id)) slots.push(i);
-  }
-  for (let k: int = 0; k < slots.length; k += 1) {
-    finalOrder[slots[k]] = validOrdered[k];
-  }
-  const posById = new Map<string, number>();
-  finalOrder.forEach((id, idx) => {
-    posById.set(id, idx + 1);
-  });
-  return tasks.map((t) => {
-    const nextPos = posById.get(t.id);
-    return nextPos !== undefined ? { ...t, position: nextPos } : t;
-  });
-}
-
 func resolveTheme(pref: ThemePreference): 'light' | 'dark' {
   if (pref === 'light') return 'light';
   if (pref === 'dark') return 'dark';
-  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
-    return 'light';
-  }
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) return 'light';
   return 'dark';
 }
 
@@ -123,725 +50,90 @@ export func App({ apiClient }: AppProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const followLatest = useRef(true);
-  const sendingRef = useRef(false);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hostActionsOpen, setHostActionsOpen] = useState(false);
   const [jobWatchesOpen, setJobWatchesOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
   const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionProjectId, setNewSessionProjectId] = useState<string | null>(null);
+  const [vaultModalOpen, setVaultModalOpen] = useState(false);
+  const [showJump, setShowJump] = useState(false);
 
   const closeAllOverlays = useCallback(() => {
     setSettingsOpen(false);
     setHostActionsOpen(false);
     setJobWatchesOpen(false);
     setUsageOpen(false);
+    setSearchOpen(false);
+    setDiffOpen(false);
     setQueueSheetOpen(false);
     setNewSessionOpen(false);
   }, []);
 
-  const {
-    routeState,
-    routeStateRef,
-    tab,
-    activeSessionId,
-    routeFilePath,
-    routePathMode,
-    scrollStoreRef,
-    isTransitioningRouteRef,
-    restoringScrollRef,
-    pendingRestoreRef,
-    restoreRafRef,
-    cancelPendingScrollRestore,
-    applyScrollTopSafe,
-    saveCurrentScroll,
-    navigate,
-    handleBackToSessions,
-    handleBackToSession,
-    handleBackToParentFolder,
-    handleExplorerNavigatePath,
-    handleExplorerContentReady
-  } = useAppRouter({
+  const router = useAppRouter({
     viewportRef,
     followLatestRef: followLatest,
     onCloseOverlays: closeAllOverlays
   });
+  const {
+    routeState, routeStateRef, tab, activeSessionId, routeFilePath, routePathMode,
+    scrollStoreRef, isTransitioningRouteRef, restoringScrollRef, pendingRestoreRef,
+    restoreRafRef, cancelPendingScrollRestore, applyScrollTopSafe, saveCurrentScroll,
+    navigate, handleBackToSessions, handleBackToSession, handleBackToParentFolder,
+    handleExplorerNavigatePath, handleExplorerContentReady
+  } = router;
 
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system';
   });
   const effectiveTheme = resolveTheme(themePref);
-
   const [liveSearch, setLiveSearch] = useState(() => localStorage.getItem('milo_live_search') === 'on');
   const selection = useModels(api);
   const { model, models, current, effort, efforts, changeEffort, reuse } = selection;
-  const [status, setStatus] = useState<DaemonStatusResponse | null>(null);
-  const [authRequired, setAuthRequired] = useState(false);
-  const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null);
-  const [initialInviteCode, setInitialInviteCode] = useState<string | null>(() => extractEnrollInviteCodeFromHash());
-  const [vaultModalOpen, setVaultModalOpen] = useState(false);
-  const initialSnapshot = useMemo(() => (apiClient ? null : loadHomeSnapshot()), [apiClient]);
-  const [projects, setProjects] = useState<ProjectRecord[]>(() => initialSnapshot?.projects ?? []);
-  const [sessions, setSessions] = useState<SessionRecord[]>(() => initialSnapshot?.sessions ?? []);
-  const [sessionsLoaded, setSessionsLoaded] = useState(false);
-  const [tasksLoaded, setTasksLoaded] = useState(false);
-  const [resolvingSessionId, setResolvingSessionId] = useState<string | null>(null);
 
-  const sessionsRef = useRef<SessionRecord[]>(sessions);
-  sessionsRef.current = sessions;
-  const sessionsLoadedRef = useRef<boolean>(sessionsLoaded);
-  sessionsLoadedRef.current = sessionsLoaded;
-  const lastNotificationOpenAtRef = useRef<number>(0.0);
-  const coldRetryTimerRef = useRef<number | null>(null);
-  const coldRetryAttemptRef = useRef<number>(0);
+  const onPermanentErrorRef = useRef<(sid: string, msg: string) => void>(() => {});
+  const sync = useDaemonSync({
+    api,
+    hasInjectedClient: Boolean(apiClient),
+    activeSessionId,
+    routeStateRef,
+    followLatestRef: followLatest,
+    closeAllOverlays,
+    navigate,
+    showToast,
+    onPermanentOutboxError: (sid, msg) => onPermanentErrorRef.current(sid, msg)
+  });
+  const {
+    status, setStatus, authRequired, setAuthRequired, authSession,
+    initialInviteCode, setInitialInviteCode, projects, setProjects, sessions, setSessions,
+    sessionsRef, sessionsLoaded, setSessionsLoaded, tasks, setTasks, tasksLoaded,
+    sessionTasks, events, outbox, updateOutbox, flushOutbox, hostActions, setHostActions,
+    jobWatches, setJobWatches, pendingApprovals, setPendingApprovals, federation, connected,
+    resolvingSessionId, queueRevision, globalPendingCount, clearCachedSessionState, refreshAll
+  } = sync;
 
-  const [tasks, setTasks] = useState<TaskRecord[]>([]);
-  const [outbox, setOutbox] = useState<OutboxItem[]>(() => loadOutbox());
-  const outboxRef = useRef<OutboxItem[]>(outbox);
-  const flushingOutboxRef = useRef(false);
-  const [hostActions, setHostActions] = useState<HostActionRecord[]>([]);
-  const [jobWatches, setJobWatches] = useState<JobWatchSnapshot[]>([]);
-  const [federation, setFederation] = useState<FederationSummary | null>(null);
-  const [connected, setConnected] = useState<boolean | null>(null);
-  const lastStreamAt = useRef(0.0);
-  const queueRevision = useRef(0);
-  const sessionTasks = useMemo(
-    () => (activeSessionId ? tasks.filter((t) => t.sessionId === activeSessionId) : []),
-    [tasks, activeSessionId]
-  );
-  const { events, receive, reconcile } = useTaskEvents(api, sessionTasks);
-
-  const [drafts, setDrafts] = useState<Record<string, string>>(() => loadDrafts());
-  const composerText = activeSessionId ? drafts[activeSessionId] ?? '' : '';
-  const setComposerText = useCallback((text: string) => {
-    const sid = routeStateRef.current.route.sessionId;
-    if (!sid) return;
-    setDrafts((prev) => {
-      const next = { ...prev };
-      if (text) {
-        next[sid] = text;
-      } else {
-        delete next[sid];
-      }
-      saveDrafts(next);
-      return next;
-    });
-  }, [routeStateRef]);
-
-  const [fileDrafts, setFileDrafts] = useState<Record<string, File[]>>({});
-  const files = activeSessionId ? fileDrafts[activeSessionId] ?? [] : [];
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<{ session: string; message: string } | null>(null);
-  const updateFiles = useCallback((next: File[]) => {
-    const sid = routeStateRef.current.route.sessionId;
-    if (!sid) return;
-    if (next.length > 6 || next.some((f) => !f.size) || next.reduce((n, f) => n + f.size, 0.0) > float(maxBytes)) {
-      setSendError({ session: sid, message: 'Choose up to 6 non-empty files, 10 MB total.' });
-      return;
-    }
-    setSendError(null);
-    setFileDrafts((prev) => ({ ...prev, [sid]: next }));
-  }, [routeStateRef]);
-
-  const [stopping, setStopping] = useState(false);
-  const [steerTarget, setSteerTarget] = useState<string | null>(null);
-  const [effortTrayOpen, setEffortTrayOpen] = useState(false);
-  const [showJump, setShowJump] = useState(false);
-
-  const updateOutbox = useCallback((updater: (prev: OutboxItem[]) => OutboxItem[]) => {
-    setOutbox((prev) => {
-      const next = updater(prev);
-      outboxRef.current = next;
-      saveOutbox(next);
-      return next;
-    });
-  }, []);
-
-  const flushOutbox = useCallback(async () => {
-    if (flushingOutboxRef.current || outboxRef.current.length === 0) return;
-    flushingOutboxRef.current = true;
-    try {
-      while (outboxRef.current.length > 0) {
-        const item = outboxRef.current[0];
-        try {
-          if (item.kind === 'steer' && item.taskId) {
-            await api.steerTask(item.taskId, item.prompt, item.id);
-            updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
-            showToast('Steering synced');
-          } else {
-            const res = await api.enqueueTask(
-              item.prompt,
-              item.model,
-              item.thinkingBudget,
-              item.sessionId,
-              item.effort,
-              undefined,
-              item.liveSearch,
-              item.id
-            );
-            updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
-            queueRevision.current++;
-            setTasks((prev) => {
-              const existing = prev.find((t) => t.id === res.task.id);
-              if (existing && STATUS_RANK[existing.status] > STATUS_RANK[res.task.status]) {
-                return prev;
-              }
-              return [res.task, ...prev.filter((t) => t.id !== res.task.id)];
-            });
-            showToast('Queued request synced');
-          }
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : 'Network error';
-          if (isRetryableClientError(err)) {
-            updateOutbox((prev) =>
-              prev.map((x) => (x.id === item.id ? { ...x, attempts: x.attempts + 1, lastError: reason } : x))
-            );
-            break;
-          }
-          const e = err as { statusCode?: number; status?: number };
-          if ((e?.statusCode ?? e?.status) === 401) {
-            # Preserve outbox until the user re-authenticates
-            break;
-          }
-          # Non-retryable permanent 4xx validation error: drop from outbox and surface error
-          updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
-          setSendError({ session: item.sessionId, message: formatErrorMessage(reason).summary });
-        }
-      }
-    } finally {
-      flushingOutboxRef.current = false;
-    }
-  }, [api, showToast, updateOutbox]);
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', effectiveTheme);
-    nativeSetTheme(effectiveTheme);
-  }, [effectiveTheme]);
-
-  const changeTheme = (pref: ThemePreference) => {
-    setThemePref(pref);
-    localStorage.setItem(THEME_STORAGE_KEY, pref);
-  };
-
-  const changeModel = (next: string) => {
-    selection.select(next);
-    setEffortTrayOpen(false);
-    setSendError(null);
-  };
-
-  const toggleQuickTheme = useCallback(() => {
-    changeTheme(effectiveTheme === 'dark' ? 'light' : 'dark');
-  }, [effectiveTheme]);
-
-  const applyProjectsAndSessions = (nextProjects: ProjectRecord[], nextSessions: SessionRecord[]) => {
-    setProjects(nextProjects);
-    setSessions(nextSessions);
-    setSessionsLoaded(true);
-    coldRetryAttemptRef.current = 0;
-    if (coldRetryTimerRef.current !== null) {
-      window.clearTimeout(coldRetryTimerRef.current);
-      coldRetryTimerRef.current = null;
-    }
-    if (!apiClient) {
-      saveHomeSnapshot(nextProjects, nextSessions);
-    }
-  };
-
-  const clearCachedSessionState = useCallback(() => {
-    clearHomeSnapshot();
-    setProjects([]);
-    setSessions([]);
-    setTasks([]);
-    setSessionsLoaded(false);
-    setTasksLoaded(false);
-  }, []);
-
-  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
-
-  const scheduleColdRetry = () => {
-    if (coldRetryTimerRef.current !== null || sessionsLoadedRef.current) return;
-    if (coldRetryAttemptRef.current >= 4) return;
-    const delays = [800, 1800, 3500, 6000];
-    const delay = delays[Math.min(coldRetryAttemptRef.current, delays.length - 1)];
-    coldRetryAttemptRef.current += 1;
-    coldRetryTimerRef.current = window.setTimeout(() => {
-      coldRetryTimerRef.current = null;
-      if (!sessionsLoadedRef.current) {
-        void refreshAllRef.current();
-      }
-    }, delay);
-  };
-
-  const refreshAll = async () => {
-    const revision = queueRevision.current;
-    const statusPromise = api.getStatus();
-    const sessionsPromise = api.listSessions();
-    const queuePromise = api.listQueue();
-    const hostActionsPromise =
-      typeof api.listHostActions === 'function' ? api.listHostActions('all') : Promise.resolve(null);
-    const jobWatchesPromise =
-      typeof api.listJobWatches === 'function' ? api.listJobWatches('all') : Promise.resolve(null);
-
-    void sessionsPromise.catch(() => {});
-    void queuePromise.catch(() => {});
-    void hostActionsPromise.catch(() => {});
-    void jobWatchesPromise.catch(() => {});
-
-    let st: DaemonStatusResponse;
-    try {
-      st = await statusPromise;
-    } catch (err) {
-      const e = err as { statusCode?: number; status?: number; twoFactorRequired?: boolean };
-      const code = e?.statusCode ?? e?.status;
-      if (code === 401 && !e?.twoFactorRequired) {
-        try {
-          const sess = await api.getAuthSession();
-          setAuthSession(sess);
-          if (!sess.authenticated) {
-            clearCachedSessionState();
-            setAuthRequired(true);
-            setResolvingSessionId(null);
-            return;
-          }
-        } catch {
-          clearCachedSessionState();
-          setAuthRequired(true);
-          setResolvingSessionId(null);
-          return;
-        }
-      }
-      try {
-        const sesRes = await sessionsPromise;
-        applyProjectsAndSessions(sesRes.projects, sesRes.sessions);
-        setResolvingSessionId(null);
-      } catch {
-        scheduleColdRetry();
-      }
-      return;
-    }
-
-    setAuthRequired(false);
-    setStatus(st);
-    if (st.federation) setFederation(st.federation);
-    if (st.twoFactor?.enabled && !st.twoFactor.verified) {
-      clearCachedSessionState();
-      setResolvingSessionId(null);
-      return;
-    }
-
-    const applySessions = sessionsPromise
-      .then((sesRes) => {
-        applyProjectsAndSessions(sesRes.projects, sesRes.sessions);
-        setResolvingSessionId(null);
-      })
-      .catch(() => {
-        scheduleColdRetry();
-      });
-
-    const applyQueue = queuePromise
-      .then((q) => {
-        if (q.federation) setFederation(q.federation);
-        if (queueRevision.current === revision) setTasks(q.tasks);
-        setTasksLoaded(true);
-        reconcile();
-      })
-      .catch(() => {});
-
-    const applyHostActions = hostActionsPromise
-      .then((ha) => {
-        if (ha) setHostActions(ha.actions);
-      })
-      .catch(() => {});
-
-    const applyJobWatches = jobWatchesPromise
-      .then((jw) => {
-        if (jw) setJobWatches(jw.watches);
-      })
-      .catch(() => {});
-
-    await Promise.allSettled([applySessions, applyQueue, applyHostActions, applyJobWatches]);
-  };
-  refreshAllRef.current = refreshAll;
-
-  useEffect(() => {
-    if (typeof api.setUnauthorizedHandler !== 'function') return;
-    api.setUnauthorizedHandler(({ path: reqPath, twoFactorRequired }) => {
-      if (reqPath.startsWith('/api/auth/') || reqPath === '/api/status') return;
-      if (!twoFactorRequired) {
-        setAuthRequired(true);
-        showToast('Session expired · Sign in to continue');
-      }
-    });
-    return () => {
-      api.setUnauthorizedHandler(undefined);
-    };
-  }, [api, showToast]);
-
-  useEffect(() => {
-    initPwaInstallCapture();
-    void registerPwaServiceWorker();
-    void refreshAll();
-    const unsub = api.subscribeEvents({
-      onConnectionChange: setConnected,
-      onSnapshot: (snap) => {
-        lastStreamAt.current = Date.now();
-        queueRevision.current++;
-        if (snap.projects && snap.sessions) {
-          applyProjectsAndSessions(snap.projects, snap.sessions);
-          setResolvingSessionId(null);
-        } else {
-          if (snap.projects) setProjects(snap.projects);
-          if (snap.sessions) {
-            setSessions(snap.sessions);
-            setSessionsLoaded(true);
-            setResolvingSessionId(null);
-          }
-        }
-        if (snap.hostActions) setHostActions(snap.hostActions);
-        if (snap.jobWatches) setJobWatches(snap.jobWatches);
-        if (snap.federation) setFederation(snap.federation);
-        setTasks(snap.tasks);
-        setTasksLoaded(true);
-        setStatus((prev) => (prev ? {
-          ...prev,
-          vault: snap.vault ?? prev.vault,
-          concurrency: snap.concurrency ?? prev.concurrency,
-          interSession: snap.interSession ?? prev.interSession,
-          federation: snap.federation ?? prev.federation,
-          activeTaskId: snap.activeTaskId,
-          activeTaskIds: snap.activeTaskIds
-        } : prev));
-        reconcile();
-      },
-      onSessionsUpdated: ({ projects: nextProjects, sessions: nextSessions }) => {
-        applyProjectsAndSessions(nextProjects, nextSessions);
-        setResolvingSessionId(null);
-      },
-      onFederationUpdated: ({ federation: nextFederation }) => {
-        setFederation(nextFederation);
-        setStatus((prev) => (prev ? { ...prev, federation: nextFederation } : prev));
-      },
-      onHostActionsUpdated: ({ actions: nextActions }) => {
-        setHostActions(nextActions);
-      },
-      onJobWatchesUpdated: ({ watches: nextWatches }) => {
-        setJobWatches(nextWatches);
-      },
-      onSettingsUpdated: ({ concurrency: nextConcurrency, interSession: nextInterSession }) => {
-        if (nextConcurrency || nextInterSession) {
-          setStatus((prev) => (prev ? {
-            ...prev,
-            concurrency: nextConcurrency ?? prev.concurrency,
-            interSession: nextInterSession ?? prev.interSession
-          } : prev));
-        }
-      },
-      onQueueUpdated: ({ tasks: nextTasks }) => {
-        queueRevision.current++;
-        lastStreamAt.current = Date.now();
-        setTasks(nextTasks);
-        setTasksLoaded(true);
-      },
-      onVaultStatus: (vault) => {
-        setStatus((prev) => (prev ? { ...prev, vault } : prev));
-      },
-      onTaskEvent: (packet) => {
-        lastStreamAt.current = Date.now();
-        receive(packet);
-        const { taskId, event } = packet;
-        if (event.type !== 'status' || typeof event.payload.status !== 'string') return;
-        const nextStatus = event.payload.status as TaskStatus;
-        const reason = typeof event.payload.reason === 'string' ? event.payload.reason : '';
-        const allowRequeue = nextStatus === 'queued' && (reason === 'retry_scheduled' || reason === 'paused_for_restart');
-        queueRevision.current++;
-        setTasks((prev) => prev.map((task) => {
-          if (task.id !== taskId) return task;
-          if (!allowRequeue && STATUS_RANK[task.status] >= STATUS_RANK[nextStatus]) return task;
-          const incomingPreview =
-            event.payload.notificationPreview && typeof event.payload.notificationPreview === 'object'
-              ? (event.payload.notificationPreview as TaskRecord['notificationPreview'])
-              : task.notificationPreview;
-          return {
-            ...task,
-            status: nextStatus,
-            startedAt: nextStatus === 'running' ? task.startedAt ?? event.createdAt : (allowRequeue ? null : task.startedAt),
-            completedAt: STATUS_RANK[nextStatus] === 2 ? event.createdAt : null,
-            retryCount: typeof event.payload.retryCount === 'number' ? event.payload.retryCount : task.retryCount,
-            maxRetries: typeof event.payload.maxRetries === 'number' ? event.payload.maxRetries : task.maxRetries,
-            nextRetryAt: nextStatus === 'queued' && typeof event.payload.nextRetryAt === 'string'
-              ? event.payload.nextRetryAt
-              : (nextStatus === 'running' || STATUS_RANK[nextStatus] === 2 ? null : task.nextRetryAt),
-            lastError: reason === 'retry_scheduled' && typeof event.payload.error === 'string'
-              ? event.payload.error
-              : (nextStatus === 'completed' ? null : task.lastError),
-            error: nextStatus === 'failed' && typeof event.payload.error === 'string'
-              ? event.payload.error
-              : (allowRequeue ? null : task.error),
-            notificationPreview: incomingPreview
-          };
-        }));
-      }
-    });
-
-    const openSessionById = (sessionId: unknown) => {
-      if (typeof sessionId !== 'string' || !isValidSessionId(sessionId)) return;
-      lastNotificationOpenAtRef.current = Date.now();
-      closeAllOverlays();
-      followLatest.current = true;
-      const known = sessionsRef.current.some((s) => s.id === sessionId);
-      if (!known) {
-        setResolvingSessionId(sessionId);
-      }
-      navigate({ tab: 'sessions', sessionId, filePath: null });
-      void refreshAll();
-    };
-    const claimPendingOpen = async () => {
-      const pendingSid = await claimPendingNotificationOpen();
-      if (!pendingSid) return;
-      const cur = routeStateRef.current.route;
-      if (cur.tab === 'sessions' && cur.sessionId === pendingSid) return;
-      openSessionById(pendingSid);
-    };
-    const openNotification = (event: MessageEvent) => {
-      if (event.data?.type !== 'milo-open') return;
-      ackNotificationOpen(
-        typeof event.data.nonce === 'string' ? event.data.nonce : null,
-        event.source
-      );
-      openSessionById(event.data.sessionId);
-    };
-    const openNativeNotification = (event: Event) => {
-      const detail = Reflect.get(event, 'detail') as { sessionId?: string } | undefined;
-      try {
-        Reflect.deleteProperty(window, '__miloPendingOpenSessionId');
-      } catch {
-        # ignore
-      }
-      openSessionById(detail?.sessionId);
-    };
-    navigator.serviceWorker?.addEventListener('message', openNotification);
-    window.addEventListener('milo-open', openNativeNotification);
-    void claimPendingOpen();
-
-    const lastBundleCheckAt = { current: Date.now() };
-    const checkForNewFrontendBundle = async () => {
-      const now = Date.now();
-      if (now - lastNotificationOpenAtRef.current < 4_000.0) return;
-      if (now - lastBundleCheckAt.current < 60_000.0) return;
-      lastBundleCheckAt.current = now;
-      try {
-        const currentScript = document.querySelector('script[type="module"][src*="/assets/index-"]');
-        const currentSrc = currentScript?.getAttribute('src') ?? '';
-        if (!currentSrc) return;
-        const resp = await fetch('/', { cache: 'no-store', credentials: 'same-origin' });
-        if (!resp.ok) return;
-        const html = await resp.text();
-        const match = /src="(\/assets\/index-[^"]+\.js)"/.exec(html);
-        if (match && match[1] !== currentSrc) {
-          const activeEl = document.activeElement;
-          const tag = activeEl?.tagName ?? '';
-          const isEditing = tag === 'TEXTAREA' || tag === 'INPUT';
-          if (!isEditing && Date.now() - lastNotificationOpenAtRef.current >= 4_000.0) {
-            window.location.reload();
-          }
-        }
-      } catch {
-        # ignore transient offline check
-      }
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void claimPendingOpen();
-        void refreshAll();
-        void flushOutbox();
-        void updatePwaServiceWorker();
-        void checkForNewFrontendBundle();
-      }
-    };
-    const handleFocus = () => {
-      void claimPendingOpen();
-      void refreshAll();
-      void flushOutbox();
-      void checkForNewFrontendBundle();
-    };
-    const handleOnline = () => {
-      void refreshAll();
-      void flushOutbox();
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('focus', handleFocus);
-    window.addEventListener('online', handleOnline);
-
-    return () => {
-      if (coldRetryTimerRef.current !== null) {
-        window.clearTimeout(coldRetryTimerRef.current);
-        coldRetryTimerRef.current = null;
-      }
-      navigator.serviceWorker?.removeEventListener('message', openNotification);
-      window.removeEventListener('milo-open', openNativeNotification);
-      unsub();
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('online', handleOnline);
-    };
-    # eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api]);
-
-  const prevConnectedRef = useRef<boolean | null>(null);
-  useEffect(() => {
-    const wasConnected = prevConnectedRef.current;
-    prevConnectedRef.current = connected;
-    if (connected === true && wasConnected !== true && outboxRef.current.length > 0) {
-      void flushOutbox();
-    }
-  }, [connected, flushOutbox]);
-
-  useEffect(() => {
-    if (outbox.length === 0) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        void flushOutbox();
-      }
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [outbox.length, flushOutbox]);
-
-  const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) ?? null,
-    [sessions, activeSessionId]
-  );
-
+  const activeSession = useMemo(() => sessions.find((s) => s.id === activeSessionId) ?? null, [sessions, activeSessionId]);
   const parentSession = useMemo(
     () => (activeSession?.parentSessionId ? sessions.find((s) => s.id === activeSession.parentSessionId) ?? null : null),
     [sessions, activeSession]
   );
-
   const childBranches = useMemo(
     () => (activeSession ? sessions.filter((s) => s.parentSessionId === activeSession.id) : []),
     [sessions, activeSession]
   );
-
-  useEffect(() => {
-    document.title = buildDocumentTitle(routeState.route, activeSession?.title ?? null);
-  }, [routeState.route, activeSession?.title]);
-
   const activeTask = sessionTasks.find((t) => t.status === 'running') ?? null;
   const queued = sessionTasks.filter((t) => t.status === 'queued').sort((a, b) => a.position - b.position);
-  const queuedCount = queued.length;
-  const pendingTotal = (activeTask ? 1 : 0) + queuedCount;
-  const globalPendingCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length;
+  const pendingTotal = (activeTask ? 1 : 0) + queued.length;
 
-  const prevTaskStatuses = useRef<Map<string, TaskStatus>>(new Map());
-  useEffect(() => {
-    const prev = prevTaskStatuses.current;
-    const terminalIds: string[] = [];
-    for (const task of tasks) {
-      const prior = prev.get(task.id);
-      if ((task.status === 'completed' || task.status === 'failed') && (prior === 'queued' || prior === 'running')) {
-        const taskSession = task.sessionId ? sessions.find((s) => s.id === task.sessionId) ?? null : null;
-        const summary = buildClientNotificationSummary(task, events[task.id] ?? [], taskSession);
-        nativeNotifyCompletion({
-          taskId: task.id,
-          sessionId: task.sessionId,
-          status: task.status,
-          title: summary.title,
-          subtitle: summary.subtitle,
-          body: summary.body,
-          mediaPath: summary.mediaPath,
-          mediaKind: summary.mediaKind
-        });
-      }
-      if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
-        terminalIds.push(task.id);
-      }
-      prev.set(task.id, task.status);
-    }
-    nativeSyncTasks({
-      pendingCount: globalPendingCount,
-      terminalIds,
-      activeSessionId
-    });
-  }, [tasks, globalPendingCount, activeSessionId]);
-
-  const steerMode = activeTask?.id === steerTarget;
-  useEffect(() => {
-    if (steerTarget && !steerMode) {
-      setSteerTarget(null);
-      if (composerText) showToast('Task ended. Your draft is now a new request.');
-    }
-  }, [steerMode, steerTarget, composerText, showToast]);
-
-  useEffect(() => {
-    if (!globalPendingCount) return;
-    let stopped = false;
-    let busy = false;
-    const poll = async () => {
-      if (busy || document.hidden || (connected && Date.now() - lastStreamAt.current < 12000.0)) return;
-      busy = true;
-      const revision = queueRevision.current;
-      try {
-        const q = await api.listQueue();
-        if (stopped || queueRevision.current !== revision) return;
-        setTasks(q.tasks);
-        reconcile();
-        lastStreamAt.current = Date.now();
-      } catch {
-        # Try again on the next interval or when the page regains focus.
-      } finally { busy = false; }
-    };
-    const interval = window.setInterval(poll, 3000);
-    return () => { stopped = true; window.clearInterval(interval); };
-  }, [api, globalPendingCount, connected, reconcile]);
-
-  const orderedTurns = useMemo(() => {
-    const history = sessionTasks
-      .filter((task) => task.status !== 'running' && (!activeTask || task.status !== 'queued'))
-      .sort((a, b) => (a.startedAt ?? a.createdAt).localeCompare(b.startedAt ?? b.createdAt));
-    return activeTask ? [...history, activeTask] : history;
-  }, [sessionTasks, activeTask]);
-
-  const handleOpenFile = useCallback((filePath: string) => {
-    const norm = normalizeWorkspacePath(filePath);
-    if (!norm) return;
-    navigate(
-      {
-        tab: 'files',
-        sessionId: routeStateRef.current.route.sessionId,
-        filePath: norm
-      },
-      { pathMode: 'file' }
-    );
-  }, [navigate, routeStateRef]);
-
-  const openNewSessionSheet = useCallback((projectId?: string) => {
-    setNewSessionProjectId(projectId ?? null);
-    setNewSessionOpen(true);
-  }, []);
-
-  const handleQuickGeneralSession = async () => {
-    const res = await api.createSession(null);
-    setSessions((prev) => [res.session, ...prev.filter((s) => s.id !== res.session.id)]);
-    setSessionsLoaded(true);
-    navigate({ tab: 'sessions', sessionId: res.session.id, filePath: null });
-  };
-
-  const twoFactorBlocked = Boolean(status?.twoFactor?.enabled && !status.twoFactor.verified);
-
-  const inSessionView = tab === 'sessions' && activeSession !== null;
-  const inSessionFilesView = tab === 'files' && activeSessionId !== null;
-  const inStandaloneSubdirFiles = tab === 'files' && activeSessionId === null && routeFilePath !== null;
-  const missingSessionRoute = tab === 'sessions' && activeSessionId !== null && activeSession === null;
   const activeProviders = status?.providers ?? selection.providers;
   const activeModelProvider = current?.provider ?? detectProvider(model);
   const activeProviderInfo = activeProviders?.find((p) => p.id === activeModelProvider);
-  const providerUnavailable =
-    activeProviderInfo !== undefined
-      ? !activeProviderInfo.available
-      : isCodex(model) && !status?.vault.codexConfigured;
-  const modelUnavailable = !steerMode && (!current || providerUnavailable);
+  const providerUnavailable = activeProviderInfo !== undefined ? !activeProviderInfo.available : isCodex(model) && !status?.vault.codexConfigured;
 
   const jumpToLatest = useCallback(() => {
     followLatest.current = true;
@@ -850,156 +142,71 @@ export func App({ apiClient }: AppProps) {
     if (el) applyScrollTopSafe(el.scrollHeight);
   }, [applyScrollTopSafe]);
 
+  const composer = useComposerActions({
+    api, activeSession, activeSessionId, activeTask, model, effort, liveSearch,
+    modelUnavailable: !current || providerUnavailable,
+    routeStateRef, followLatestRef: followLatest, queueRevision, inputRef,
+    setSessions, setTasks, setPendingApprovals, updateOutbox, reuse,
+    navigate, jumpToLatest, refreshAll, showToast
+  });
+  const {
+    composerText, setComposerText, files, updateFiles, sending, stopping,
+    steerTarget, setSteerTarget, steerMode, effortTrayOpen, setEffortTrayOpen,
+    sendError, setSendError, handleSubmitComposer, handleBranchComposer,
+    handleForkFromTask, handleReplayTask, retryTask, handleRetryNow, stopTask,
+    reusePrompt, handleResolveApproval
+  } = composer;
+  onPermanentErrorRef.current = (sid, msg) => setSendError({ session: sid, message: msg });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', effectiveTheme);
+    nativeSetTheme(effectiveTheme);
+  }, [effectiveTheme]);
+
+  useEffect(() => {
+    document.title = buildDocumentTitle(routeState.route, activeSession?.title ?? null);
+  }, [routeState.route, activeSession?.title]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (steerTarget && !steerMode) {
+      setSteerTarget(null);
+      if (composerText) showToast('Task ended. Your draft is now a new request.');
+    }
+  }, [steerMode, steerTarget, composerText, showToast, setSteerTarget]);
+
+  const orderedTurns = useMemo(() => {
+    const history = sessionTasks
+      .filter((task) => task.status !== 'running' && (!activeTask || task.status !== 'queued'))
+      .sort((a, b) => (a.startedAt ?? a.createdAt).localeCompare(b.startedAt ?? b.createdAt));
+    return activeTask ? [...history, activeTask] : history;
+  }, [sessionTasks, activeTask]);
+
   const sessionOutbox = useMemo(
     () => (activeSessionId ? outbox.filter((item) => item.sessionId === activeSessionId) : []),
     [outbox, activeSessionId]
   );
+  const sessionApprovals = useMemo(
+    () => (activeSessionId ? pendingApprovals.filter((a) => !a.sessionId || a.sessionId === activeSessionId) : []),
+    [pendingApprovals, activeSessionId]
+  );
 
-  const handleSubmitComposer = async (forceSteer = false) => {
-    const useSteer = Boolean((forceSteer || steerMode) && activeTask);
-    if (useSteer && files.length > 0) {
-      if (activeSession) {
-        setSendError({
-          session: activeSession.id,
-          message: 'Steering supports text only. Remove attachments or press Alt+Enter to branch with attachments.'
-        });
-      }
-      return;
-    }
-    const text = composerText.trim() || (!useSteer && files.length ? 'Please review the attached files.' : '');
-    if (!text || !activeSession || sendingRef.current || (!useSteer && modelUnavailable)) return;
-    sendingRef.current = true;
-    setSending(true);
-    setSendError(null);
-    const clientRequestId = createClientRequestId();
-    const hasFiles = files.length > 0;
-    try {
-      if (useSteer && activeTask) {
-        await api.steerTask(activeTask.id, text, clientRequestId);
-        showToast('Steering sent');
-        setSteerTarget(null);
-      } else {
-        const res = await api.enqueueTask(
-          text,
-          model,
-          undefined,
-          activeSession.id,
-          effort,
-          hasFiles ? await encodeFiles(files) : undefined,
-          liveSearch,
-          clientRequestId
-        );
-        if (hasFiles) updateFiles([]);
-        queueRevision.current++;
-        setTasks((prev) => {
-          const existing = prev.find((t) => t.id === res.task.id);
-          if (existing && STATUS_RANK[existing.status] > STATUS_RANK[res.task.status]) {
-            return prev;
-          }
-          return [res.task, ...prev.filter((t) => t.id !== res.task.id)];
-        });
-        setEffortTrayOpen(false);
-      }
-      setComposerText('');
-      if (!activeTask || useSteer) jumpToLatest();
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : 'Request failed';
-      if (!hasFiles && isRetryableClientError(err)) {
-        const pendingItem: OutboxItem = {
-          id: clientRequestId,
-          kind: useSteer && activeTask ? 'steer' : 'enqueue',
-          sessionId: activeSession.id,
-          taskId: useSteer && activeTask ? activeTask.id : undefined,
-          prompt: text,
-          model,
-          effort,
-          liveSearch,
-          createdAt: new Date().toISOString(),
-          attempts: 1,
-          lastError: reason
-        };
-        updateOutbox((prev) => [...prev, pendingItem]);
-        setComposerText('');
-        if (steerMode) setSteerTarget(null);
-        setEffortTrayOpen(false);
-        showToast('Offline · Queued locally, will sync automatically');
-      } else {
-        setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
-      }
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
-  };
-
-  const handleBranchComposer = async () => {
-    if (!activeSession || sendingRef.current) return;
-    const rawText = composerText.trim();
-    const hasFiles = files.length > 0;
-    const prompt = rawText || (hasFiles ? 'Please review the attached files.' : '');
-    if (prompt && modelUnavailable) return;
-
-    const sourceSessionId = activeSession.id;
-    sendingRef.current = true;
-    setSending(true);
-    setSendError(null);
-    try {
-      const encodedFiles = hasFiles ? await encodeFiles(files) : undefined;
-      const res = await api.branchSession(
-        sourceSessionId,
-        prompt
-          ? {
-              prompt,
-              model,
-              effort,
-              liveSearch,
-              attachments: encodedFiles
-            }
-          : {}
-      );
-      setSessions((prev) => {
-        const updatedParent = prev.map((s) =>
-          s.id === sourceSessionId ? { ...s, branchCount: (s.branchCount ?? 0) + 1 } : s
-        );
-        return [res.session, ...updatedParent.filter((s) => s.id !== res.session.id)];
-      });
-      if (res.task) {
-        queueRevision.current++;
-        const newTask = res.task;
-        setTasks((prev) => {
-          const existing = prev.find((t) => t.id === newTask.id);
-          if (existing && STATUS_RANK[existing.status] > STATUS_RANK[newTask.status]) {
-            return prev;
-          }
-          return [newTask, ...prev.filter((t) => t.id !== newTask.id)];
-        });
-      }
-      if (hasFiles) updateFiles([]);
-      setComposerText('');
-      setSteerTarget(null);
-      setEffortTrayOpen(false);
-      followLatest.current = true;
-      navigate({ tab: 'sessions', sessionId: res.session.id, filePath: null });
-      pulse('step');
-      showToast(res.task ? 'Branched session started' : 'Branched session created');
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : 'Branch failed';
-      setSendError({ session: sourceSessionId, message: formatErrorMessage(reason).summary });
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
-  };
-
-  const handleRetryNow = useCallback(async (taskId: string) => {
-    try {
-      await api.retryTaskNow(taskId);
-      showToast('Retrying immediately');
-      void refreshAll();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not trigger immediate retry');
-    }
-  }, [api, showToast]);
+  const inSessionView = tab === 'sessions' && activeSession !== null;
+  const inSessionFilesView = tab === 'files' && activeSessionId !== null;
+  const inStandaloneSubdirFiles = tab === 'files' && activeSessionId === null && routeFilePath !== null;
+  const missingSessionRoute = tab === 'sessions' && activeSessionId !== null && activeSession === null;
+  const twoFactorBlocked = Boolean(status?.twoFactor?.enabled && !status.twoFactor.verified);
+  const modelUnavailable = !steerMode && (!current || providerUnavailable);
 
   useLayoutEffect(() => {
     setEffortTrayOpen(false);
@@ -1017,18 +224,11 @@ export func App({ apiClient }: AppProps) {
           applyScrollTopSafe(saved.scrollTop);
           const el = viewportRef.current;
           setShowJump(Boolean(el && el.scrollHeight - el.clientHeight - saved.scrollTop >= 56.0));
-          pendingRestoreRef.current = {
-            targetTop: saved.scrollTop,
-            routeKey: key,
-            followLatest: false,
-            expiresAt: Date.now() + 800
-          };
+          pendingRestoreRef.current = { targetTop: saved.scrollTop, routeKey: key, followLatest: false, expiresAt: Date.now() + 800 };
           restoreRafRef.current = window.requestAnimationFrame(() => {
             restoreRafRef.current = null;
             const p = pendingRestoreRef.current;
-            if (p && p.routeKey === routeScrollKey(routeStateRef.current.route)) {
-              applyScrollTopSafe(p.targetTop);
-            }
+            if (p && p.routeKey === routeScrollKey(routeStateRef.current.route)) applyScrollTopSafe(p.targetTop);
           });
         } else {
           jumpToLatest();
@@ -1037,17 +237,11 @@ export func App({ apiClient }: AppProps) {
         const targetTop = saved ? saved.scrollTop : 0;
         applyScrollTopSafe(targetTop);
         if (targetTop > 0) {
-          pendingRestoreRef.current = {
-            targetTop,
-            routeKey: key,
-            expiresAt: Date.now() + 800
-          };
+          pendingRestoreRef.current = { targetTop, routeKey: key, expiresAt: Date.now() + 800 };
           restoreRafRef.current = window.requestAnimationFrame(() => {
             restoreRafRef.current = null;
             const p = pendingRestoreRef.current;
-            if (p && p.routeKey === routeScrollKey(routeStateRef.current.route)) {
-              applyScrollTopSafe(p.targetTop);
-            }
+            if (p && p.routeKey === routeScrollKey(routeStateRef.current.route)) applyScrollTopSafe(p.targetTop);
           });
         }
       }
@@ -1056,7 +250,6 @@ export func App({ apiClient }: AppProps) {
     } else if (cur.navAction === 'push') {
       applyScrollTopSafe(0);
     }
-
     isTransitioningRouteRef.current = false;
     # eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeState.navSeq, inSessionView]);
@@ -1072,13 +265,30 @@ export func App({ apiClient }: AppProps) {
     if (inSessionView && followLatest.current) jumpToLatest();
   }, [orderedTurns, events, inSessionView, effortTrayOpen, composerText, files.length, sendError, jumpToLatest]);
 
+  const changeTheme = (pref: ThemePreference) => { setThemePref(pref); localStorage.setItem(THEME_STORAGE_KEY, pref); };
+  const changeModel = (next: string) => { selection.select(next); setEffortTrayOpen(false); setSendError(null); };
+  const toggleQuickTheme = useCallback(() => changeTheme(effectiveTheme === 'dark' ? 'light' : 'dark'), [effectiveTheme]);
+  const openNewSessionSheet = useCallback((projectId?: string) => { setNewSessionProjectId(projectId ?? null); setNewSessionOpen(true); }, []);
+  const handleJumpToSession = useCallback((sessionId: string) => navigate({ tab: 'sessions', sessionId, filePath: null }), [navigate]);
+  const handleOpenSessionFiles = useCallback((sessionId: string) => navigate({ tab: 'files', sessionId, filePath: null }, { pathMode: 'directory' }), [navigate]);
+  const handleApplyStarter = useCallback((prompt: string) => { setComposerText(prompt); inputRef.current?.focus(); }, [setComposerText]);
+  const handleOpenFile = useCallback((filePath: string) => {
+    const norm = normalizeWorkspacePath(filePath);
+    if (norm) navigate({ tab: 'files', sessionId: routeStateRef.current.route.sessionId, filePath: norm }, { pathMode: 'file' });
+  }, [navigate, routeStateRef]);
+
+  const handleQuickGeneralSession = async () => {
+    const res = await api.createSession(null);
+    setSessions((prev) => [res.session, ...prev.filter((s) => s.id !== res.session.id)]);
+    setSessionsLoaded(true);
+    navigate({ tab: 'sessions', sessionId: res.session.id, filePath: null });
+  };
+
   const handleViewportScroll = () => {
     const el = viewportRef.current;
     if (!el || isTransitioningRouteRef.current || restoringScrollRef.current) return;
     const pending = pendingRestoreRef.current;
-    if (pending && Math.abs(el.scrollTop - pending.targetTop) > 1.0) {
-      cancelPendingScrollRestore();
-    }
+    if (pending && Math.abs(el.scrollTop - pending.targetTop) > 1.0) cancelPendingScrollRestore();
     if (inSessionView) {
       const nearBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 56.0;
       followLatest.current = nearBottom;
@@ -1095,101 +305,16 @@ export func App({ apiClient }: AppProps) {
     }
   }, [cancelPendingScrollRestore, inSessionView]);
 
-  const stopTask = async (id: string) => {
-    setStopping(true);
-    try {
-      await api.deleteOrCancelTask(id, true);
-      void refreshAll();
-    } catch {
-      showToast('Could not stop the task. Check the queue.');
-    } finally {
-      setStopping(false);
-    }
-  };
-
-  const retryTask = useCallback(async (task: TaskRecord) => {
-    if (!activeSession || sendingRef.current) return;
-    sendingRef.current = true;
-    setSending(true);
-    setSendError(null);
-    try {
-      const res = await api.enqueueTask(
-        task.prompt,
-        task.model,
-        task.thinkingBudget,
-        task.sessionId ?? activeSession.id,
-        task.effort,
-        undefined,
-        task.liveSearch
-      );
-      queueRevision.current++;
-      setTasks((prev) => {
-        const existing = prev.find((t) => t.id === res.task.id);
-        if (existing && STATUS_RANK[existing.status] > STATUS_RANK[res.task.status]) {
-          return prev;
-        }
-        return [res.task, ...prev.filter((t) => t.id !== res.task.id)];
-      });
-      showToast('Retrying request');
-      jumpToLatest();
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : 'Retry failed';
-      setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
-  }, [activeSession, api, showToast, jumpToLatest]);
-
-  const reusePrompt = useCallback((task: TaskRecord) => {
-    if (task.attachments?.length) showToast('Only the prompt is copied. Reattach any files.');
-    if (composerText && composerText !== task.prompt) {
-      showToast('Clear your draft before reusing a request');
-      return;
-    }
-    setSteerTarget(null);
-    reuse(task);
-    setSendError(null);
-    setEffortTrayOpen(false);
-    setComposerText(task.prompt);
-    inputRef.current?.focus();
-  }, [composerText, showToast, reuse, setComposerText]);
-
-  const handleOpenSessionFiles = useCallback((sessionId: string) => {
-    navigate(
-      { tab: 'files', sessionId, filePath: null },
-      { pathMode: 'directory' }
-    );
-  }, [navigate]);
-
-  const handleJumpToSession = useCallback((sessionId: string) => {
-    navigate({ tab: 'sessions', sessionId, filePath: null });
-  }, [navigate]);
-
-  const handleApplyStarter = useCallback((prompt: string) => {
-    setComposerText(prompt);
-    inputRef.current?.focus();
-  }, [setComposerText]);
-
   if (authRequired || (initialInviteCode && !status)) {
     return (
       <div className="app-shell">
         <PasskeyAuthGate
-          api={api}
-          authSession={authSession}
-          initialInviteCode={initialInviteCode}
+          api={api} authSession={authSession} initialInviteCode={initialInviteCode}
           onAuthenticated={({ vaultUnlocked }) => {
-            setAuthRequired(false);
-            setInitialInviteCode(null);
-            if (window.location.pathname.replace(/\/+$/, '') === '/enroll') {
-              navigate(HOME_ROUTE, { replace: true });
-            }
-            if (!vaultUnlocked) {
-              setVaultModalOpen(true);
-            }
-            void refreshAll();
-            void flushOutbox();
-            showToast('Signed in with Passkey');
+            setAuthRequired(false); setInitialInviteCode(null);
+            if (window.location.pathname.replace(/\/+$/, '') === '/enroll') navigate(HOME_ROUTE, { replace: true });
+            if (!vaultUnlocked) setVaultModalOpen(true);
+            void refreshAll(); void flushOutbox(); showToast('Signed in with Passkey');
           }}
         />
         <Toast message={toast ?? undefined} visible={Boolean(toast)} testId="toast" />
@@ -1201,19 +326,9 @@ export func App({ apiClient }: AppProps) {
     return (
       <div className="app-shell">
         <TwoFactorGate
-          api={api}
-          twoFactor={status.twoFactor}
-          onVerified={(next) => {
-            setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev));
-            void refreshAll();
-            showToast('Two-factor authentication verified');
-          }}
-          onRecovered={(next) => {
-            setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev));
-            void refreshAll();
-            setSettingsOpen(true);
-            showToast('2FA reset with recovery code. Re-enroll in Settings.');
-          }}
+          api={api} twoFactor={status.twoFactor}
+          onVerified={(next) => { setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev)); void refreshAll(); showToast('Two-factor authentication verified'); }}
+          onRecovered={(next) => { setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev)); void refreshAll(); setSettingsOpen(true); showToast('2FA reset with recovery code. Re-enroll in Settings.'); }}
         />
         <Toast message={toast ?? undefined} visible={Boolean(toast)} testId="toast" />
       </div>
@@ -1222,75 +337,46 @@ export func App({ apiClient }: AppProps) {
 
   return (
     <div className="app-shell">
-      <a href="#main-content" className="skip-link" data-testid="skip-to-content">
-        Skip to content
-      </a>
+      <a href="#main-content" className="skip-link" data-testid="skip-to-content">Skip to content</a>
 
       <AppTopBar
-        tab={tab}
-        inSessionView={inSessionView}
-        missingSessionRoute={missingSessionRoute}
-        inSessionFilesView={inSessionFilesView}
-        inStandaloneSubdirFiles={inStandaloneSubdirFiles}
-        activeSession={activeSession}
-        activeSessionId={activeSessionId}
-        routeFilePath={routeFilePath}
-        activeTask={activeTask}
-        nextQueuedTask={queued[0] ?? null}
-        pendingTotal={pendingTotal}
-        jobWatches={jobWatches}
-        hostActions={hostActions}
-        effectiveTheme={effectiveTheme}
-        onBackToSessions={handleBackToSessions}
-        onBackToSession={handleBackToSession}
-        onBackToParentFolder={handleBackToParentFolder}
-        onOpenNewSession={() => openNewSessionSheet()}
-        onOpenSessionFiles={handleOpenSessionFiles}
-        onOpenQueue={() => setQueueSheetOpen(true)}
-        onOpenJobWatches={() => setJobWatchesOpen(true)}
-        onOpenUsage={() => setUsageOpen(true)}
-        onOpenHostActions={() => setHostActionsOpen(true)}
-        onToggleTheme={toggleQuickTheme}
+        tab={tab} inSessionView={inSessionView} missingSessionRoute={missingSessionRoute}
+        inSessionFilesView={inSessionFilesView} inStandaloneSubdirFiles={inStandaloneSubdirFiles}
+        activeSession={activeSession} activeSessionId={activeSessionId} routeFilePath={routeFilePath}
+        activeTask={activeTask} nextQueuedTask={queued[0] ?? null} pendingTotal={pendingTotal}
+        jobWatches={jobWatches} hostActions={hostActions} effectiveTheme={effectiveTheme}
+        onBackToSessions={handleBackToSessions} onBackToSession={handleBackToSession}
+        onBackToParentFolder={handleBackToParentFolder} onOpenNewSession={() => openNewSessionSheet()}
+        onOpenSearch={() => setSearchOpen(true)} onOpenDiff={() => setDiffOpen(true)}
+        onOpenSessionFiles={handleOpenSessionFiles} onOpenQueue={() => setQueueSheetOpen(true)}
+        onOpenJobWatches={() => setJobWatchesOpen(true)} onOpenUsage={() => setUsageOpen(true)}
+        onOpenHostActions={() => setHostActionsOpen(true)} onToggleTheme={toggleQuickTheme}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
       <main
-        id="main-content"
-        tabIndex={-1}
-        ref={viewportRef}
-        className="main-viewport"
-        data-testid="main-viewport"
-        onScroll={handleViewportScroll}
-        onWheel={handleViewportWheel}
-        onTouchStart={cancelPendingScrollRestore}
-        onPointerDown={cancelPendingScrollRestore}
+        id="main-content" tabIndex={-1} ref={viewportRef} className="main-viewport" data-testid="main-viewport"
+        onScroll={handleViewportScroll} onWheel={handleViewportWheel}
+        onTouchStart={cancelPendingScrollRestore} onPointerDown={cancelPendingScrollRestore}
       >
         {tab === 'sessions' && !activeSessionId && (
           <SessionsHomeView
-            projects={projects}
-            sessions={sessions}
-            loading={!sessionsLoaded}
-            federation={federation}
-            tasks={tasks}
-            onOpenSession={handleJumpToSession}
-            onNewSession={openNewSessionSheet}
+            projects={projects} sessions={sessions} loading={!sessionsLoaded} federation={federation} tasks={tasks}
+            onOpenSession={handleJumpToSession} onNewSession={openNewSessionSheet}
             onQuickGeneralSession={handleQuickGeneralSession}
             onDeleteSession={async (id) => {
               await api.deleteSession(id);
               const nextSessions = sessionsRef.current.filter((s) => s.id !== id);
               setSessions(nextSessions);
               if (!apiClient) saveHomeSnapshot(projects, nextSessions);
-              if (activeSessionId === id) {
-                navigate(HOME_ROUTE, { replace: true });
-              }
+              if (activeSessionId === id) navigate(HOME_ROUTE, { replace: true });
               showToast('Session deleted');
             }}
             onDeleteProject={async (id) => {
               await api.deleteProject(id);
               const nextProjects = projects.filter((p) => p.id !== id);
               const nextSessions = sessionsRef.current.filter((s) => s.projectId !== id);
-              setProjects(nextProjects);
-              setSessions(nextSessions);
+              setProjects(nextProjects); setSessions(nextSessions);
               if (!apiClient) saveHomeSnapshot(nextProjects, nextSessions);
               showToast('Project deleted');
             }}
@@ -1305,11 +391,7 @@ export func App({ apiClient }: AppProps) {
                 <h2 className="empty-state-hero-title">Session not found</h2>
                 <p className="mono empty-state-hero-sub">{activeSessionId}</p>
                 <div className="empty-state-actions">
-                  <TapButton
-                    type="button"
-                    className="primary-btn"
-                    onClick={handleBackToSessions}
-                  >
+                  <TapButton type="button" className="primary-btn" onClick={handleBackToSessions}>
                     <i className="ri-arrow-left-s-line" aria-hidden="true" />
                     <span>Back to sessions</span>
                   </TapButton>
@@ -1330,64 +412,34 @@ export func App({ apiClient }: AppProps) {
 
         {inSessionView && (
           <SessionChatStream
-            activeSession={activeSession}
-            parentSession={parentSession}
-            childBranches={childBranches}
-            orderedTurns={orderedTurns}
-            tasksLoaded={tasksLoaded}
-            events={events}
-            composerText={composerText}
-            sending={sending}
-            onJumpToSession={handleJumpToSession}
-            onApplyStarter={handleApplyStarter}
-            onOpenFile={handleOpenFile}
-            onReusePrompt={reusePrompt}
-            onRetryTask={(t) => void retryTask(t)}
-            onRetryNow={(id) => void handleRetryNow(id)}
-            onToast={showToast}
+            activeSession={activeSession} parentSession={parentSession} childBranches={childBranches}
+            orderedTurns={orderedTurns} tasksLoaded={tasksLoaded} events={events}
+            pendingApprovals={sessionApprovals} composerText={composerText} sending={sending}
+            onJumpToSession={handleJumpToSession} onApplyStarter={handleApplyStarter}
+            onOpenFile={handleOpenFile} onReusePrompt={reusePrompt}
+            onRetryTask={(t) => void retryTask(t)} onRetryNow={(id) => void handleRetryNow(id)}
+            onForkFromTask={handleForkFromTask} onReplayTask={(t) => void handleReplayTask(t)}
+            onResolveApproval={handleResolveApproval} onToast={showToast}
           />
         )}
 
         {tab === 'files' && (
           <ExplorerView
-            api={api}
-            theme={effectiveTheme}
-            routePath={routeFilePath}
-            routePathMode={routePathMode}
-            onNavigatePath={handleExplorerNavigatePath}
-            onContentReady={handleExplorerContentReady}
-            onToast={showToast}
+            api={api} theme={effectiveTheme} routePath={routeFilePath} routePathMode={routePathMode}
+            onNavigatePath={handleExplorerNavigatePath} onContentReady={handleExplorerContentReady} onToast={showToast}
           />
         )}
       </main>
 
       {inSessionView && (
         <SessionComposerDock
-          activeSession={activeSession}
-          activeTask={activeTask}
-          queued={queued}
-          pendingTotal={pendingTotal}
-          showJump={showJump}
-          connected={connected}
-          sessionOutbox={sessionOutbox}
-          steerMode={steerMode}
-          stopping={stopping}
-          sending={sending}
-          modelUnavailable={modelUnavailable}
-          modelsLoading={selection.loading}
-          sendError={sendError}
-          files={files}
-          composerText={composerText}
-          effortTrayOpen={effortTrayOpen}
-          effort={effort}
-          efforts={efforts}
-          model={model}
-          models={models}
-          codexConfigured={!!status?.vault.codexConfigured}
-          activeProviders={activeProviders}
-          pickerRef={picker}
-          inputRef={inputRef}
-          onJumpToLatest={jumpToLatest}
+          activeSession={activeSession} activeTask={activeTask} queued={queued} pendingTotal={pendingTotal}
+          showJump={showJump} connected={connected} sessionOutbox={sessionOutbox} steerMode={steerMode}
+          stopping={stopping} sending={sending} modelUnavailable={modelUnavailable} modelsLoading={selection.loading}
+          sendError={sendError} files={files} composerText={composerText} effortTrayOpen={effortTrayOpen}
+          effort={effort} efforts={efforts} model={model} models={models}
+          codexConfigured={!!status?.vault.codexConfigured} activeProviders={activeProviders}
+          pickerRef={picker} inputRef={inputRef} onJumpToLatest={jumpToLatest}
           onFlushOutbox={() => void flushOutbox()}
           onDiscardOutboxFirst={() => updateOutbox((prev) => prev.filter((item) => item.id !== sessionOutbox[0].id))}
           onOpenQueueSheet={() => setQueueSheetOpen(true)}
@@ -1397,16 +449,10 @@ export func App({ apiClient }: AppProps) {
             setEffortTrayOpen(false);
             inputRef.current?.focus();
           }}
-          onStopTask={(id) => void stopTask(id)}
-          onUpdateFiles={updateFiles}
-          onComposerChange={(text) => {
-            setComposerText(text);
-            setSendError(null);
-          }}
-          onComposerFocus={() => setEffortTrayOpen(false)}
-          onChangeModel={changeModel}
-          onChangeEffort={changeEffort}
-          onToggleEffortTray={() => setEffortTrayOpen((v) => !v)}
+          onStopTask={(id) => void stopTask(id)} onUpdateFiles={updateFiles}
+          onComposerChange={(text) => { setComposerText(text); setSendError(null); }}
+          onComposerFocus={() => setEffortTrayOpen(false)} onChangeModel={changeModel}
+          onChangeEffort={changeEffort} onToggleEffortTray={() => setEffortTrayOpen((v) => !v)}
           onCloseEffortTray={() => setEffortTrayOpen(false)}
           onSubmit={(forceSteer) => void handleSubmitComposer(Boolean(forceSteer))}
           onBranch={() => void handleBranchComposer()}
@@ -1425,52 +471,26 @@ export func App({ apiClient }: AppProps) {
                 handleBackToSessions();
               }
             } else {
-              navigate(
-                { tab: 'files', sessionId: activeSessionId, filePath: null },
-                { pathMode: 'directory' }
-              );
+              navigate({ tab: 'files', sessionId: activeSessionId, filePath: null }, { pathMode: 'directory' });
             }
           }}
           onTapFeedback={() => pulse('step')}
           items={[
-            {
-              id: 'sessions',
-              label: 'Sessions',
-              icon: 'ri-chat-3-line',
-              activeIcon: 'ri-chat-3-fill',
-              badge: globalPendingCount > 0 ? globalPendingCount : undefined
-            },
-            {
-              id: 'files',
-              label: 'Files',
-              icon: 'ri-folder-3-line',
-              activeIcon: 'ri-folder-3-fill'
-            }
+            { id: 'sessions', label: 'Sessions', icon: 'ri-chat-3-line', activeIcon: 'ri-chat-3-fill', badge: globalPendingCount > 0 ? globalPendingCount : undefined },
+            { id: 'files', label: 'Files', icon: 'ri-folder-3-line', activeIcon: 'ri-folder-3-fill' }
           ]}
         />
       )}
 
       <AppModals
-        api={api}
-        status={status}
-        authSession={authSession}
-        projects={projects}
-        sessionTasks={sessionTasks}
-        federation={federation}
-        hostActions={hostActions}
-        jobWatches={jobWatches}
-        liveSearch={liveSearch}
-        selection={selection}
-        themePref={themePref}
-        toast={toast}
-        newSessionOpen={newSessionOpen}
-        newSessionProjectId={newSessionProjectId}
-        queueSheetOpen={queueSheetOpen}
-        vaultModalOpen={vaultModalOpen}
-        settingsOpen={settingsOpen}
-        usageOpen={usageOpen}
-        hostActionsOpen={hostActionsOpen}
-        jobWatchesOpen={jobWatchesOpen}
+        api={api} status={status} authSession={authSession} projects={projects} sessionTasks={sessionTasks}
+        federation={federation} hostActions={hostActions} jobWatches={jobWatches} liveSearch={liveSearch}
+        selection={selection} themePref={themePref} toast={toast} newSessionOpen={newSessionOpen}
+        newSessionProjectId={newSessionProjectId} queueSheetOpen={queueSheetOpen} vaultModalOpen={vaultModalOpen}
+        settingsOpen={settingsOpen} usageOpen={usageOpen} hostActionsOpen={hostActionsOpen}
+        jobWatchesOpen={jobWatchesOpen} searchOpen={searchOpen} diffOpen={diffOpen}
+        activeSessionId={activeSessionId} onCloseSearch={() => setSearchOpen(false)}
+        onCloseDiff={() => setDiffOpen(false)} onSelectSessionFromSearch={handleJumpToSession}
         onCloseNewSession={() => setNewSessionOpen(false)}
         onCreateProject={async (name, directory) => {
           const res = await api.createProject(name, directory);
@@ -1500,15 +520,11 @@ export func App({ apiClient }: AppProps) {
             } else {
               void api.listQueue().then((q) => setTasks(q.tasks)).catch(() => {});
             }
-            const reason = err instanceof Error ? err.message : 'Failed to reorder queue';
-            showToast(formatErrorMessage(reason).summary);
+            showToast(formatErrorMessage(err instanceof Error ? err.message : 'Failed to reorder queue').summary);
             throw err;
           }
         }}
-        onSteerTask={async (id, message) => {
-          await api.steerTask(id, message);
-          showToast('Steering applied');
-        }}
+        onSteerTask={async (id, message) => { await api.steerTask(id, message); showToast('Steering applied'); }}
         onDeleteOrCancelTask={async (id) => {
           if (id === activeTask?.id) return stopTask(id);
           const res = await api.deleteOrCancelTask(id);
@@ -1517,79 +533,36 @@ export func App({ apiClient }: AppProps) {
           showToast(res.action === 'cancelled' ? 'Task cancelled' : 'Task removed');
         }}
         onCloseVaultModal={() => setVaultModalOpen(false)}
-        onVaultUnlocked={(nextVault) => {
-          setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev));
-          void selection.refresh(true);
-          showToast('RAM Vault unlocked');
-        }}
+        onVaultUnlocked={(nextVault) => { setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev)); void selection.refresh(true); showToast('RAM Vault unlocked'); }}
         onCloseSettings={() => setSettingsOpen(false)}
-        onLiveSearch={(enabled) => {
-          setLiveSearch(enabled);
-          localStorage.setItem('milo_live_search', enabled ? 'on' : 'off');
-        }}
+        onLiveSearch={(enabled) => { setLiveSearch(enabled); localStorage.setItem('milo_live_search', enabled ? 'on' : 'off'); }}
         onSaveUnlockKey={async (key) => {
           api.setUnlockKey(key);
           try {
             const res = await api.unlockVault();
             setStatus((prev) => (prev ? { ...prev, vault: res.vault } : prev));
-            void selection.refresh(true);
-            showToast('Vault unlocked');
-            setSettingsOpen(false);
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Unlock failed');
-          }
+            void selection.refresh(true); showToast('Vault unlocked'); setSettingsOpen(false);
+          } catch (err) { showToast(err instanceof Error ? err.message : 'Unlock failed'); }
         }}
         onLockVault={async () => {
-          try {
-            const res = await api.lockVault();
-            setStatus((prev) => (prev ? { ...prev, vault: res.vault } : prev));
-            showToast('Vault locked');
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Lock failed');
-          }
+          try { const res = await api.lockVault(); setStatus((prev) => (prev ? { ...prev, vault: res.vault } : prev)); showToast('Vault locked'); }
+          catch (err) { showToast(err instanceof Error ? err.message : 'Lock failed'); }
         }}
-        onVaultChange={(nextVault) => {
-          setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev));
-        }}
-        onSignedOut={() => {
-          setSettingsOpen(false);
-          setStatus(null);
-          clearCachedSessionState();
-          setAuthRequired(true);
-          showToast('Signed out');
-        }}
-        onChangeModel={changeModel}
-        onChangeTheme={changeTheme}
-        onTwoFactorChange={(next) => {
-          setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev));
-        }}
-        onConcurrencyChange={(next) => {
-          setStatus((prev) => (prev ? { ...prev, concurrency: next } : prev));
-        }}
-        onInterSessionChange={(next) => {
-          setStatus((prev) => (prev ? { ...prev, interSession: next } : prev));
-        }}
-        onOpenUsageFromSettings={() => {
-          setSettingsOpen(false);
-          setUsageOpen(true);
-        }}
+        onVaultChange={(nextVault) => setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev))}
+        onSignedOut={() => { setSettingsOpen(false); setStatus(null); clearCachedSessionState(); setAuthRequired(true); showToast('Signed out'); }}
+        onChangeModel={changeModel} onChangeTheme={changeTheme}
+        onTwoFactorChange={(next) => setStatus((prev) => (prev ? { ...prev, twoFactor: next } : prev))}
+        onConcurrencyChange={(next) => setStatus((prev) => (prev ? { ...prev, concurrency: next } : prev))}
+        onInterSessionChange={(next) => setStatus((prev) => (prev ? { ...prev, interSession: next } : prev))}
+        onOpenUsageFromSettings={() => { setSettingsOpen(false); setUsageOpen(true); }}
         onCloseUsage={() => setUsageOpen(false)}
         onCloseHostActions={() => setHostActionsOpen(false)}
         onUpdateHostActionStatus={async (id, nextStatus) => {
           const res = await api.updateHostAction(id, { status: nextStatus });
           setHostActions((prev) => prev.map((a) => (a.id === id ? res.action : a)));
-          showToast(
-            nextStatus === 'done'
-              ? 'Host action done'
-              : nextStatus === 'dismissed'
-                ? 'Host action dismissed'
-                : 'Host action reopened'
-          );
+          showToast(nextStatus === 'done' ? 'Host action done' : nextStatus === 'dismissed' ? 'Host action dismissed' : 'Host action reopened');
         }}
-        onCopyHostCommand={(cmd) => {
-          void navigator.clipboard?.writeText(cmd);
-          showToast('Command copied');
-        }}
+        onCopyHostCommand={(cmd) => { void navigator.clipboard?.writeText(cmd); showToast('Command copied'); }}
         onCloseJobWatches={() => setJobWatchesOpen(false)}
         onCheckJobWatchNow={async (watchId) => {
           await api.triggerJobWatchCheckNow(watchId);
@@ -1603,10 +576,7 @@ export func App({ apiClient }: AppProps) {
           if (refreshed) setJobWatches(refreshed.watches);
           showToast(patch.stopJob ? 'Job stopped & watch cancelled' : patch.status === 'paused' ? 'Watch paused' : 'Watch updated');
         }}
-        onOpenSessionFromWatch={(sessionId) => {
-          setJobWatchesOpen(false);
-          navigate({ tab: 'sessions', sessionId, filePath: null });
-        }}
+        onOpenSessionFromWatch={(sessionId) => { setJobWatchesOpen(false); navigate({ tab: 'sessions', sessionId, filePath: null }); }}
         onToast={showToast}
       />
     </div>

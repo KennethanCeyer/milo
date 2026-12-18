@@ -1,0 +1,659 @@
+export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type ExecutionTarget = 'local' | 'federated';
+export type HostOs = 'windows' | 'macos' | 'linux' | 'cloud';
+export type FederationPeerStatus = 'online' | 'idle' | 'offline';
+
+export interface FederationNodeInfo {
+  peerId: string;
+  hostName: string;
+  hostOs: HostOs;
+  executionTarget: ExecutionTarget;
+  status: FederationPeerStatus;
+  activeTasks: number;
+  queuedTasks: number;
+  arch?: string | null;
+  agents?: string[];
+  lastSeenAt: string;
+  isLocal?: boolean;
+}
+
+export interface FederationSummary {
+  localHost: {
+    hostName: string;
+    hostOs: HostOs;
+    peerId: string;
+  };
+  nodes: FederationNodeInfo[];
+  connectedPeers: number;
+  activeFederatedTasks: number;
+  queuedFederatedTasks: number;
+  activeLocalTasks: number;
+  queuedLocalTasks: number;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  directory: string;
+  createdAt: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  projectId: string | null;
+  projectName: string;
+  projectDirectory: string;
+  title: string;
+  parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  branchedFromTaskId?: string | null;
+  branchedAt?: string | null;
+  branchCount?: number;
+  createdAt: string;
+  updatedAt: string;
+  taskCount: number;
+  runningCount: number;
+  queuedCount: number;
+  executionTarget?: ExecutionTarget;
+  hostName?: string;
+  hostOs?: HostOs;
+  peerId?: string | null;
+  federatedActiveCount?: number;
+}
+
+export interface InterSessionSettings {
+  enabled: boolean;
+  allowEnqueueIfIdle: boolean;
+  maxPayloadChars: number;
+  maxHops: number;
+  maxPerMinutePerSource: number;
+  maxPerMinuteGlobal: number;
+  pairCooldownMs: number;
+  maxPendingPerTargetTask: number;
+}
+
+export interface BranchSessionInput {
+  title?: string;
+  fromTaskId?: string;
+  fromStepIndex?: number;
+  prompt?: string;
+  model?: string;
+  effort?: string;
+  liveSearch?: boolean;
+  thinkingBudget?: number;
+  attachments?: Array<{ name: string; data: string }>;
+}
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  verified: boolean;
+  label: string;
+  account: string;
+  issuer: string;
+  enforceOnMcp: boolean;
+  remainingRecoveryCodes: number;
+  totalRecoveryCodes: number;
+  enabledAt: string | null;
+  lockedUntil: string | null;
+  retryAfterSec: number;
+  hasPendingSetup: boolean;
+}
+
+export interface TwoFactorSetupPayload {
+  secret: string;
+  formattedSecret: string;
+  otpauthUri: string;
+  qrSvg: string;
+  label: string;
+  account: string;
+  issuer: string;
+  algorithm: string;
+  digits: number;
+  period: number;
+  expiresAt: string;
+}
+
+export interface TwoFactorVerifyResponse {
+  verified: boolean;
+  method: 'totp' | 'recovery';
+  sessionToken: string;
+  expiresAt: string;
+  remainingRecoveryCodes: number;
+  twoFactor: TwoFactorStatus;
+}
+
+export interface TwoFactorConfirmResponse {
+  enabled: boolean;
+  recoveryCodes: string[];
+  remainingRecoveryCodes: number;
+  sessionToken: string;
+  expiresAt: string;
+  twoFactor: TwoFactorStatus;
+}
+
+export interface TaskRecord {
+  id: string;
+  sessionId: string | null;
+  prompt: string;
+  status: TaskStatus;
+  position: number;
+  model: string;
+  thinkingBudget: number;
+  liveSearch?: boolean;
+  effort?: string;
+  attachments?: { name: string; path: string; mime: string; size: number }[];
+  clientCn: string;
+  clientRequestId?: string | null;
+  executionTarget?: ExecutionTarget;
+  hostName?: string;
+  hostOs?: HostOs;
+  peerId?: string | null;
+  retryCount?: number;
+  maxRetries?: number;
+  nextRetryAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  error: string | null;
+  notificationPreview?: {
+    title: string;
+    subtitle?: string;
+    body: string;
+    mediaPath?: string;
+    mediaKind?: 'image' | 'video' | 'audio';
+    imageUrl?: string;
+  };
+}
+
+export interface TaskEventRecord {
+  id: number;
+  taskId: string;
+  seq: number;
+  type: 'thought_delta' | 'content_delta' | 'tool_call' | 'tool_result' | 'steering' | 'status' | 'file_ref';
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface SteeringRecord {
+  id: string;
+  taskId: string;
+  content: string;
+  applied: boolean;
+  createdAt: string;
+  appliedAt: string | null;
+}
+
+export interface TaskDetail extends TaskRecord {
+  events: TaskEventRecord[];
+  steerings: SteeringRecord[];
+  steps?: TaskStepSnapshot[];
+  diagnostic?: FailureDiagnostic | null;
+}
+
+export type AuthPrincipalType = 'mtls' | 'passkey' | 'device_token';
+
+export type AuthScope =
+  | 'ui:full'
+  | 'mcp:read'
+  | 'mcp:write'
+  | 'queue:manage'
+  | 'host_actions:write'
+  | 'vault:unlock'
+  | 'admin:devices';
+
+export interface AuthSessionResponse {
+  authenticated: boolean;
+  authModes: {
+    mtls: boolean;
+    passkey: boolean;
+    deviceToken: boolean;
+    tunnel: boolean;
+  };
+  webAuthn: {
+    rpId: string;
+    prfSalt: string;
+    passkeyCount: number;
+  };
+  client: {
+    principalId: string;
+    principalType: AuthPrincipalType;
+    cn: string;
+    fingerprint: string;
+    scopes: AuthScope[];
+  } | null;
+  vault: {
+    version?: number;
+    unlocked: boolean;
+    hasPassphrase: boolean;
+  };
+}
+
+export interface EnrolledPasskeyItem {
+  id: string;
+  label: string;
+  algorithm: number;
+  signCount: number;
+  transports: string[];
+  prfSupported: boolean;
+  vaultBound: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface ActiveAuthSessionItem {
+  id: string;
+  idHash: string;
+  principalId: string;
+  principalLabel: string;
+  scopes: AuthScope[];
+  current: boolean;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+}
+
+export interface DeviceTokenItem {
+  id: string;
+  label: string;
+  scopes: AuthScope[];
+  vaultBound: boolean;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+}
+
+export interface AuthInviteItem {
+  id: string;
+  label: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface LegacyMtlsClientItem {
+  label: string;
+  fingerprint: string;
+  revoked: boolean;
+  createdAt: string;
+}
+
+export interface AuthDevicesResponse {
+  passkeys: EnrolledPasskeyItem[];
+  sessions: ActiveAuthSessionItem[];
+  deviceTokens: DeviceTokenItem[];
+  invites: AuthInviteItem[];
+  mtlsClients: LegacyMtlsClientItem[];
+  vault: VaultStatus;
+  availableScopes: AuthScope[];
+}
+
+export interface CreateDeviceTokenResponse {
+  token: string;
+  unlockKey: string | null;
+  deviceToken: DeviceTokenItem;
+}
+
+export interface CreateAuthInviteResponse {
+  code: string;
+  enrollUrl: string;
+  invite: AuthInviteItem;
+}
+
+export interface VaultStatus {
+  version?: number;
+  codexConfigured?: boolean;
+  providerKeysConfigured?: boolean;
+  providerKeyNames?: string[];
+  unlocked: boolean;
+  unlockedBy: string | null;
+  unlockedByPrincipalId?: string | null;
+  unlockedAt: string | null;
+  authorizedClients: number;
+  v2Principals?: number;
+  hasPassphrase?: boolean;
+}
+
+export interface ConcurrencySettings {
+  maxConcurrentSessions: number;
+  allowConcurrentCodex: boolean;
+  activeSessions: number;
+  min: number;
+  max: number;
+}
+
+export interface DaemonStatusResponse {
+  status: string;
+  startedAt: string;
+  client: {
+    cn: string;
+    fingerprint: string;
+    principalId?: string;
+    principalType?: AuthPrincipalType;
+    scopes?: AuthScope[];
+  };
+  vault: VaultStatus;
+  providers?: import('../utils/formatError').AgentProviderInfo[];
+  twoFactor?: TwoFactorStatus;
+  concurrency?: ConcurrencySettings;
+  interSession?: InterSessionSettings;
+  crashRecoveryPolicy?: CrashRecoveryPolicy;
+  federation?: FederationSummary;
+  activeTaskId: string | null;
+  activeTaskIds?: string[];
+  pendingHostActions?: number;
+  pendingApprovals?: number;
+  activeJobWatches?: number;
+}
+
+export type BackgroundJobStatus = 'running' | 'exited' | 'stopped';
+
+export interface BackgroundJobInspection {
+  id: string;
+  label: string;
+  command: string;
+  cwd: string;
+  pid: number;
+  status: BackgroundJobStatus;
+  startedAt: string;
+  endedAt: string | null;
+  exitCode: number | null;
+  signal: string | null;
+  logPath: string;
+  alive: boolean;
+  elapsedSec: number;
+  logBytes: number;
+  lastOutputAt: string | null;
+  silentSec: number;
+  rssMb: number | null;
+  tail: string;
+}
+
+export type JobWatchStatus = 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export interface JobWatchSnapshot {
+  id: string;
+  jobId: string;
+  sessionId: string | null;
+  model: string;
+  thinkingBudget: number;
+  effort?: string;
+  clientCn: string;
+  notifyFingerprint: string | null;
+  label: string;
+  goal: string;
+  handoffNote: string;
+  status: JobWatchStatus;
+  checkIntervalSec: number;
+  nextCheckAt: string;
+  stallThresholdSec: number;
+  errorPatterns: string[];
+  maxRestarts: number;
+  restartCount: number;
+  checkCount: number;
+  lastCheckedAt: string | null;
+  lastLogBytes: number;
+  lastWakeReason: string | null;
+  activeTaskId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  job: BackgroundJobInspection | null;
+  nextCheckInSec: number | null;
+}
+
+export type HostActionStatus = 'pending' | 'done' | 'dismissed';
+export type HostActionPriority = 'low' | 'normal' | 'high' | 'critical';
+
+export interface HostActionRecord {
+  id: string;
+  dedupeKey: string | null;
+  sessionId: string | null;
+  taskId: string | null;
+  project: string;
+  category: string;
+  title: string;
+  reason: string;
+  instructions: string;
+  command: string | null;
+  priority: HostActionPriority;
+  status: HostActionStatus;
+  resolutionNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+}
+
+export type UsageRange = '24h' | '7d' | '30d' | 'all';
+export type UsageSourceFilter = 'all' | 'api_key' | 'oauth';
+
+export interface UsageBreakdownItem {
+  key: string;
+  label: string;
+  subtitle?: string;
+  provider?: string;
+  authSource?: 'api_key' | 'oauth';
+  projectId?: string | null;
+  projectName?: string;
+  sessionId?: string | null;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  apiKeyCostUsd: number;
+  tokenSharePct: number;
+  costSharePct: number;
+  pricingPer1M?: {
+    inputPer1M: number;
+    outputPer1M: number;
+    cachedInputPer1M: number;
+    tier: string;
+  };
+  lastUsedAt: string;
+}
+
+export interface UsageTotals {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  apiKeyCostUsd: number;
+  apiKeyTokens: number;
+  oauthTokens: number;
+}
+
+export interface UsageSummaryResponse {
+  range: UsageRange;
+  source: UsageSourceFilter;
+  apiKeyConfigured: boolean;
+  codexConfigured: boolean;
+  billingNote: string;
+  totals: UsageTotals;
+  byModel: UsageBreakdownItem[];
+  byProject: UsageBreakdownItem[];
+  bySession: UsageBreakdownItem[];
+  recent: Array<{
+    id: number;
+    taskId: string | null;
+    sessionId: string | null;
+    projectId: string | null;
+    projectName: string;
+    sessionTitle: string;
+    provider: string;
+    authSource: 'api_key' | 'oauth';
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    thoughtTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    createdAt: string;
+  }>;
+}
+
+export type FileKind = 'directory' | 'code' | 'image' | 'audio' | 'video' | 'text' | 'binary';
+
+export interface WorkspaceEntry {
+  name: string;
+  path: string;
+  kind: FileKind;
+  mimeType: string;
+  size: number;
+  mtime: string;
+  language?: string;
+}
+
+
+export type ToolCategory = 'read' | 'write' | 'shell' | 'push';
+export type ToolPolicyAction = 'allow' | 'ask' | 'deny';
+export type ToolApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
+export type CrashRecoveryPolicy = 'auto_resume' | 'mark_failed';
+
+export interface TaskStepSnapshot {
+  id: number;
+  taskId: string;
+  stepIndex: number;
+  turn: number;
+  toolName: string | null;
+  summary: string;
+  assistantText: string;
+  createdAt: string;
+}
+
+export interface FailureDiagnostic {
+  category: 'auth' | 'rate_limit' | 'network' | 'tool_error' | 'policy_denied' | 'timeout' | 'cancelled' | 'unknown';
+  headline: string;
+  suggestion: string;
+  failedTool: string | null;
+  retryable: boolean;
+}
+
+export interface LiveDiffFileItem {
+  path: string;
+  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+  staged: boolean;
+  additions: number;
+  deletions: number;
+  unifiedDiff: string;
+  truncated: boolean;
+}
+
+export interface LiveWorkspaceDiffResult {
+  directory: string;
+  isGitRepo: boolean;
+  branch: string | null;
+  totalFiles: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  files: LiveDiffFileItem[];
+  generatedAt: string;
+}
+
+export interface SearchResultItem {
+  entityType: 'session' | 'task';
+  entityId: string;
+  sessionId: string;
+  sessionTitle: string;
+  projectId: string | null;
+  projectName: string;
+  status: string;
+  title: string;
+  snippet: string;
+  score: number;
+  createdAt: string;
+}
+
+export interface ProjectToolPolicyRecord {
+  projectKey: string;
+  readPolicy: ToolPolicyAction;
+  writePolicy: ToolPolicyAction;
+  shellPolicy: ToolPolicyAction;
+  pushPolicy: ToolPolicyAction;
+  requireDangerousShellApproval: boolean;
+  updatedAt: string;
+}
+
+export interface ToolApprovalRecord {
+  id: string;
+  taskId: string;
+  sessionId: string | null;
+  projectKey: string;
+  toolName: string;
+  category: ToolCategory;
+  riskLevel: 'normal' | 'high' | 'critical';
+  summary: string;
+  args: Record<string, unknown>;
+  status: ToolApprovalStatus;
+  decisionNote: string | null;
+  decidedBy: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface ObservabilityToolStats {
+  toolName: string;
+  category: ToolCategory;
+  calls: number;
+  okCount: number;
+  errorCount: number;
+  deniedCount: number;
+  successRatePct: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+}
+
+export interface ObservabilityDailyBucket {
+  day: string;
+  requests: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  toolCalls: number;
+  toolSuccessRatePct: number;
+  avgToolLatencyMs: number;
+}
+
+export interface ObservabilityTaskTimelineItem {
+  taskId: string;
+  sessionId: string | null;
+  sessionTitle: string;
+  projectId: string | null;
+  projectName: string;
+  model: string;
+  status: TaskStatus;
+  promptPreview: string;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  toolCalls: number;
+  toolSuccessRatePct: number;
+  avgToolLatencyMs: number;
+  durationMs: number;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ObservabilitySummaryResponse {
+  range: string;
+  totals: {
+    tasks: number;
+    completedTasks: number;
+    failedTasks: number;
+    taskSuccessRatePct: number;
+    toolCalls: number;
+    toolSuccessRatePct: number;
+    avgToolLatencyMs: number;
+    p95ToolLatencyMs: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  };
+  daily: ObservabilityDailyBucket[];
+  tools: ObservabilityToolStats[];
+  taskTimeline: ObservabilityTaskTimelineItem[];
+}

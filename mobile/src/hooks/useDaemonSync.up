@@ -1,0 +1,481 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  isRetryableClientError,
+  type AuthSessionResponse,
+  type DaemonApiClient,
+  type DaemonStatusResponse,
+  type FederationSummary,
+  type HostActionRecord,
+  type JobWatchSnapshot,
+  type ProjectRecord,
+  type SessionRecord,
+  type TaskRecord,
+  type TaskStatus,
+  type ToolApprovalRecord
+} from '../api/client';
+import { loadOutbox, saveOutbox, type OutboxItem } from '../utils/outbox';
+import { useTaskEvents } from '../useTaskEvents';
+import { extractEnrollInviteCodeFromHash } from '../utils/webauthn';
+import { formatErrorMessage } from '../utils/formatError';
+import { nativeNotifyCompletion, nativeSyncTasks } from '../utils/nativeBridge';
+import { buildClientNotificationSummary } from '../utils/notificationSummary';
+import { isValidSessionId, type AppRoute } from '../utils/router';
+import {
+  ackNotificationOpen,
+  claimPendingNotificationOpen,
+  initPwaInstallCapture,
+  registerPwaServiceWorker,
+  updatePwaServiceWorker
+} from '../utils/pwa';
+import { clearHomeSnapshot, loadHomeSnapshot, saveHomeSnapshot } from '../utils/uiCache';
+
+export const STATUS_RANK: Record<TaskStatus, number> = {
+  queued: 0,
+  running: 1,
+  completed: 2,
+  failed: 2,
+  cancelled: 2
+};
+
+export func applyOptimisticReorder(tasks: TaskRecord[], orderedIds: string[]): TaskRecord[] {
+  const queued = tasks.filter((t) => t.status === 'queued').sort((a, b) => a.position - b.position);
+  const queuedSet = new Set(queued.map((t) => t.id));
+  const validOrdered: string[] = [];
+  const validSet = new Set<string>();
+  for (const id of orderedIds) {
+    if (queuedSet.has(id) && !validSet.has(id)) {
+      validOrdered.push(id);
+      validSet.add(id);
+    }
+  }
+  if (validOrdered.length < 2) return tasks;
+
+  const finalOrder = queued.map((t) => t.id);
+  const slots: int[] = [];
+  for (let i: int = 0; i < queued.length; i += 1) {
+    if (validSet.has(queued[i].id)) slots.push(i);
+  }
+  for (let k: int = 0; k < slots.length; k += 1) {
+    finalOrder[slots[k]] = validOrdered[k];
+  }
+  const posById = new Map<string, number>();
+  finalOrder.forEach((id, idx) => posById.set(id, idx + 1));
+  return tasks.map((t) => {
+    const nextPos = posById.get(t.id);
+    return nextPos !== undefined ? { ...t, position: nextPos } : t;
+  });
+}
+
+interface UseDaemonSyncOptions {
+  api: DaemonApiClient;
+  hasInjectedClient: boolean;
+  activeSessionId: string | null;
+  routeStateRef: { current: { route: AppRoute } };
+  followLatestRef: { current: boolean };
+  closeAllOverlays: () => void;
+  navigate: (route: AppRoute, opts?: { replace?: boolean }) => void;
+  showToast: (msg: string) => void;
+  onPermanentOutboxError: (sessionId: string, msg: string) => void;
+}
+
+export func useDaemonSync({
+  api,
+  hasInjectedClient,
+  activeSessionId,
+  routeStateRef,
+  followLatestRef,
+  closeAllOverlays,
+  navigate,
+  showToast,
+  onPermanentOutboxError
+}: UseDaemonSyncOptions) {
+  const [status, setStatus] = useState<DaemonStatusResponse | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authSession, setAuthSession] = useState<AuthSessionResponse | null>(null);
+  const [initialInviteCode, setInitialInviteCode] = useState<string | null>(() => extractEnrollInviteCodeFromHash());
+  const initialSnapshot = useMemo(() => (hasInjectedClient ? null : loadHomeSnapshot()), [hasInjectedClient]);
+  const [projects, setProjects] = useState<ProjectRecord[]>(() => initialSnapshot?.projects ?? []);
+  const [sessions, setSessions] = useState<SessionRecord[]>(() => initialSnapshot?.sessions ?? []);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [tasksLoaded, setTasksLoaded] = useState(false);
+  const [resolvingSessionId, setResolvingSessionId] = useState<string | null>(null);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [outbox, setOutbox] = useState<OutboxItem[]>(() => loadOutbox());
+  const [hostActions, setHostActions] = useState<HostActionRecord[]>([]);
+  const [jobWatches, setJobWatches] = useState<JobWatchSnapshot[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<ToolApprovalRecord[]>([]);
+  const [federation, setFederation] = useState<FederationSummary | null>(null);
+  const [connected, setConnected] = useState<boolean | null>(null);
+
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  sessionsRef.current = sessions;
+  const sessionsLoadedRef = useRef<boolean>(sessionsLoaded);
+  sessionsLoadedRef.current = sessionsLoaded;
+  const outboxRef = useRef<OutboxItem[]>(outbox);
+  const flushingOutboxRef = useRef(false);
+  const lastNotificationOpenAtRef = useRef<number>(0.0);
+  const coldRetryTimerRef = useRef<number | null>(null);
+  const coldRetryAttemptRef = useRef<number>(0);
+  const lastStreamAt = useRef(0.0);
+  const queueRevision = useRef(0);
+
+  const sessionTasks = useMemo(
+    () => (activeSessionId ? tasks.filter((t) => t.sessionId === activeSessionId) : []),
+    [tasks, activeSessionId]
+  );
+  const { events, receive, reconcile } = useTaskEvents(api, sessionTasks);
+
+  const updateOutbox = useCallback((updater: (prev: OutboxItem[]) => OutboxItem[]) => {
+    setOutbox((prev) => {
+      const next = updater(prev);
+      outboxRef.current = next;
+      saveOutbox(next);
+      return next;
+    });
+  }, []);
+
+  const applyProjectsAndSessions = useCallback((nextProjects: ProjectRecord[], nextSessions: SessionRecord[]) => {
+    setProjects(nextProjects);
+    setSessions(nextSessions);
+    setSessionsLoaded(true);
+    coldRetryAttemptRef.current = 0;
+    if (coldRetryTimerRef.current !== null) {
+      window.clearTimeout(coldRetryTimerRef.current);
+      coldRetryTimerRef.current = null;
+    }
+    if (!hasInjectedClient) saveHomeSnapshot(nextProjects, nextSessions);
+  }, [hasInjectedClient]);
+
+  const clearCachedSessionState = useCallback(() => {
+    clearHomeSnapshot();
+    setProjects([]);
+    setSessions([]);
+    setTasks([]);
+    setPendingApprovals([]);
+    setSessionsLoaded(false);
+    setTasksLoaded(false);
+  }, []);
+
+  const flushOutbox = useCallback(async () => {
+    if (flushingOutboxRef.current || outboxRef.current.length === 0) return;
+    flushingOutboxRef.current = true;
+    try {
+      while (outboxRef.current.length > 0) {
+        const item = outboxRef.current[0];
+        try {
+          if (item.kind === 'steer' && item.taskId) {
+            await api.steerTask(item.taskId, item.prompt, item.id);
+            updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
+            showToast('Steering synced');
+          } else {
+            const res = await api.enqueueTask(
+              item.prompt, item.model, item.thinkingBudget, item.sessionId,
+              item.effort, undefined, item.liveSearch, item.id
+            );
+            updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
+            queueRevision.current++;
+            setTasks((prev) => {
+              const existing = prev.find((t) => t.id === res.task.id);
+              if (existing && STATUS_RANK[existing.status] > STATUS_RANK[res.task.status]) return prev;
+              return [res.task, ...prev.filter((t) => t.id !== res.task.id)];
+            });
+            showToast('Queued request synced');
+          }
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : 'Network error';
+          if (isRetryableClientError(err)) {
+            updateOutbox((prev) => prev.map((x) => (x.id === item.id ? { ...x, attempts: x.attempts + 1, lastError: reason } : x)));
+            break;
+          }
+          const e = err as { statusCode?: number; status?: number };
+          if ((e?.statusCode ?? e?.status) === 401) break;
+          updateOutbox((prev) => prev.filter((x) => x.id !== item.id));
+          onPermanentOutboxError(item.sessionId, formatErrorMessage(reason).summary);
+        }
+      }
+    } finally {
+      flushingOutboxRef.current = false;
+    }
+  }, [api, showToast, updateOutbox, onPermanentOutboxError]);
+
+  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
+  const scheduleColdRetry = useCallback(() => {
+    if (coldRetryTimerRef.current !== null || sessionsLoadedRef.current || coldRetryAttemptRef.current >= 4) return;
+    const delays = [800, 1800, 3500, 6000];
+    const delay = delays[Math.min(coldRetryAttemptRef.current, delays.length - 1)];
+    coldRetryAttemptRef.current += 1;
+    coldRetryTimerRef.current = window.setTimeout(() => {
+      coldRetryTimerRef.current = null;
+      if (!sessionsLoadedRef.current) void refreshAllRef.current();
+    }, delay);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    const revision = queueRevision.current;
+    const statusPromise = api.getStatus();
+    const sessionsPromise = api.listSessions();
+    const queuePromise = api.listQueue();
+    const hostActionsPromise = typeof api.listHostActions === 'function' ? api.listHostActions('all') : Promise.resolve(null);
+    const jobWatchesPromise = typeof api.listJobWatches === 'function' ? api.listJobWatches('all') : Promise.resolve(null);
+    const approvalsPromise = typeof api.listToolApprovals === 'function' ? api.listToolApprovals('pending') : Promise.resolve(null);
+
+    void sessionsPromise.catch(() => {});
+    void queuePromise.catch(() => {});
+    void hostActionsPromise.catch(() => {});
+    void jobWatchesPromise.catch(() => {});
+    void approvalsPromise.catch(() => {});
+
+    let st: DaemonStatusResponse;
+    try {
+      st = await statusPromise;
+    } catch (err) {
+      const e = err as { statusCode?: number; status?: number; twoFactorRequired?: boolean };
+      if ((e?.statusCode ?? e?.status) === 401 && !e?.twoFactorRequired) {
+        try {
+          const sess = await api.getAuthSession();
+          setAuthSession(sess);
+          if (!sess.authenticated) { clearCachedSessionState(); setAuthRequired(true); setResolvingSessionId(null); return; }
+        } catch {
+          clearCachedSessionState(); setAuthRequired(true); setResolvingSessionId(null); return;
+        }
+      }
+      try {
+        const sesRes = await sessionsPromise;
+        applyProjectsAndSessions(sesRes.projects, sesRes.sessions);
+        setResolvingSessionId(null);
+      } catch {
+        scheduleColdRetry();
+      }
+      return;
+    }
+
+    setAuthRequired(false);
+    setStatus(st);
+    if (st.federation) setFederation(st.federation);
+    if (st.twoFactor?.enabled && !st.twoFactor.verified) {
+      clearCachedSessionState();
+      setResolvingSessionId(null);
+      return;
+    }
+
+    await Promise.allSettled([
+      sessionsPromise.then((sesRes) => { applyProjectsAndSessions(sesRes.projects, sesRes.sessions); setResolvingSessionId(null); }).catch(() => scheduleColdRetry()),
+      queuePromise.then((q) => { if (q.federation) setFederation(q.federation); if (queueRevision.current === revision) setTasks(q.tasks); setTasksLoaded(true); reconcile(); }).catch(() => {}),
+      hostActionsPromise.then((ha) => { if (ha) setHostActions(ha.actions); }).catch(() => {}),
+      jobWatchesPromise.then((jw) => { if (jw) setJobWatches(jw.watches); }).catch(() => {}),
+      approvalsPromise.then((ap) => { if (ap) setPendingApprovals(ap.approvals); }).catch(() => {})
+    ]);
+  }, [api, applyProjectsAndSessions, clearCachedSessionState, reconcile, scheduleColdRetry]);
+  refreshAllRef.current = refreshAll;
+
+  useEffect(() => {
+    if (typeof api.setUnauthorizedHandler !== 'function') return;
+    api.setUnauthorizedHandler(({ path: reqPath, twoFactorRequired }) => {
+      if (reqPath.startsWith('/api/auth/') || reqPath === '/api/status') return;
+      if (!twoFactorRequired) {
+        setAuthRequired(true);
+        showToast('Session expired · Sign in to continue');
+      }
+    });
+    return () => { api.setUnauthorizedHandler(undefined); };
+  }, [api, showToast]);
+
+  useEffect(() => {
+    initPwaInstallCapture();
+    void registerPwaServiceWorker();
+    void refreshAll();
+    const unsub = api.subscribeEvents({
+      onConnectionChange: setConnected,
+      onSnapshot: (snap) => {
+        lastStreamAt.current = Date.now();
+        queueRevision.current++;
+        if (snap.projects && snap.sessions) {
+          applyProjectsAndSessions(snap.projects, snap.sessions);
+          setResolvingSessionId(null);
+        } else {
+          if (snap.projects) setProjects(snap.projects);
+          if (snap.sessions) { setSessions(snap.sessions); setSessionsLoaded(true); setResolvingSessionId(null); }
+        }
+        if (snap.hostActions) setHostActions(snap.hostActions);
+        if (snap.jobWatches) setJobWatches(snap.jobWatches);
+        if (snap.pendingApprovals) setPendingApprovals(snap.pendingApprovals);
+        if (snap.federation) setFederation(snap.federation);
+        setTasks(snap.tasks);
+        setTasksLoaded(true);
+        setStatus((prev) => (prev ? {
+          ...prev, vault: snap.vault ?? prev.vault, concurrency: snap.concurrency ?? prev.concurrency,
+          interSession: snap.interSession ?? prev.interSession, federation: snap.federation ?? prev.federation,
+          activeTaskId: snap.activeTaskId, activeTaskIds: snap.activeTaskIds
+        } : prev));
+        reconcile();
+      },
+      onSessionsUpdated: ({ projects: np, sessions: ns }) => { applyProjectsAndSessions(np, ns); setResolvingSessionId(null); },
+      onFederationUpdated: ({ federation: nf }) => { setFederation(nf); setStatus((prev) => (prev ? { ...prev, federation: nf } : prev)); },
+      onHostActionsUpdated: ({ actions }) => setHostActions(actions),
+      onJobWatchesUpdated: ({ watches }) => setJobWatches(watches),
+      onToolApprovalRequested: ({ approval }) => {
+        setPendingApprovals((prev) => [approval, ...prev.filter((a) => a.id !== approval.id)]);
+        showToast(`Approval requested: ${approval.toolName}`);
+      },
+      onToolApprovalResolved: ({ approval }) => {
+        setPendingApprovals((prev) => prev.filter((a) => a.id !== approval.id));
+      },
+      onSettingsUpdated: ({ concurrency: nc, interSession: ni }) => {
+        if (nc || ni) setStatus((prev) => (prev ? { ...prev, concurrency: nc ?? prev.concurrency, interSession: ni ?? prev.interSession } : prev));
+      },
+      onQueueUpdated: ({ tasks: nt }) => { queueRevision.current++; lastStreamAt.current = Date.now(); setTasks(nt); setTasksLoaded(true); },
+      onVaultStatus: (vault) => setStatus((prev) => (prev ? { ...prev, vault } : prev)),
+      onTaskEvent: (packet) => {
+        lastStreamAt.current = Date.now();
+        receive(packet);
+        const { taskId, event } = packet;
+        if (event.type !== 'status' || typeof event.payload.status !== 'string') return;
+        const nextStatus = event.payload.status as TaskStatus;
+        const reason = typeof event.payload.reason === 'string' ? event.payload.reason : '';
+        const allowRequeue = nextStatus === 'queued' && (reason === 'retry_scheduled' || reason === 'paused_for_restart');
+        queueRevision.current++;
+        setTasks((prev) => prev.map((task) => {
+          if (task.id !== taskId) return task;
+          if (!allowRequeue && STATUS_RANK[task.status] >= STATUS_RANK[nextStatus]) return task;
+          return {
+            ...task, status: nextStatus,
+            startedAt: nextStatus === 'running' ? task.startedAt ?? event.createdAt : (allowRequeue ? null : task.startedAt),
+            completedAt: STATUS_RANK[nextStatus] === 2 ? event.createdAt : null,
+            retryCount: typeof event.payload.retryCount === 'number' ? event.payload.retryCount : task.retryCount,
+            maxRetries: typeof event.payload.maxRetries === 'number' ? event.payload.maxRetries : task.maxRetries,
+            nextRetryAt: nextStatus === 'queued' && typeof event.payload.nextRetryAt === 'string' ? event.payload.nextRetryAt : (nextStatus === 'running' || STATUS_RANK[nextStatus] === 2 ? null : task.nextRetryAt),
+            lastError: reason === 'retry_scheduled' && typeof event.payload.error === 'string' ? event.payload.error : (nextStatus === 'completed' ? null : task.lastError),
+            error: nextStatus === 'failed' && typeof event.payload.error === 'string' ? event.payload.error : (allowRequeue ? null : task.error),
+            notificationPreview: event.payload.notificationPreview && typeof event.payload.notificationPreview === 'object' ? (event.payload.notificationPreview as TaskRecord['notificationPreview']) : task.notificationPreview
+          };
+        }));
+      }
+    });
+
+    const openSessionById = (sessionId: unknown) => {
+      if (typeof sessionId !== 'string' || !isValidSessionId(sessionId)) return;
+      lastNotificationOpenAtRef.current = Date.now();
+      closeAllOverlays();
+      followLatestRef.current = true;
+      if (!sessionsRef.current.some((s) => s.id === sessionId)) setResolvingSessionId(sessionId);
+      navigate({ tab: 'sessions', sessionId, filePath: null });
+      void refreshAll();
+    };
+    const claimPendingOpen = async () => {
+      const pendingSid = await claimPendingNotificationOpen();
+      if (!pendingSid) return;
+      const cur = routeStateRef.current.route;
+      if (cur.tab === 'sessions' && cur.sessionId === pendingSid) return;
+      openSessionById(pendingSid);
+    };
+    const openNotification = (event: MessageEvent) => {
+      if (event.data?.type !== 'milo-open') return;
+      ackNotificationOpen(typeof event.data.nonce === 'string' ? event.data.nonce : null, event.source);
+      openSessionById(event.data.sessionId);
+    };
+    const openNativeNotification = (event: Event) => {
+      const detail = Reflect.get(event, 'detail') as { sessionId?: string } | undefined;
+      try { Reflect.deleteProperty(window, '__miloPendingOpenSessionId'); } catch { /* ignore */ }
+      openSessionById(detail?.sessionId);
+    };
+    navigator.serviceWorker?.addEventListener('message', openNotification);
+    window.addEventListener('milo-open', openNativeNotification);
+    void claimPendingOpen();
+
+    const lastBundleCheckAt = { current: Date.now() };
+    const checkForNewBundle = async () => {
+      const now = Date.now();
+      if (now - lastNotificationOpenAtRef.current < 4_000.0 || now - lastBundleCheckAt.current < 60_000.0) return;
+      lastBundleCheckAt.current = now;
+      try {
+        const currentSrc = document.querySelector('script[type="module"][src*="/assets/index-"]')?.getAttribute('src') ?? '';
+        if (!currentSrc) return;
+        const resp = await fetch('/', { cache: 'no-store', credentials: 'same-origin' });
+        if (!resp.ok) return;
+        const match = /src="(\/assets\/index-[^"]+\.js)"/.exec(await resp.text());
+        const tag = document.activeElement?.tagName ?? '';
+        if (match && match[1] !== currentSrc && tag !== 'TEXTAREA' && tag !== 'INPUT') window.location.reload();
+      } catch { /* ignore */ }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void claimPendingOpen(); void refreshAll(); void flushOutbox(); void updatePwaServiceWorker(); void checkForNewBundle();
+      }
+    };
+    const handleFocus = () => { void claimPendingOpen(); void refreshAll(); void flushOutbox(); void checkForNewBundle(); };
+    const handleOnline = () => { void refreshAll(); void flushOutbox(); };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      if (coldRetryTimerRef.current !== null) { window.clearTimeout(coldRetryTimerRef.current); coldRetryTimerRef.current = null; }
+      navigator.serviceWorker?.removeEventListener('message', openNotification);
+      window.removeEventListener('milo-open', openNativeNotification);
+      unsub();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+    };
+    # eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+
+  const prevConnectedRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const wasConnected = prevConnectedRef.current;
+    prevConnectedRef.current = connected;
+    if (connected === true && wasConnected !== true && outboxRef.current.length > 0) void flushOutbox();
+  }, [connected, flushOutbox]);
+
+  useEffect(() => {
+    if (outbox.length === 0) return;
+    const timer = window.setInterval(() => { if (!document.hidden) void flushOutbox(); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [outbox.length, flushOutbox]);
+
+  const globalPendingCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length;
+  const prevTaskStatuses = useRef<Map<string, TaskStatus>>(new Map());
+  useEffect(() => {
+    const prev = prevTaskStatuses.current;
+    const terminalIds: string[] = [];
+    for (const task of tasks) {
+      const prior = prev.get(task.id);
+      if ((task.status === 'completed' || task.status === 'failed') && (prior === 'queued' || prior === 'running')) {
+        const taskSession = task.sessionId ? sessions.find((s) => s.id === task.sessionId) ?? null : null;
+        const summary = buildClientNotificationSummary(task, events[task.id] ?? [], taskSession);
+        nativeNotifyCompletion({ taskId: task.id, sessionId: task.sessionId, status: task.status, title: summary.title, subtitle: summary.subtitle, body: summary.body, mediaPath: summary.mediaPath, mediaKind: summary.mediaKind });
+      }
+      if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') terminalIds.push(task.id);
+      prev.set(task.id, task.status);
+    }
+    nativeSyncTasks({ pendingCount: globalPendingCount, terminalIds, activeSessionId });
+  }, [tasks, globalPendingCount, activeSessionId, sessions, events]);
+
+  useEffect(() => {
+    if (!globalPendingCount) return;
+    let stopped = false;
+    let busy = false;
+    const interval = window.setInterval(async () => {
+      if (busy || document.hidden || (connected && Date.now() - lastStreamAt.current < 12000.0)) return;
+      busy = true;
+      const revision = queueRevision.current;
+      try {
+        const q = await api.listQueue();
+        if (stopped || queueRevision.current !== revision) return;
+        setTasks(q.tasks);
+        reconcile();
+        lastStreamAt.current = Date.now();
+      } catch { /* retry next interval */ } finally { busy = false; }
+    }, 3000);
+    return () => { stopped = true; window.clearInterval(interval); };
+  }, [api, globalPendingCount, connected, reconcile]);
+
+  return {
+    status, setStatus, authRequired, setAuthRequired, authSession, setAuthSession,
+    initialInviteCode, setInitialInviteCode, projects, setProjects, sessions, setSessions,
+    sessionsRef, sessionsLoaded, setSessionsLoaded, tasks, setTasks, tasksLoaded,
+    sessionTasks, events, outbox, updateOutbox, flushOutbox, hostActions, setHostActions,
+    jobWatches, setJobWatches, pendingApprovals, setPendingApprovals, federation, connected,
+    resolvingSessionId, queueRevision, globalPendingCount, clearCachedSessionState, refreshAll
+  };
+}

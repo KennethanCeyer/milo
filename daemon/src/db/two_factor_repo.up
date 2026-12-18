@@ -1,0 +1,291 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type {
+  RecoveryCodeRecord,
+  TwoFactorAttemptRecord,
+  TwoFactorConfigRecord,
+  TwoFactorSessionRecord
+} from './types.js';
+
+export class TwoFactorRepo {
+  private db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  private ensureTwoFactorRow(): void {
+    const existing = this.db.prepare(`SELECT id FROM two_factor_config WHERE id = 1`).get();
+    if (!existing) {
+      const signingKey = crypto.randomBytes(32).toString('hex');
+      this.db
+        .prepare(`INSERT INTO two_factor_config (id, enabled, session_signing_key) VALUES (1, 0, ?)`)
+        .run(signingKey);
+    }
+  }
+
+  ensureTwoFactorSigningKey(signingKey: string): void {
+    this.ensureTwoFactorRow();
+    const row = this.db.prepare(`SELECT session_signing_key FROM two_factor_config WHERE id = 1`).get() as { session_signing_key?: string } | undefined;
+    if (!row?.session_signing_key) {
+      this.db.prepare(`UPDATE two_factor_config SET session_signing_key = ? WHERE id = 1`).run(signingKey);
+    }
+  }
+
+  getTwoFactorConfig(): TwoFactorConfigRecord | null {
+    const row = this.db.prepare(`SELECT * FROM two_factor_config WHERE id = 1`).get() as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      enabled: Number(row.enabled ?? 0) === 1.0,
+      secret: row.secret ? String(row.secret) : null,
+      label: String(row.label ?? 'Authenticator App'),
+      account: String(row.account ?? 'operator'),
+      issuer: String(row.issuer ?? 'Milo'),
+      lastUsedStep: Number(row.last_used_step ?? -1),
+      enforceOnMcp: Number(row.enforce_on_mcp ?? 1) === 1.0,
+      enabledAt: row.enabled_at ? String(row.enabled_at) : null,
+      pendingSecret: row.pending_secret ? String(row.pending_secret) : null,
+      pendingLabel: row.pending_label ? String(row.pending_label) : null,
+      pendingAccount: row.pending_account ? String(row.pending_account) : null,
+      pendingIssuer: row.pending_issuer ? String(row.pending_issuer) : null,
+      pendingExpiresAt: row.pending_expires_at ? String(row.pending_expires_at) : null,
+      sessionSigningKey: String(row.session_signing_key ?? '')
+    };
+  }
+
+  setPendingTwoFactorSetup(input: {
+    pendingSecret: string;
+    pendingLabel: string;
+    pendingAccount: string;
+    pendingIssuer: string;
+    pendingExpiresAt: string;
+  }): void {
+    this.ensureTwoFactorRow();
+    this.db
+      .prepare(`
+        UPDATE two_factor_config
+        SET pending_secret = ?,
+            pending_label = ?,
+            pending_account = ?,
+            pending_issuer = ?,
+            pending_expires_at = ?
+        WHERE id = 1
+      `)
+      .run(input.pendingSecret, input.pendingLabel, input.pendingAccount, input.pendingIssuer, input.pendingExpiresAt);
+  }
+
+  clearPendingTwoFactorSetup(): void {
+    this.db
+      .prepare(`
+        UPDATE two_factor_config
+        SET pending_secret = NULL,
+            pending_label = NULL,
+            pending_account = NULL,
+            pending_issuer = NULL,
+            pending_expires_at = NULL
+        WHERE id = 1
+      `)
+      .run();
+  }
+
+  activateTwoFactor(input: {
+    secret: string;
+    label: string;
+    account: string;
+    issuer: string;
+    lastUsedStep: number;
+    enforceOnMcp: boolean;
+    enabledAt: string;
+    recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>;
+  }): void {
+    this.ensureTwoFactorRow();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(`
+          UPDATE two_factor_config
+          SET enabled = 1,
+              secret = ?,
+              label = ?,
+              account = ?,
+              issuer = ?,
+              last_used_step = ?,
+              enforce_on_mcp = ?,
+              enabled_at = ?,
+              pending_secret = NULL,
+              pending_label = NULL,
+              pending_account = NULL,
+              pending_issuer = NULL,
+              pending_expires_at = NULL
+          WHERE id = 1
+        `)
+        .run(
+          input.secret,
+          input.label,
+          input.account,
+          input.issuer,
+          input.lastUsedStep,
+          input.enforceOnMcp ? 1 : 0,
+          input.enabledAt
+        );
+      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
+      const ins = this.db.prepare(
+        `INSERT INTO two_factor_recovery_codes (id, salt_hex, hash_hex, used_at) VALUES (?, ?, ?, NULL)`
+      );
+      for (const rc of input.recoveryCodes) {
+        ins.run(rc.id, rc.saltHex, rc.hashHex);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  replaceRecoveryCodes(recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
+      const ins = this.db.prepare(
+        `INSERT INTO two_factor_recovery_codes (id, salt_hex, hash_hex, used_at) VALUES (?, ?, ?, NULL)`
+      );
+      for (const rc of recoveryCodes) {
+        ins.run(rc.id, rc.saltHex, rc.hashHex);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  updateTwoFactorLastStep(step: number): void {
+    this.db.prepare(`UPDATE two_factor_config SET last_used_step = ? WHERE id = 1`).run(step);
+  }
+
+  updateTwoFactorEnforceMcp(enforce: boolean): void {
+    this.ensureTwoFactorRow();
+    this.db.prepare(`UPDATE two_factor_config SET enforce_on_mcp = ? WHERE id = 1`).run(enforce ? 1 : 0);
+  }
+
+  disableTwoFactor(): void {
+    this.ensureTwoFactorRow();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(`
+          UPDATE two_factor_config
+          SET enabled = 0,
+              secret = NULL,
+              last_used_step = -1,
+              enabled_at = NULL,
+              pending_secret = NULL,
+              pending_label = NULL,
+              pending_account = NULL,
+              pending_issuer = NULL,
+              pending_expires_at = NULL
+          WHERE id = 1
+        `)
+        .run();
+      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
+      this.db.prepare(`UPDATE two_factor_sessions SET revoked_at = ? WHERE revoked_at IS NULL`).run(new Date().toISOString());
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  listUnusedRecoveryCodes(): RecoveryCodeRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM two_factor_recovery_codes WHERE used_at IS NULL`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      saltHex: String(r.salt_hex),
+      hashHex: String(r.hash_hex),
+      usedAt: r.used_at ? String(r.used_at) : null
+    }));
+  }
+
+  countRecoveryCodes(): { remaining: number; total: number } {
+    const row = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN used_at IS NULL THEN 1 ELSE 0 END) AS remaining
+        FROM two_factor_recovery_codes
+      `)
+      .get() as { total?: number; remaining?: number } | undefined;
+    return {
+      total: Number(row?.total ?? 0),
+      remaining: Number(row?.remaining ?? 0)
+    };
+  }
+
+  consumeRecoveryCode(id: string, usedAt: string): boolean {
+    const info = this.db
+      .prepare(`UPDATE two_factor_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL`)
+      .run(usedAt, id);
+    return Number(info.changes) > 0.0;
+  }
+
+  createTwoFactorSession(input: { id: string; fingerprint: string; tokenHash: string; expiresAt: string }): void {
+    this.db
+      .prepare(`
+        INSERT INTO two_factor_sessions (id, fingerprint, token_hash, created_at, expires_at, revoked_at)
+        VALUES (?, ?, ?, ?, ?, NULL)
+      `)
+      .run(input.id, input.fingerprint, input.tokenHash, new Date().toISOString(), input.expiresAt);
+  }
+
+  getTwoFactorSession(id: string): TwoFactorSessionRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM two_factor_sessions WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      fingerprint: String(row.fingerprint),
+      tokenHash: String(row.token_hash),
+      createdAt: String(row.created_at),
+      expiresAt: String(row.expires_at),
+      revokedAt: row.revoked_at ? String(row.revoked_at) : null
+    };
+  }
+
+  revokeAllTwoFactorSessions(): void {
+    this.db.prepare(`UPDATE two_factor_sessions SET revoked_at = ? WHERE revoked_at IS NULL`).run(new Date().toISOString());
+  }
+
+  getTwoFactorAttempt(fingerprint: string): TwoFactorAttemptRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM two_factor_attempts WHERE fingerprint = ?`)
+      .get(fingerprint) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      fingerprint: String(row.fingerprint),
+      failedAttempts: Number(row.failed_attempts ?? 0),
+      lockedUntil: row.locked_until ? String(row.locked_until) : null,
+      updatedAt: String(row.updated_at)
+    };
+  }
+
+  upsertTwoFactorAttempt(fingerprint: string, failedAttempts: number, lockedUntil: string | null): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO two_factor_attempts (fingerprint, failed_attempts, locked_until, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(fingerprint) DO UPDATE SET
+          failed_attempts = excluded.failed_attempts,
+          locked_until = excluded.locked_until,
+          updated_at = excluded.updated_at
+      `)
+      .run(fingerprint, failedAttempts, lockedUntil, now);
+  }
+
+  clearTwoFactorAttempt(fingerprint: string): void {
+    this.db.prepare(`DELETE FROM two_factor_attempts WHERE fingerprint = ?`).run(fingerprint);
+  }
+}

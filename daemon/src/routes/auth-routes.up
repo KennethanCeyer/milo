@@ -1,0 +1,594 @@
+import crypto from 'node:crypto';
+import type http from 'node:http';
+import type { DaemonDatabase } from '../db/database.js';
+import type { RuntimeKeyVault } from '../crypto/vault.js';
+import type { TwoFactorManager } from '../crypto/totp.js';
+import {
+  ALL_AUTH_SCOPES,
+  buildSessionCookie,
+  hasScope,
+  mintDeviceToken,
+  mintOpaqueSecret,
+  normalizeScopes,
+  resolveRequestOrigin,
+  sha256Hex,
+  verifyWebAuthnAuthentication,
+  verifyWebAuthnRegistration,
+  WEBAUTHN_PRF_SALT,
+  type AuthScope
+} from '../crypto/webauthn.js';
+import { inspectProviders } from '../agent/providers.js';
+import type { QueueManager } from '../queue/manager.js';
+import type { JobSupervisor } from '../agent/supervisor.js';
+import {
+  extractTwoFactorToken,
+  readJsonBody,
+  safeEqual,
+  sendJson,
+  setTwoFactorCookie,
+  type AuthContext
+} from '../http-utils.js';
+
+export interface AuthRouteDeps {
+  db: DaemonDatabase;
+  vault: RuntimeKeyVault;
+  queue: QueueManager;
+  supervisor?: JobSupervisor;
+  twoFactor: TwoFactorManager;
+  startedAt: string;
+  trustedProxySecret?: string;
+  isPasskeyEnabled: () => boolean;
+  resolveWebAuthnConfig: (req: http.IncomingMessage) => { rpId: string; allowedOrigins: string[]; requestOrigin: string };
+  checkRateLimit: (key: string) => boolean;
+  requireScope: (auth: AuthContext, required: AuthScope, res: http.ServerResponse) => boolean;
+  unlockVaultWithAuth: (auth: AuthContext, opts?: { passphrase?: string; prfKey?: string; unlockKey?: string }) => void;
+}
+
+async func handlePasskeyLogin(deps: AuthRouteDeps, req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
+  const { rpId, allowedOrigins, requestOrigin } = deps.resolveWebAuthnConfig(req);
+  if (pathname === '/api/auth/passkey/login/options') {
+    const creds = deps.db.listWebAuthnCredentials();
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const rec = deps.db.createAuthChallenge({ purpose: 'passkey_login', challenge, metadata: { rpId }, ttlSeconds: 300 });
+    sendJson(res, 200, {
+      challengeId: rec.id,
+      options: {
+        challenge, rpId, timeout: 300_000, userVerification: 'required',
+        allowCredentials: creds.map((c) => ({ id: c.id, type: 'public-key', transports: c.transports })),
+        extensions: { prf: { eval: { first: WEBAUTHN_PRF_SALT } } }
+      }
+    });
+    return;
+  }
+
+  const body = await readJsonBody(req, 32 * 1024);
+  const challengeId = String(body.challengeId ?? '').trim();
+  const credentialId = String(body.credentialId ?? '').trim();
+  const clientDataJSON = String(body.clientDataJSON ?? '').trim();
+  const authenticatorData = String(body.authenticatorData ?? '').trim();
+  const signature = String(body.signature ?? '').trim();
+  if (!challengeId || !credentialId || !clientDataJSON || !authenticatorData || !signature) {
+    sendJson(res, 400, { error: 'Missing required WebAuthn login fields' });
+    return;
+  }
+  const challengeRec = deps.db.consumeAuthChallenge(challengeId, 'passkey_login');
+  if (!challengeRec) {
+    sendJson(res, 401, { error: 'Challenge expired or already used' });
+    return;
+  }
+  const cred = deps.db.getWebAuthnCredential(credentialId);
+  if (!cred || cred.revokedAt) {
+    sendJson(res, 401, { error: 'Passkey credential not recognized or revoked' });
+    return;
+  }
+  const verified = verifyWebAuthnAuthentication({
+    clientDataJSON, authenticatorData, signature,
+    expectedChallenge: challengeRec.challenge,
+    expectedRpId: String(challengeRec.metadata.rpId ?? rpId),
+    allowedOrigins, requestOrigin,
+    publicKeyPem: cred.publicKeyPem, algorithm: cred.algorithm,
+    storedSignCount: cred.signCount, requireUserVerification: true
+  });
+
+  const prfKey = typeof body.prfKey === 'string' && body.prfKey.trim() ? body.prfKey.trim() : undefined;
+  const principalId = `passkey:${cred.id}`;
+  deps.db.updateWebAuthnCredentialSignCount(cred.id, verified.newSignCount, prfKey ? true : undefined);
+
+  let vaultUnlocked = deps.vault.isUnlocked();
+  if (prfKey && deps.vault.hasV2Principal(principalId)) {
+    try {
+      deps.vault.unlockWithV2(principalId, prfKey);
+      vaultUnlocked = deps.vault.isUnlocked();
+      deps.queue.triggerWorker();
+      void deps.supervisor?.tick();
+    } catch {
+      # PRF mismatch should not block Passkey login
+    }
+  }
+
+  const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
+  const session = deps.db.createAuthSession({
+    idHash: sessionHash, principalId, principalLabel: cred.label, scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 604800.0
+  });
+  res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800.0));
+  deps.db.logAudit(sha256Hex(principalId), cred.label, 'passkey_login', `cred=${cred.id.slice(0, 12)}`);
+  sendJson(res, 200, {
+    authenticated: true,
+    client: { principalId, principalType: 'passkey', cn: cred.label, fingerprint: sha256Hex(principalId), scopes: session.scopes },
+    vaultUnlocked,
+    vault: deps.vault.getStatus()
+  });
+}
+
+async func handlePasskeyRegister(
+  deps: AuthRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  auth: AuthContext | null
+): Promise<void> {
+  const { rpId, allowedOrigins, requestOrigin } = deps.resolveWebAuthnConfig(req);
+  if (pathname === '/api/auth/passkey/register/options') {
+    const body = await readJsonBody(req, 16 * 1024);
+    const inviteCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : '';
+    let inviteId: string | null = null;
+    let label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : '';
+
+    if (inviteCode) {
+      const inv = deps.db.peekAuthInviteByCodeHash(sha256Hex(inviteCode));
+      if (!inv) { sendJson(res, 401, { error: 'Invite code is invalid or expired' }); return; }
+      inviteId = inv.id;
+      if (!label) label = inv.label;
+    } else if (!auth || !hasScope(auth.scopes, 'admin:devices')) {
+      sendJson(res, 401, { error: 'Authentication with admin:devices scope or valid inviteCode required' });
+      return;
+    }
+
+    const existing = deps.db.listWebAuthnCredentials();
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    const userId = crypto.randomBytes(16).toString('base64url');
+    const rec = deps.db.createAuthChallenge({
+      purpose: 'passkey_register', challenge,
+      metadata: { rpId, label: label || 'Passkey Device', inviteCodeHash: inviteCode ? sha256Hex(inviteCode) : null, inviteId, enrolledBy: auth ? auth.principalId : `invite:${inviteId ?? 'unknown'}` },
+      ttlSeconds: 300
+    });
+    sendJson(res, 200, {
+      challengeId: rec.id,
+      options: {
+        challenge, rp: { id: rpId, name: 'Milo' },
+        user: { id: userId, name: label || 'milo-device', displayName: label || 'Milo Device' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }, { type: 'public-key', alg: -8 }],
+        timeout: 300_000, attestation: 'none',
+        authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+        excludeCredentials: existing.map((c) => ({ id: c.id, type: 'public-key', transports: c.transports })),
+        extensions: { prf: { eval: { first: WEBAUTHN_PRF_SALT } } }
+      }
+    });
+    return;
+  }
+
+  const body = await readJsonBody(req, 64 * 1024);
+  const challengeId = String(body.challengeId ?? '').trim();
+  const clientDataJSON = String(body.clientDataJSON ?? '').trim();
+  const attestationObject = String(body.attestationObject ?? '').trim();
+  if (!challengeId || !clientDataJSON || !attestationObject) {
+    sendJson(res, 400, { error: 'Missing required WebAuthn registration fields' });
+    return;
+  }
+  const challengeRec = deps.db.consumeAuthChallenge(challengeId, 'passkey_register');
+  if (!challengeRec) { sendJson(res, 401, { error: 'Registration challenge expired or already used' }); return; }
+
+  const inviteCodeHash = typeof challengeRec.metadata.inviteCodeHash === 'string' ? challengeRec.metadata.inviteCodeHash : null;
+  if (inviteCodeHash) {
+    if (!deps.db.consumeAuthInviteByCodeHash(inviteCodeHash)) {
+      sendJson(res, 401, { error: 'Invite code was already used or expired' });
+      return;
+    }
+  } else if (!auth || !hasScope(auth.scopes, 'admin:devices')) {
+    sendJson(res, 401, { error: 'Authentication with admin:devices scope required' });
+    return;
+  }
+
+  const verified = verifyWebAuthnRegistration({
+    clientDataJSON, attestationObject,
+    expectedChallenge: challengeRec.challenge, expectedRpId: String(challengeRec.metadata.rpId ?? rpId),
+    allowedOrigins, requestOrigin, requireUserVerification: true
+  });
+  const label = (typeof body.label === 'string' && body.label.trim()) || String(challengeRec.metadata.label ?? 'Passkey Device');
+  const transports = Array.isArray(body.transports) ? body.transports.map(String) : [];
+  const prfKey = typeof body.prfKey === 'string' && body.prfKey.trim() ? body.prfKey.trim() : undefined;
+
+  const cred = deps.db.createWebAuthnCredential({
+    id: verified.credentialId, label, publicKeyPem: verified.publicKeyPem, algorithm: verified.algorithm,
+    signCount: verified.signCount, transports, prfSupported: Boolean(prfKey || body.prfSupported === true)
+  });
+
+  const principalId = `passkey:${cred.id}`;
+  let vaultBound = false;
+  if (prfKey && deps.vault.isUnlocked()) {
+    deps.vault.enrollV2Principal({ id: principalId, kind: 'passkey_prf', label: cred.label, secretMaterial: prfKey });
+    vaultBound = true;
+  }
+  if (inviteCodeHash) {
+    const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
+    deps.db.createAuthSession({ idHash: sessionHash, principalId, principalLabel: cred.label, scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 604800.0 });
+    res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800.0));
+  }
+  deps.db.logAudit(auth ? auth.fingerprint : sha256Hex(principalId), auth ? auth.clientCn : cred.label, 'passkey_register', `${cred.label}:${cred.id.slice(0, 12)}`);
+  sendJson(res, 201, {
+    credential: { id: cred.id, label: cred.label, algorithm: cred.algorithm, prfSupported: cred.prfSupported, vaultBound, createdAt: cred.createdAt },
+    vault: deps.vault.getStatus()
+  });
+}
+
+export async func handlePreAuthRoutes(
+  deps: AuthRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext | null,
+  isTunnel: boolean
+): Promise<boolean> {
+  if (pathname === '/api/auth/session' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (deps.trustedProxySecret) {
+      const secretHeader = req.headers['x-proxy-secret'];
+      if (typeof secretHeader !== 'string' || !safeEqual(secretHeader, deps.trustedProxySecret)) {
+        sendJson(res, 403, { error: 'Authorized proxy required' });
+        return true;
+      }
+    }
+    const { rpId } = deps.resolveWebAuthnConfig(req);
+    const passkeys = deps.db.listWebAuthnCredentials();
+    const vaultStatus = deps.vault.getStatus();
+    sendJson(res, 200, {
+      authenticated: Boolean(auth),
+      authModes: { mtls: !isTunnel, passkey: deps.isPasskeyEnabled(), deviceToken: true, tunnel: isTunnel },
+      webAuthn: { rpId, prfSalt: WEBAUTHN_PRF_SALT, passkeyCount: passkeys.length },
+      client: auth ? { principalId: auth.principalId, principalType: auth.principalType, cn: auth.clientCn, fingerprint: auth.fingerprint, scopes: auth.scopes } : null,
+      vault: { version: vaultStatus.version, unlocked: vaultStatus.unlocked, hasPassphrase: vaultStatus.hasPassphrase }
+    });
+    return true;
+  }
+
+  const isPasskeyRoute =
+    pathname === '/api/auth/passkey/login/options' ||
+    pathname === '/api/auth/passkey/login/verify' ||
+    pathname === '/api/auth/passkey/register/options' ||
+    pathname === '/api/auth/passkey/register/verify' ||
+    pathname === '/api/auth/recovery/unlock';
+  if (!isPasskeyRoute) return false;
+
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (deps.trustedProxySecret) {
+    const secretHeader = req.headers['x-proxy-secret'];
+    if (typeof secretHeader !== 'string' || !safeEqual(secretHeader, deps.trustedProxySecret)) {
+      sendJson(res, 403, { error: 'Authorized proxy required' });
+      return true;
+    }
+  }
+  if (!deps.isPasskeyEnabled()) { sendJson(res, 503, { error: 'Passkey authentication is disabled' }); return true; }
+  const rateKey = auth ? auth.fingerprint : `preauth:${req.socket.remoteAddress ?? 'local'}`;
+  if (!deps.checkRateLimit(rateKey)) { sendJson(res, 429, { error: 'Rate limit exceeded' }); return true; }
+
+  try {
+    if (method !== 'POST') { sendJson(res, 405, { error: 'Method not allowed' }); return true; }
+    if (pathname === '/api/auth/passkey/login/options' || pathname === '/api/auth/passkey/login/verify') {
+      await handlePasskeyLogin(deps, req, res, pathname);
+    } else if (pathname === '/api/auth/passkey/register/options' || pathname === '/api/auth/passkey/register/verify') {
+      await handlePasskeyRegister(deps, req, res, pathname, auth);
+    } else {
+      const body = await readJsonBody(req, 16 * 1024);
+      const passphrase = String(body.passphrase ?? '');
+      if (!passphrase) { sendJson(res, 400, { error: 'Recovery passphrase is required' }); return true; }
+      if (!deps.vault.hasPassphrase()) { sendJson(res, 400, { error: 'Vault recovery passphrase is not configured' }); return true; }
+      if (deps.twoFactor.isEnabled()) {
+        const totpCode = String(body.totpCode ?? '').trim();
+        if (!totpCode) { sendJson(res, 401, { error: 'TOTP or recovery code required alongside recovery passphrase', twoFactorRequired: true }); return true; }
+        deps.twoFactor.verifyChallenge({ code: totpCode, fingerprint: sha256Hex('recovery:primary') });
+      }
+      deps.vault.unlockWithPassphrase(passphrase);
+      const principalId = 'recovery:primary';
+      const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
+      const session = deps.db.createAuthSession({ idHash: sessionHash, principalId, principalLabel: 'Emergency Recovery', scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 3600.0 });
+      res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 3600.0));
+      deps.db.logAudit(sha256Hex(principalId), 'Emergency Recovery', 'auth_recovery_unlock', 'passphrase');
+      deps.queue.triggerWorker();
+      void deps.supervisor?.tick();
+      sendJson(res, 200, {
+        authenticated: true,
+        client: { principalId, principalType: 'passkey', cn: 'Emergency Recovery', fingerprint: sha256Hex(principalId), scopes: session.scopes },
+        vault: deps.vault.getStatus()
+      });
+    }
+  } catch (err) {
+    const e = err as Error & { statusCode?: number };
+    const status = e.statusCode ?? (
+      e.message.includes('mismatch') || e.message.includes('not allowed') || e.message.includes('replay') ||
+      e.message.includes('signature') || e.message.includes('decryption failed') || e.message.includes('not authorized')
+        ? 401 : 400
+    );
+    sendJson(res, status, { error: e.message });
+  }
+  return true;
+}
+
+export async func handlePreTwoFactorRoutes(
+  deps: AuthRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext,
+  twoFactorToken: string | null
+): Promise<boolean> {
+  if (pathname === '/api/2fa/status' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    sendJson(res, 200, { twoFactor: deps.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
+    return true;
+  }
+  if (pathname === '/api/2fa/verify' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const body = await readJsonBody(req, 8192);
+    const result = deps.twoFactor.verifyChallenge({ code: String(body.code ?? ''), fingerprint: auth.fingerprint });
+    setTwoFactorCookie(res, result.sessionToken);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_verify', result.method);
+    sendJson(res, 200, { ...result, twoFactor: deps.twoFactor.getStatus(auth.fingerprint, result.sessionToken) });
+    return true;
+  }
+  if (pathname === '/api/2fa/recover' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const body = await readJsonBody(req, 8192);
+    const result = deps.twoFactor.recoverReset({ recoveryCode: String(body.recoveryCode ?? body.code ?? ''), fingerprint: auth.fingerprint });
+    setTwoFactorCookie(res, null);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_recover_reset', `remaining=${result.remainingBeforeReset}`);
+    sendJson(res, 200, { ...result, twoFactor: deps.twoFactor.getStatus(auth.fingerprint, null) });
+    return true;
+  }
+  if (pathname === '/api/status' && method === 'GET') {
+    const vaultStatus = deps.vault.getStatus();
+    sendJson(res, 200, {
+      status: 'ok',
+      startedAt: deps.startedAt,
+      client: { cn: auth.clientCn, fingerprint: auth.fingerprint, principalId: auth.principalId, principalType: auth.principalType, scopes: auth.scopes },
+      vault: vaultStatus,
+      providers: inspectProviders({ apiKeyConfigured: vaultStatus.geminiConfigured, codexConfigured: vaultStatus.codexConfigured, providerKeyNames: vaultStatus.providerKeyNames }),
+      twoFactor: deps.twoFactor.getStatus(auth.fingerprint, twoFactorToken),
+      concurrency: deps.queue.getConcurrencyConfig(),
+      interSession: deps.queue.getInterSessionConfig(),
+      crashRecoveryPolicy: deps.queue.getCrashRecoveryPolicy(),
+      federation: deps.queue.getFederationSummary(),
+      activeTaskId: deps.queue.getActiveTaskId(),
+      activeTaskIds: deps.queue.getActiveTaskIds(),
+      pendingHostActions: deps.db.countPendingHostActions(),
+      pendingApprovals: deps.db.listToolApprovals({ status: 'pending', limit: 100 }).length,
+      activeJobWatches: deps.db.countActiveJobWatches(),
+      clients: deps.vault.listClients()
+    });
+    return true;
+  }
+  if (pathname === '/api/auth/logout' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (auth.sessionIdHash) deps.db.revokeAuthSession(auth.sessionIdHash);
+    res.setHeader('Set-Cookie', buildSessionCookie(null));
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'auth_logout', auth.principalType);
+    sendJson(res, 200, { loggedOut: true });
+    return true;
+  }
+  return false;
+}
+
+async func handleTwoFactorManagementRoutes(
+  deps: AuthRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext,
+  twoFactorToken: string | null
+): Promise<boolean> {
+  if (pathname === '/api/2fa/setup' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const body = await readJsonBody(req, 8192);
+    const setup = await deps.twoFactor.beginSetup({
+      fingerprint: auth.fingerprint, label: typeof body.label === 'string' ? body.label : undefined,
+      account: typeof body.account === 'string' ? body.account : auth.clientCn,
+      issuer: typeof body.issuer === 'string' ? body.issuer : 'Milo',
+      currentCode: typeof body.currentCode === 'string' ? body.currentCode : undefined
+    });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_setup_begin', setup.label);
+    sendJson(res, 200, { setup });
+    return true;
+  }
+  if (pathname === '/api/2fa/confirm' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const body = await readJsonBody(req, 8192);
+    const result = deps.twoFactor.confirmSetup({ code: String(body.code ?? ''), fingerprint: auth.fingerprint, enforceOnMcp: typeof body.enforceOnMcp === 'boolean' ? body.enforceOnMcp : undefined });
+    setTwoFactorCookie(res, result.sessionToken);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_enabled', `codes=${result.remainingRecoveryCodes}`);
+    sendJson(res, 200, { ...result, twoFactor: deps.twoFactor.getStatus(auth.fingerprint, result.sessionToken) });
+    return true;
+  }
+  if (pathname === '/api/2fa/recovery-codes/regenerate' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const body = await readJsonBody(req, 8192);
+    const result = deps.twoFactor.regenerateRecoveryCodes({ code: String(body.code ?? ''), fingerprint: auth.fingerprint });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_recovery_regen', `codes=${result.remainingRecoveryCodes}`);
+    sendJson(res, 200, { ...result, twoFactor: deps.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
+    return true;
+  }
+  if (pathname === '/api/2fa/disable' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const body = await readJsonBody(req, 8192);
+    const result = deps.twoFactor.disable({ code: String(body.code ?? ''), fingerprint: auth.fingerprint });
+    setTwoFactorCookie(res, null);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_disabled', 'verified');
+    sendJson(res, 200, { ...result, twoFactor: deps.twoFactor.getStatus(auth.fingerprint, null) });
+    return true;
+  }
+  if (pathname === '/api/2fa/config' && method === 'PATCH') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const body = await readJsonBody(req, 8192);
+    deps.twoFactor.updateConfig({ enforceOnMcp: typeof body.enforceOnMcp === 'boolean' ? body.enforceOnMcp : undefined });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_config_update', `enforceOnMcp=${String(body.enforceOnMcp)}`);
+    sendJson(res, 200, { twoFactor: deps.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
+    return true;
+  }
+  return false;
+}
+
+async func handleVaultRoutes(
+  deps: AuthRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (pathname === '/api/vault/passphrase' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'admin:devices', res)) return true;
+    const body = await readJsonBody(req, 8192);
+    if (!deps.vault.isUnlocked()) { sendJson(res, 403, { error: 'Vault must be unlocked before setting or rotating the Vault Passphrase' }); return true; }
+    deps.vault.enrollV2Principal({ id: 'recovery:primary', kind: 'passphrase', label: 'Vault Passphrase', secretMaterial: String(body.passphrase ?? '') });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_passphrase_set', 'recovery:primary');
+    sendJson(res, 200, { vault: deps.vault.getStatus() });
+    return true;
+  }
+  if (pathname === '/api/vault/unlock' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    const passphrase = typeof body.passphrase === 'string' && body.passphrase ? body.passphrase : undefined;
+    const prfKey = typeof body.prfKey === 'string' && body.prfKey.trim() ? body.prfKey.trim() : undefined;
+    const bodyUnlockKey = typeof body.unlockKey === 'string' && body.unlockKey.trim() ? body.unlockKey.trim() : undefined;
+    if (!passphrase && !prfKey && !bodyUnlockKey && !auth.unlockKey) {
+      sendJson(res, 400, { error: 'X-Client-Unlock-Key header or passphrase required' });
+      return true;
+    }
+    if (auth.principalType === 'device_token' && !deps.requireScope(auth, 'vault:unlock', res)) return true;
+    deps.unlockVaultWithAuth(auth, { passphrase, prfKey, unlockKey: bodyUnlockKey });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_unlock', passphrase ? 'passphrase' : auth.principalType);
+    deps.queue.triggerWorker();
+    void deps.supervisor?.tick();
+    sendJson(res, 200, { vault: deps.vault.getStatus() });
+    return true;
+  }
+  if (pathname === '/api/vault/lock' && method === 'POST') {
+    if (auth.principalType === 'device_token' && !deps.requireScope(auth, 'vault:unlock', res)) return true;
+    deps.vault.lock();
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_lock', 'locked');
+    sendJson(res, 200, { vault: deps.vault.getStatus() });
+    return true;
+  }
+  return false;
+}
+
+export async func handleProtectedAuthAndVaultRoutes(
+  deps: AuthRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext,
+  twoFactorToken: string | null
+): Promise<boolean> {
+  if (await handleTwoFactorManagementRoutes(deps, req, res, pathname, method, auth, twoFactorToken)) {
+    return true;
+  }
+  if (await handleVaultRoutes(deps, req, res, pathname, method, auth)) {
+    return true;
+  }
+  if (pathname === '/api/auth/devices' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'admin:devices', res)) return true;
+    sendJson(res, 200, {
+      passkeys: deps.db.listWebAuthnCredentials().map((c) => ({ id: c.id, label: c.label, algorithm: c.algorithm, signCount: c.signCount, transports: c.transports, prfSupported: c.prfSupported, vaultBound: deps.vault.hasV2Principal(`passkey:${c.id}`), createdAt: c.createdAt, lastUsedAt: c.lastUsedAt })),
+      sessions: deps.db.listActiveAuthSessions().map((s) => ({ id: s.idHash.slice(0, 16), idHash: s.idHash, principalId: s.principalId, principalLabel: s.principalLabel, scopes: s.scopes, current: s.idHash === auth.sessionIdHash, createdAt: s.createdAt, lastSeenAt: s.lastSeenAt, expiresAt: s.expiresAt })),
+      deviceTokens: deps.db.listDeviceTokens().map((t) => ({ id: t.id, label: t.label, scopes: t.scopes, vaultBound: deps.vault.hasV2Principal(`token:${t.id}`), createdBy: t.createdBy, createdAt: t.createdAt, expiresAt: t.expiresAt, lastUsedAt: t.lastUsedAt })),
+      invites: deps.db.listAuthInvites().map((inv) => ({ id: inv.id, label: inv.label, createdBy: inv.createdBy, createdAt: inv.createdAt, expiresAt: inv.expiresAt })),
+      mtlsClients: deps.vault.listClients(),
+      vault: deps.vault.getStatus(),
+      availableScopes: ALL_AUTH_SCOPES
+    });
+    return true;
+  }
+  if (pathname === '/api/auth/tokens' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'admin:devices', res)) return true;
+    const body = await readJsonBody(req, 16 * 1024);
+    const label = String(body.label ?? '').trim();
+    if (!label || label.length > 80) { sendJson(res, 400, { error: 'Token label is required (1-80 characters)' }); return true; }
+    const scopes = normalizeScopes(body.scopes);
+    if (scopes.length === 0) { sendJson(res, 400, { error: 'At least one valid scope is required' }); return true; }
+    let expiresAt: string | null = null;
+    if (body.ttlDays !== null && body.ttlDays !== undefined && body.ttlDays !== 0) {
+      const days = Number(body.ttlDays);
+      if (!Number.isFinite(days) || days < 1.0 || days > 3650.0) { sendJson(res, 400, { error: 'ttlDays must be between 1 and 3650' }); return true; }
+      expiresAt = new Date(Date.now() + Math.trunc(days) * 86400.0 * 1000.0).toISOString();
+    } else if (body.ttlDays === undefined) {
+      expiresAt = new Date(Date.now() + 90.0 * 86400.0 * 1000.0).toISOString();
+    }
+    const minted = mintDeviceToken();
+    const record = deps.db.createDeviceToken({ id: minted.id, label, tokenHash: minted.tokenHash, scopes, createdBy: auth.principalId, expiresAt });
+    let unlockKeyOnce: string | null = null;
+    if (scopes.includes('vault:unlock') && deps.vault.isUnlocked()) {
+      const rawUnlock = crypto.randomBytes(32);
+      try {
+        deps.vault.enrollV2Principal({ id: `token:${record.id}`, kind: 'device_token', label: record.label, secretMaterial: rawUnlock });
+        unlockKeyOnce = rawUnlock.toString('base64url');
+      } finally { rawUnlock.fill(0); }
+    }
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'device_token_create', `${record.id}:${record.label}`);
+    sendJson(res, 201, {
+      token: minted.rawToken, unlockKey: unlockKeyOnce,
+      deviceToken: { id: record.id, label: record.label, scopes: record.scopes, vaultBound: Boolean(unlockKeyOnce), createdBy: record.createdBy, createdAt: record.createdAt, expiresAt: record.expiresAt }
+    });
+    return true;
+  }
+  if (pathname === '/api/auth/invites' && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'admin:devices', res)) return true;
+    const body = await readJsonBody(req, 8192);
+    const label = String(body.label ?? 'New Device').trim() || 'New Device';
+    const ttlSeconds = typeof body.ttlSeconds === 'number' ? body.ttlSeconds : 600;
+    const { raw, hash } = mintOpaqueSecret(32);
+    const invite = deps.db.createAuthInvite({ label, codeHash: hash, createdBy: auth.principalId, ttlSeconds });
+    const { origin } = resolveRequestOrigin(req.headers);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'auth_invite_create', `${invite.id}:${invite.label}`);
+    sendJson(res, 201, {
+      code: raw, enrollUrl: `${origin}/enroll#code=${encodeURIComponent(raw)}`,
+      invite: { id: invite.id, label: invite.label, expiresAt: invite.expiresAt, createdAt: invite.createdAt }
+    });
+    return true;
+  }
+  const revokeDeviceMatch = /^\/api\/auth\/devices\/([^/]+)\/([^/]+)$/.exec(pathname);
+  if (revokeDeviceMatch && method === 'DELETE') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'admin:devices', res)) return true;
+    const kind = decodeURIComponent(revokeDeviceMatch[1]);
+    const targetId = decodeURIComponent(revokeDeviceMatch[2]);
+    let revoked = false;
+    if (kind === 'passkey') {
+      revoked = deps.db.revokeWebAuthnCredential(targetId);
+      deps.db.revokeAuthSessionsByPrincipal(`passkey:${targetId}`);
+      deps.vault.revokeV2Principal(`passkey:${targetId}`);
+    } else if (kind === 'token') {
+      revoked = deps.db.revokeDeviceToken(targetId);
+      deps.vault.revokeV2Principal(`token:${targetId}`);
+    } else if (kind === 'session') {
+      revoked = deps.db.revokeAuthSession(targetId);
+    } else if (kind === 'invite') {
+      revoked = deps.db.revokeAuthInvite(targetId);
+    } else if (kind === 'mtls') {
+      revoked = deps.vault.revokeClient(targetId);
+    } else {
+      sendJson(res, 400, { error: `Unknown device kind: ${kind}` });
+      return true;
+    }
+    if (!revoked) { sendJson(res, 404, { error: 'Device or credential not found' }); return true; }
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, `auth_revoke_${kind}`, targetId.slice(0, 32));
+    sendJson(res, 200, { revoked: true, kind, id: targetId, vault: deps.vault.getStatus() });
+    return true;
+  }
+  return false;
+}

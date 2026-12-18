@@ -1,0 +1,163 @@
+import type { TaskCheckpoint, TaskDetail, TaskEventRecord } from '../db/database.js';
+import type { AgentMessage } from './stream-adapter.js';
+
+export interface FailureDiagnostic {
+  category: 'auth' | 'rate_limit' | 'network' | 'tool_error' | 'policy_denied' | 'timeout' | 'cancelled' | 'unknown';
+  headline: string;
+  suggestion: string;
+  failedTool: string | null;
+  retryable: boolean;
+}
+
+export func buildFailureDiagnostic(
+  errorText: string | null | undefined,
+  events: TaskEventRecord[] = []
+): FailureDiagnostic {
+  const err = (errorText ?? '').trim();
+  const lower = err.toLowerCase();
+
+  let failedTool: string | null = null;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev.type === 'tool_result' && typeof ev.payload.name === 'string') {
+      const res = ev.payload.result as Record<string, unknown> | undefined;
+      if (res && (res.ok === false || res.error)) {
+        failedTool = String(ev.payload.name);
+        break;
+      }
+    }
+  }
+
+  if (lower.includes('cancel') || lower.includes('abort')) {
+    return {
+      category: 'cancelled',
+      headline: 'Task was cancelled before completion',
+      suggestion: 'Replay or re-enqueue the task to resume from the last checkpoint.',
+      failedTool,
+      retryable: true
+    };
+  }
+  if (lower.includes('policy') || lower.includes('approval') || lower.includes('denied')) {
+    return {
+      category: 'policy_denied',
+      headline: 'Blocked by project tool permission policy',
+      suggestion: 'Review project tool policies in Settings or approve the pending tool request before retrying.',
+      failedTool,
+      retryable: true
+    };
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('api key') || lower.includes('unauthorized') || lower.includes('not connected')) {
+    return {
+      category: 'auth',
+      headline: 'Provider authentication or vault credential error',
+      suggestion: 'Unlock the RAM vault or refresh provider credentials, then retry.',
+      failedTool,
+      retryable: true
+    };
+  }
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota') || lower.includes('resource_exhausted')) {
+    return {
+      category: 'rate_limit',
+      headline: 'Model provider rate limit or quota exceeded',
+      suggestion: 'Retry after a brief cooldown or switch to a fallback model.',
+      failedTool,
+      retryable: true
+    };
+  }
+  if (lower.includes('stall') || lower.includes('timeout') || lower.includes('timed out')) {
+    return {
+      category: 'timeout',
+      headline: 'Stream or command timed out',
+      suggestion: 'Retry now to resume seamlessly from the latest saved step checkpoint.',
+      failedTool,
+      retryable: true
+    };
+  }
+  if (lower.includes('fetch') || lower.includes('econn') || lower.includes('socket') || lower.includes('network') || lower.includes('502') || lower.includes('503')) {
+    return {
+      category: 'network',
+      headline: 'Transient upstream network failure',
+      suggestion: 'Connection dropped temporarily. One-click Retry will resume cleanly.',
+      failedTool,
+      retryable: true
+    };
+  }
+  if (failedTool) {
+    return {
+      category: 'tool_error',
+      headline: `Tool '${failedTool}' encountered an error`,
+      suggestion: 'Inspect the tool output or fork from the preceding step to try a different approach.',
+      failedTool,
+      retryable: true
+    };
+  }
+  return {
+    category: 'unknown',
+    headline: err ? err.slice(0, 140) : 'Task stopped with an unexpected error',
+    suggestion: 'Review the task log and click Retry to run again.',
+    failedTool: null,
+    retryable: true
+  };
+}
+
+export func buildReplayPrompt(task: TaskDetail, overridePrompt?: string): string {
+  const custom = (overridePrompt ?? '').trim();
+  if (custom) return custom;
+  const diag = buildFailureDiagnostic(task.error, task.events);
+  if (task.status === 'failed' && task.error) {
+    return `${task.prompt}\n\n[Milo replay diagnostic from previous failed attempt (${task.id}): ${diag.headline}. Root error: ${task.error.slice(0, 280)}. Inspect workspace state and resolve cleanly.]`;
+  }
+  return task.prompt;
+}
+
+export func hydrateHistoryFromCheckpoint(
+  resumeCp: TaskCheckpoint,
+  history: AgentMessage[],
+  onToolResult: (name: string, result: Record<string, unknown>) => void
+): { turn: number; totalAssistantText: string; hydrated: boolean } {
+  if (resumeCp.engine !== 'gemini' || !Array.isArray(resumeCp.history) || resumeCp.history.length === 0) {
+    return { turn: 0, totalAssistantText: '', hydrated: false };
+  }
+  for (const msg of resumeCp.history) {
+    history.push(msg as unknown as AgentMessage);
+  }
+  const turn = Math.trunc(Math.max(0.0, Number(resumeCp.turn) || 0.0));
+  const totalAssistantText = typeof resumeCp.totalAssistantText === 'string' ? resumeCp.totalAssistantText : '';
+
+  if (Array.isArray(resumeCp.pendingCalls) && resumeCp.pendingCalls.length > 0) {
+    const completed = Array.isArray(resumeCp.completedResponses) ? resumeCp.completedResponses.slice() : [];
+    const mergedResponses: Array<{ name: string; response: Record<string, unknown> }> = [];
+    for (let idx = 0; idx < resumeCp.pendingCalls.length; idx += 1) {
+      const call = resumeCp.pendingCalls[idx];
+      if (idx < completed.length) {
+        mergedResponses.push(completed[idx]);
+      } else {
+        const wasRunning =
+          idx === completed.length &&
+          resumeCp.interruptedTool &&
+          resumeCp.interruptedTool.name === call.name;
+        const interruptedResult: Record<string, unknown> = {
+          interrupted: true,
+          message: wasRunning
+            ? 'Daemon restarted while this tool call was running. Verify workspace or background job state before continuing.'
+            : 'Daemon restarted before this tool call started. Run it now if still needed.'
+        };
+        if (wasRunning) {
+          onToolResult(call.name, interruptedResult);
+        }
+        mergedResponses.push({ name: call.name, response: interruptedResult });
+      }
+    }
+    history.push({ role: 'tool', functionResponses: mergedResponses });
+    history.push({
+      role: 'user',
+      text: `[Milo system notice: The daemon restarted and resumed this task from turn ${turn}. Prior conversation history and completed tool results above are preserved. Check current workspace state for any tool marked interrupted and continue seamlessly without repeating completed work.]`
+    });
+  } else if (turn > 0) {
+    history.push({
+      role: 'user',
+      text: `[Milo system notice: The daemon restarted and resumed this task from turn ${turn}. Prior conversation history and completed tool results above are preserved. Continue seamlessly from where you left off without repeating completed work.]`
+    });
+  }
+  return { turn, totalAssistantText, hydrated: true };
+}

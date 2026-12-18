@@ -1,0 +1,510 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  normalizeExecutionHost,
+  resolveDefaultLocalHost,
+  type ExecutionTarget,
+  type HostOs
+} from '../federation.js';
+import type { CheckpointsRepo } from './checkpoints_repo.js';
+import type { EventsRepo } from './events_repo.js';
+import type { SearchRepo } from './search_repo.js';
+import type { SessionsRepo } from './sessions_repo.js';
+import {
+  asTaskStatus,
+  type CrashRecoveryPolicy,
+  type TaskDetail,
+  type TaskRecord,
+  type TaskStatus
+} from './types.js';
+
+export class TasksRepo {
+  private db: DatabaseSync;
+  private sessions: SessionsRepo;
+  private events: EventsRepo;
+  private search: SearchRepo;
+  private checkpoints: CheckpointsRepo;
+
+  constructor(
+    db: DatabaseSync,
+    sessions: SessionsRepo,
+    events: EventsRepo,
+    search: SearchRepo,
+    checkpoints: CheckpointsRepo
+  ) {
+    this.db = db;
+    this.sessions = sessions;
+    this.events = events;
+    this.search = search;
+    this.checkpoints = checkpoints;
+  }
+
+  notificationTarget(id: string) {
+    return this.db
+      .prepare('SELECT notify_fp AS fingerprint, session_id AS sessionId FROM tasks WHERE id = ? AND notify_fp IS NOT NULL')
+      .get(id) as { fingerprint: string; sessionId: string | null } | undefined;
+  }
+
+  getTaskNotifyFingerprint(id: string): string | null {
+    const row = this.db.prepare('SELECT notify_fp FROM tasks WHERE id = ?').get(id) as { notify_fp?: string | null } | undefined;
+    return row?.notify_fp ? String(row.notify_fp) : null;
+  }
+
+  recoverInterruptedTasks(opts?: { onlyOwnerId?: string; policy?: CrashRecoveryPolicy }): number {
+    const policy: CrashRecoveryPolicy = opts?.policy ?? 'auto_resume';
+    if (policy === 'mark_failed') {
+      const now = new Date().toISOString();
+      const reason = 'Interrupted by unexpected daemon crash (recovery policy: mark_failed). Click Retry to re-run.';
+      const info = opts?.onlyOwnerId
+        ? this.db
+            .prepare(`
+              UPDATE tasks
+              SET status = 'failed', completed_at = ?, next_retry_at = NULL, error = ?, owner_id = NULL
+              WHERE status = 'running' AND owner_id = ?
+            `)
+            .run(now, reason, opts.onlyOwnerId)
+        : this.db
+            .prepare(`
+              UPDATE tasks
+              SET status = 'failed', completed_at = ?, next_retry_at = NULL, error = ?, owner_id = NULL
+              WHERE status = 'running'
+            `)
+            .run(now, reason);
+      return Number(info.changes);
+    }
+
+    if (opts?.onlyOwnerId) {
+      const info = this.db
+        .prepare(`
+          UPDATE tasks
+          SET status = 'queued', started_at = NULL, next_retry_at = NULL, owner_id = NULL
+          WHERE status = 'running' AND owner_id = ?
+        `)
+        .run(opts.onlyOwnerId);
+      return Number(info.changes);
+    }
+    const info = this.db
+      .prepare(`
+        UPDATE tasks
+        SET status = 'queued', started_at = NULL, next_retry_at = NULL, owner_id = NULL
+        WHERE status = 'running'
+      `)
+      .run();
+    return Number(info.changes);
+  }
+
+  claimTaskForExecution(id: string, ownerId: string): boolean {
+    const now = new Date().toISOString();
+    const info = this.db
+      .prepare(`
+        UPDATE tasks
+        SET status = 'running',
+            started_at = COALESCE(started_at, ?),
+            next_retry_at = NULL,
+            error = NULL,
+            owner_id = ?
+        WHERE id = ? AND status = 'queued'
+      `)
+      .run(now, ownerId, id);
+    return Number(info.changes) > 0.0;
+  }
+
+  pauseTaskForRestart(id: string, ownerId?: string): TaskRecord | null {
+    if (ownerId) {
+      this.db
+        .prepare(`
+          UPDATE tasks
+          SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL
+          WHERE id = ? AND status = 'running' AND (owner_id = ? OR owner_id IS NULL)
+        `)
+        .run(id, ownerId);
+    } else {
+      this.db
+        .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL WHERE id = ? AND status = 'running'`)
+        .run(id);
+    }
+    return this.getTask(id);
+  }
+
+  pauseTasksOwnedBy(ownerId: string, taskIds: string[] = []): string[] {
+    const cleanIds = taskIds.filter((id) => typeof id === 'string' && id.trim().length > 0);
+    const paused: string[] = [];
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const candidates = new Set<string>();
+      const ownedRows = this.db
+        .prepare(`SELECT id FROM tasks WHERE status = 'running' AND owner_id = ?`)
+        .all(ownerId) as Array<{ id: string }>;
+      for (const r of ownedRows) candidates.add(String(r.id));
+      if (cleanIds.length > 0) {
+        const placeholders = cleanIds.map(() => '?').join(', ');
+        const idRows = this.db
+          .prepare(`SELECT id FROM tasks WHERE status = 'running' AND id IN (${placeholders}) AND (owner_id = ? OR owner_id IS NULL)`)
+          .all(...cleanIds, ownerId) as Array<{ id: string }>;
+        for (const r of idRows) candidates.add(String(r.id));
+      }
+      const updateStmt = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL
+        WHERE id = ? AND status = 'running' AND (owner_id = ? OR owner_id IS NULL)
+      `);
+      for (const id of candidates) {
+        const info = updateStmt.run(id, ownerId);
+        if (Number(info.changes) > 0.0) paused.push(id);
+      }
+      this.db.exec('COMMIT');
+      return paused;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        # ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  scheduleTaskRetry(id: string, nextRetryAt: string, lastError: string): TaskRecord | null {
+    this.db
+      .prepare(`
+        UPDATE tasks
+        SET status = 'queued', started_at = NULL, retry_count = retry_count + 1,
+            next_retry_at = ?, last_error = ?, error = NULL, owner_id = NULL
+        WHERE id = ?
+      `)
+      .run(nextRetryAt, lastError, id);
+    return this.getTask(id);
+  }
+
+  clearTaskRetryBackoff(id: string): TaskRecord | null {
+    this.db.prepare(`UPDATE tasks SET next_retry_at = NULL WHERE id = ? AND status = 'queued'`).run(id);
+    return this.getTask(id);
+  }
+
+  updateTaskModel(id: string, model: string, effort?: string): TaskRecord | null {
+    if (effort !== undefined) {
+      this.db.prepare(`UPDATE tasks SET model = ?, effort = ? WHERE id = ?`).run(model, effort, id);
+    } else {
+      this.db.prepare(`UPDATE tasks SET model = ? WHERE id = ?`).run(model, id);
+    }
+    return this.getTask(id);
+  }
+
+  getSoonestRetryAt(): string | null {
+    const row = this.db
+      .prepare(`SELECT MIN(next_retry_at) AS soonest FROM tasks WHERE status = 'queued' AND next_retry_at IS NOT NULL`)
+      .get() as { soonest?: string | null } | undefined;
+    return row?.soonest ? String(row.soonest) : null;
+  }
+
+  getTaskByClientRequestId(clientRequestId: string): TaskRecord | null {
+    const clean = clientRequestId.trim();
+    if (!clean) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1`)
+      .get(clean) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
+  }
+
+  createTask(input: {
+    prompt: string;
+    model: string;
+    thinkingBudget: number;
+    effort?: string;
+    notifyFingerprint?: string;
+    liveSearch?: boolean;
+    attachments?: TaskRecord['attachments'];
+    clientCn: string;
+    sessionId?: string | null;
+    clientRequestId?: string | null;
+    maxRetries?: number;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
+    injectionDepth?: number;
+    injectionSourceSessionId?: string | null;
+  }): TaskRecord {
+    const clientRequestId = input.clientRequestId && input.clientRequestId.trim()
+      ? input.clientRequestId.trim().slice(0, 128)
+      : null;
+    if (clientRequestId) {
+      const existing = this.getTaskByClientRequestId(clientRequestId);
+      if (existing) return existing!;
+    }
+    const id = `tsk_${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date().toISOString();
+    const maxRow = this.db
+      .prepare(`SELECT COALESCE(MAX(position), 0) AS max_pos FROM tasks WHERE status = 'queued'`)
+      .get() as { max_pos: number };
+    const position = Number(maxRow.max_pos) + 1.0;
+    const sessionId = input.sessionId ?? null;
+    const maxRetries = typeof input.maxRetries === 'number' && Number.isFinite(input.maxRetries)
+      ? Math.max(0.0, Math.min(100.0, Math.trunc(input.maxRetries)))
+      : 20.0;
+    const existingSession = sessionId ? this.sessions.getSession(sessionId) : null;
+    const hasExplicitHost =
+      input.executionTarget !== undefined ||
+      input.hostName !== undefined ||
+      input.hostOs !== undefined ||
+      input.peerId !== undefined;
+    const host = hasExplicitHost
+      ? normalizeExecutionHost({
+          executionTarget: input.executionTarget,
+          hostName: input.hostName,
+          hostOs: input.hostOs,
+          peerId: input.peerId
+        })
+      : (existingSession && existingSession.executionTarget === 'federated'
+          ? {
+              executionTarget: existingSession.executionTarget,
+              hostName: existingSession.hostName,
+              hostOs: existingSession.hostOs,
+              peerId: existingSession.peerId
+            }
+          : normalizeExecutionHost(undefined));
+
+    const injectionDepth =
+      typeof input.injectionDepth === 'number' && Number.isFinite(input.injectionDepth) && input.injectionDepth > 0.0
+        ? Math.trunc(input.injectionDepth)
+        : 0.0;
+    const injectionSourceSessionId = input.injectionSourceSessionId ?? null;
+
+    this.db
+      .prepare(`
+        INSERT INTO tasks (id, session_id, prompt, status, position, model, thinking_budget, effort, attachments, client_cn, client_request_id, execution_target, host_name, host_os, peer_id, injection_depth, injection_source_session_id, retry_count, max_retries, next_retry_at, last_error, created_at, notify_fp, live_search)
+        VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?)
+      `)
+      .run(
+        id, sessionId, input.prompt, position, input.model, input.thinkingBudget,
+        input.effort ?? null, input.attachments ? JSON.stringify(input.attachments) : null,
+        input.clientCn, clientRequestId, host.executionTarget, host.hostName, host.hostOs,
+        host.peerId, injectionDepth, injectionSourceSessionId, maxRetries, now,
+        input.notifyFingerprint ?? null, input.liveSearch ? 1 : 0
+      );
+
+    if (sessionId) {
+      this.db
+        .prepare(`UPDATE sessions SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ?, updated_at = ? WHERE id = ?`)
+        .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, now, sessionId);
+      const ses = existingSession ?? this.sessions.getSession(sessionId);
+      if (ses && ses.title === 'New session') {
+        const autoTitle = input.prompt.replace(/\s+/g, ' ').trim().slice(0, 40);
+        this.sessions.renameSession(sessionId, autoTitle);
+      }
+    }
+
+    this.search.syncTask(id, '');
+    return this.getTask(id)!;
+  }
+
+  getSessionActiveTask(sessionId: string): TaskRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM tasks WHERE session_id = ? AND status = 'running' LIMIT 1`)
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
+  }
+
+  getSessionNextQueuedTask(sessionId: string): TaskRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM tasks WHERE session_id = ? AND status = 'queued' ORDER BY position ASC, created_at ASC LIMIT 1`)
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
+  }
+
+  getLatestSessionModel(sessionId: string): string | null {
+    const row = this.db
+      .prepare(`SELECT model FROM tasks WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+      .get(sessionId) as { model?: string } | undefined;
+    return row?.model ? String(row.model) : null;
+  }
+
+  updateTaskExecutionHost(
+    taskId: string,
+    input: { executionTarget?: ExecutionTarget; hostName?: string; hostOs?: HostOs; peerId?: string | null }
+  ): TaskRecord | null {
+    const existing = this.getTask(taskId);
+    if (!existing) return null;
+    const host = normalizeExecutionHost(input);
+    this.db
+      .prepare(`UPDATE tasks SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ? WHERE id = ?`)
+      .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, taskId);
+    if (existing.sessionId) {
+      this.db
+        .prepare(`UPDATE sessions SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ?, updated_at = ? WHERE id = ?`)
+        .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, new Date().toISOString(), existing.sessionId);
+    }
+    return this.getTask(taskId);
+  }
+
+  getTask(id: string): TaskRecord | null {
+    const row = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
+  }
+
+  listTasks(limit = 100, sessionId?: string): TaskRecord[] {
+    const sql = sessionId
+      ? `SELECT * FROM tasks WHERE session_id = ? ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN status = 'queued' THEN position ELSE 0 END ASC, COALESCE(completed_at, created_at) DESC, created_at DESC LIMIT ?`
+      : `SELECT * FROM tasks ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN status = 'queued' THEN position ELSE 0 END ASC, COALESCE(completed_at, created_at) DESC, created_at DESC LIMIT ?`;
+    const rows = (sessionId ? this.db.prepare(sql).all(sessionId, limit) : this.db.prepare(sql).all(limit)) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  listRecentTerminalTasks(limit = 20): TaskRecord[] {
+    const safeLimit = Math.max(1.0, Math.min(100.0, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(`SELECT * FROM tasks WHERE status IN ('completed', 'failed') ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC LIMIT ?`)
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false): TaskRecord | null {
+    const nowIso = new Date().toISOString();
+    const clauses: string[] = [`status = 'queued'`, `(next_retry_at IS NULL OR next_retry_at <= ?)`];
+    const params: string[] = [nowIso];
+    if (excludeSessionKeys.length > 0) {
+      clauses.push(`COALESCE(session_id, '__global__') NOT IN (${excludeSessionKeys.map(() => '?').join(', ')})`);
+      for (const k of excludeSessionKeys) params.push(k);
+    }
+    if (excludeCodex) clauses.push(`model != 'codex' AND model NOT LIKE 'codex:%'`);
+    const row = this.db
+      .prepare(`SELECT * FROM tasks WHERE ${clauses.join(' AND ')} ORDER BY position ASC, created_at ASC LIMIT 1`)
+      .get(...params) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
+  }
+
+  getRunningTask(): TaskRecord | null {
+    const row = this.db.prepare(`SELECT * FROM tasks WHERE status = 'running' LIMIT 1`).get() as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
+  }
+
+  countActiveOrQueued(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE status IN ('queued', 'running')`).get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  updateTaskStatus(id: string, status: TaskStatus, error: string | null = null, ownerId?: string | null): TaskRecord | null {
+    const now = new Date().toISOString();
+    if (status === 'running') {
+      if (ownerId !== undefined) {
+        this.db
+          .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL, owner_id = ? WHERE id = ?`)
+          .run(status, now, ownerId, id);
+      } else {
+        this.db
+          .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL WHERE id = ?`)
+          .run(status, now, id);
+      }
+    } else if (status === 'completed') {
+      this.db
+        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, last_error = NULL, error = ?, owner_id = NULL WHERE id = ?`)
+        .run(status, now, error, id);
+    } else if (status === 'failed' || status === 'cancelled') {
+      this.db
+        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, error = ?, owner_id = NULL WHERE id = ?`)
+        .run(status, now, error, id);
+    } else {
+      this.db.prepare(`UPDATE tasks SET status = ?, error = ?, owner_id = NULL WHERE id = ?`).run(status, error, id);
+    }
+    this.search.syncTask(id);
+    return this.getTask(id);
+  }
+
+  reorderQueuedTasks(orderedIds: string[], sessionId?: string): TaskRecord[] {
+    const scopeSession = typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId.trim() : null;
+    const selectQueued = this.db.prepare(`SELECT id, session_id FROM tasks WHERE status = 'queued' ORDER BY position ASC, created_at ASC`);
+    const update = this.db.prepare(`UPDATE tasks SET position = ? WHERE id = ? AND status = 'queued'`);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const queued = selectQueued.all() as Array<{ id: string; session_id: string | null }>;
+      const queuedMap = new Map<string, string | null>();
+      for (const q of queued) queuedMap.set(q.id, q.session_id ? String(q.session_id) : null);
+
+      const validOrdered: string[] = [];
+      const validSet = new Set<string>();
+      for (const id of orderedIds) {
+        if (!queuedMap.has(id) || validSet.has(id)) continue;
+        if (scopeSession !== null && queuedMap.get(id) !== scopeSession) continue;
+        validOrdered.push(id);
+        validSet.add(id);
+      }
+
+      const finalOrder = queued.map((q) => q.id);
+      if (validOrdered.length > 0) {
+        const occupiedSlots: int[] = [];
+        for (let i: int = 0; i < queued.length; i += 1) {
+          if (validSet.has(queued[i].id)) occupiedSlots.push(i);
+        }
+        for (let k: int = 0; k < occupiedSlots.length; k += 1) {
+          finalOrder[occupiedSlots[k]] = validOrdered[k];
+        }
+      }
+
+      finalOrder.forEach((id, idx) => update.run(idx + 1, id));
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.listTasks();
+  }
+
+  deleteTask(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM tasks WHERE id = ?`).run(id);
+    this.search.removeTask(id);
+    return Number(info.changes) > 0.0;
+  }
+
+  getTaskDetail(id: string): TaskDetail | null {
+    const task = this.getTask(id);
+    if (!task) return null;
+    return {
+      ...task,
+      events: this.events.getTaskEvents(id),
+      steerings: this.checkpoints.getAllSteerings(id)
+    };
+  }
+
+  private mapTask(r: Record<string, unknown>): TaskRecord {
+    const localDef = resolveDefaultLocalHost();
+    const host = normalizeExecutionHost(
+      {
+        executionTarget: r.execution_target,
+        hostName: r.host_name,
+        hostOs: r.host_os,
+        peerId: r.peer_id
+      },
+      localDef
+    );
+    return {
+      id: String(r.id),
+      sessionId: r.session_id ? String(r.session_id) : null,
+      prompt: String(r.prompt),
+      status: asTaskStatus(r.status),
+      position: Number(r.position),
+      model: String(r.model),
+      thinkingBudget: Number(r.thinking_budget),
+      liveSearch: Boolean(r.live_search),
+      attachments: r.attachments ? JSON.parse(String(r.attachments)) : undefined,
+      effort: r.effort ? String(r.effort) : undefined,
+      clientCn: String(r.client_cn),
+      clientRequestId: r.client_request_id ? String(r.client_request_id) : null,
+      executionTarget: host.executionTarget,
+      hostName: host.hostName,
+      hostOs: host.hostOs,
+      peerId: host.peerId,
+      injectionDepth: Number(r.injection_depth ?? 0),
+      injectionSourceSessionId: r.injection_source_session_id ? String(r.injection_source_session_id) : null,
+      retryCount: Number(r.retry_count ?? 0),
+      maxRetries: Number(r.max_retries ?? 20),
+      nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
+      lastError: r.last_error ? String(r.last_error) : null,
+      ownerId: r.owner_id ? String(r.owner_id) : null,
+      createdAt: String(r.created_at),
+      startedAt: r.started_at ? String(r.started_at) : null,
+      completedAt: r.completed_at ? String(r.completed_at) : null,
+      error: r.error ? String(r.error) : null
+    };
+  }
+}

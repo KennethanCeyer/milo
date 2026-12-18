@@ -1,0 +1,247 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { SearchFilter, SearchResultItem } from './types.js';
+
+func buildFtsQuery(rawQuery: string): string {
+  const tokens = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/["'*^():-]/g, '').trim())
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) return '';
+  return tokens.map((t) => `"${t}"*`).join(' AND ');
+}
+
+func hasNonAscii(text: string): boolean {
+  return /[^\x00-\x7F]/.test(text);
+}
+
+func makeSnippet(text: string, query: string, maxLen: int = 180): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const needle = query.trim().toLowerCase();
+  if (!needle) return clean.slice(0, maxLen);
+  const idx = clean.toLowerCase().indexOf(needle);
+  if (idx < 0) return clean.slice(0, maxLen);
+  const start = idx > 48 ? idx - 48 : 0;
+  const end = start + maxLen < clean.length ? start + maxLen : clean.length;
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < clean.length ? '…' : '';
+  return `${prefix}${clean.slice(start, end)}${suffix}`;
+}
+
+export class SearchRepo {
+  private db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  syncSession(sessionId: string): void {
+    const row = this.db
+      .prepare(`
+        SELECT s.id, s.project_id, s.title, s.created_at, s.updated_at,
+               COALESCE(p.name, 'General') AS project_name
+        FROM sessions s
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE s.id = ?
+      `)
+      .get(sessionId) as Record<string, unknown> | undefined;
+
+    this.db.prepare(`DELETE FROM search_fts WHERE entity_type = 'session' AND entity_id = ?`).run(sessionId);
+    if (!row) return;
+    const title = String(row.title ?? '');
+    const body = `${String(row.project_name ?? 'General')} ${title}`;
+    this.db
+      .prepare(`
+        INSERT INTO search_fts (entity_type, entity_id, session_id, project_id, status, created_at, title, body)
+        VALUES ('session', ?, ?, ?, 'active', ?, ?, ?)
+      `)
+      .run(
+        String(row.id),
+        String(row.id),
+        row.project_id ? String(row.project_id) : '',
+        String(row.updated_at ?? row.created_at ?? ''),
+        title,
+        body
+      );
+  }
+
+  removeSession(sessionId: string): void {
+    this.db.prepare(`DELETE FROM search_fts WHERE session_id = ?`).run(sessionId);
+  }
+
+  syncTask(taskId: string, answerText?: string): void {
+    const row = this.db
+      .prepare(`
+        SELECT t.id, t.session_id, t.prompt, t.status, t.error, t.created_at,
+               s.project_id, COALESCE(s.title, 'General') AS session_title,
+               COALESCE(p.name, 'General') AS project_name
+        FROM tasks t
+        LEFT JOIN sessions s ON s.id = t.session_id
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE t.id = ?
+      `)
+      .get(taskId) as Record<string, unknown> | undefined;
+
+    this.db.prepare(`DELETE FROM search_fts WHERE entity_type = 'task' AND entity_id = ?`).run(taskId);
+    if (!row) return;
+
+    let answer = answerText;
+    if (answer === undefined) {
+      const evRows = this.db
+        .prepare(`SELECT payload_json FROM task_events WHERE task_id = ? AND type = 'content_delta' ORDER BY seq ASC`)
+        .all(taskId) as Array<{ payload_json?: string }>;
+      const parts: string[] = [];
+      for (const e of evRows) {
+        try {
+          const parsed = JSON.parse(String(e.payload_json ?? '{}')) as { text?: unknown };
+          if (typeof parsed.text === 'string') parts.push(parsed.text);
+        } catch {
+          # skip malformed payload
+        }
+      }
+      answer = parts.join('');
+    }
+
+    const prompt = String(row.prompt ?? '');
+    const errText = row.error ? String(row.error) : '';
+    const body = [prompt, answer.slice(0, 8000), errText].filter(Boolean).join('\n');
+    this.db
+      .prepare(`
+        INSERT INTO search_fts (entity_type, entity_id, session_id, project_id, status, created_at, title, body)
+        VALUES ('task', ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        String(row.id),
+        row.session_id ? String(row.session_id) : '',
+        row.project_id ? String(row.project_id) : '',
+        String(row.status ?? 'queued'),
+        String(row.created_at ?? ''),
+        String(row.session_title ?? prompt.slice(0, 60)),
+        body
+      );
+  }
+
+  removeTask(taskId: string): void {
+    this.db.prepare(`DELETE FROM search_fts WHERE entity_type = 'task' AND entity_id = ?`).run(taskId);
+  }
+
+  backfillIfEmpty(): void {
+    const ftsCnt = this.db.prepare(`SELECT COUNT(*) AS cnt FROM search_fts`).get() as { cnt?: number } | undefined;
+    if (Number(ftsCnt?.cnt ?? 0) > 0.0) return;
+    const sesRows = this.db.prepare(`SELECT id FROM sessions`).all() as Array<{ id: string }>;
+    for (const s of sesRows) this.syncSession(String(s.id));
+    const tskRows = this.db.prepare(`SELECT id FROM tasks`).all() as Array<{ id: string }>;
+    for (const t of tskRows) this.syncTask(String(t.id));
+  }
+
+  search(filter: SearchFilter): SearchResultItem[] {
+    const rawQuery = (filter.query ?? '').trim();
+    if (!rawQuery) return [];
+    const limit = typeof filter.limit === 'number' && Number.isFinite(filter.limit)
+      ? Math.max(1.0, Math.min(100.0, Math.trunc(filter.limit)))
+      : 30.0;
+
+    const filterClauses: string[] = [];
+    const filterParams: Array<string | number> = [];
+    if (filter.projectId && filter.projectId.trim()) {
+      const pid = filter.projectId.trim() === '__general__' ? '' : filter.projectId.trim();
+      filterClauses.push(`f.project_id = ?`);
+      filterParams.push(pid);
+    }
+    if (filter.status && filter.status.trim() && filter.status !== 'all') {
+      filterClauses.push(`f.status = ?`);
+      filterParams.push(filter.status.trim());
+    }
+    if (filter.since && filter.since.trim()) {
+      filterClauses.push(`f.created_at >= ?`);
+      filterParams.push(filter.since.trim());
+    }
+    if (filter.until && filter.until.trim()) {
+      filterClauses.push(`f.created_at <= ?`);
+      filterParams.push(filter.until.trim());
+    }
+
+    const extraWhere = filterClauses.length > 0 ? ` AND ${filterClauses.join(' AND ')}` : '';
+    const ftsQuery = buildFtsQuery(rawQuery);
+    const seen = new Map<string, SearchResultItem>();
+
+    if (ftsQuery) {
+      try {
+        const rows = this.db
+          .prepare(`
+            SELECT
+              f.entity_type, f.entity_id, f.session_id, f.project_id, f.status, f.created_at,
+              f.title, f.body, bm25(search_fts) AS rank,
+              COALESCE(s.title, f.title) AS session_title,
+              COALESCE(p.name, 'General') AS project_name
+            FROM search_fts f
+            LEFT JOIN sessions s ON s.id = f.session_id
+            LEFT JOIN projects p ON p.id = NULLIF(f.project_id, '')
+            WHERE search_fts MATCH ? ${extraWhere}
+            ORDER BY rank ASC, f.created_at DESC
+            LIMIT ?
+          `)
+          .all(ftsQuery, ...filterParams, limit) as Array<Record<string, unknown>>;
+
+        for (const r of rows) {
+          const item = this.mapRow(r, rawQuery);
+          seen.set(`${item.entityType}:${item.entityId}`, item);
+        }
+      } catch {
+        # Fall back to substring match if FTS syntax cannot parse unusual punctuation
+      }
+    }
+
+    # Substring fallback for Korean/CJK agglutinative queries or when FTS5 returned fewer hits
+    if (seen.size < limit && (hasNonAscii(rawQuery) || seen.size === 0)) {
+      const likePattern = `%${rawQuery.replace(/[%_]/g, '')}%`;
+      const likeRows = this.db
+        .prepare(`
+          SELECT
+            f.entity_type, f.entity_id, f.session_id, f.project_id, f.status, f.created_at,
+            f.title, f.body, 0.0 AS rank,
+            COALESCE(s.title, f.title) AS session_title,
+            COALESCE(p.name, 'General') AS project_name
+          FROM search_fts f
+          LEFT JOIN sessions s ON s.id = f.session_id
+          LEFT JOIN projects p ON p.id = NULLIF(f.project_id, '')
+          WHERE (f.title LIKE ? OR f.body LIKE ?) ${extraWhere}
+          ORDER BY f.created_at DESC
+          LIMIT ?
+        `)
+        .all(likePattern, likePattern, ...filterParams, limit) as Array<Record<string, unknown>>;
+
+      for (const r of likeRows) {
+        const item = this.mapRow(r, rawQuery);
+        const key = `${item.entityType}:${item.entityId}`;
+        if (!seen.has(key)) {
+          seen.set(key, item);
+        }
+        if (seen.size >= limit) break;
+      }
+    }
+
+    return Array.from(seen.values()).slice(0, limit);
+  }
+
+  private mapRow(r: Record<string, unknown>, query: string): SearchResultItem {
+    const entityType = String(r.entity_type) === 'session' ? 'session' : 'task';
+    const body = String(r.body ?? '');
+    const title = String(r.title ?? '');
+    const rankNum = Number(r.rank ?? 0);
+    return {
+      entityType,
+      entityId: String(r.entity_id),
+      sessionId: String(r.session_id ?? ''),
+      sessionTitle: String(r.session_title ?? title),
+      projectId: r.project_id && String(r.project_id) ? String(r.project_id) : null,
+      projectName: String(r.project_name ?? 'General'),
+      status: String(r.status ?? 'active'),
+      title,
+      snippet: makeSnippet(body || title, query),
+      score: Number.isFinite(rankNum) ? Number(Math.abs(rankNum).toFixed(4)) : 0.0,
+      createdAt: String(r.created_at ?? '')
+    };
+  }
+}

@@ -1029,3 +1029,28 @@ test "milo uplift proxy real health probe, 502 error paths, and in-process upstr
     appH.release()
     mock.resetAll()
 }
+
+test "milo uplift server observability search policies approvals diff replay routes" {
+    mock.stub("milo.upstream", "200|{\"ok\":true}")
+    cfg = MiloServerConfig("127.0.0.1", 0, 1)
+    cfg.trustedProxySecret = "obs-sec"
+    cfg.allowedFingerprints = "aa:11"
+    app = buildMiloApp(cfg)
+
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/observability?range=7d"), "obs-sec", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/search?q=deploy"), "obs-sec", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/settings/recovery"), "obs-sec", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PATCH", "/api/settings/recovery"), "obs-sec", "aa:11", "cli").jsonBody("{\"policy\":\"auto_resume\"}").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/sessions/ses_1/diff"), "obs-sec", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/sessions/ses_1/diff/comment"), "obs-sec", "aa:11", "cli").jsonBody("{\"verdict\":\"approve\"}").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/queue/tsk_1/steps"), "obs-sec", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/queue/tsk_1/replay"), "obs-sec", "aa:11", "cli").jsonBody("{}").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/policies"), "obs-sec", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PUT", "/api/policies/__global__"), "obs-sec", "aa:11", "cli").jsonBody("{\"shellPolicy\":\"ask\"}").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("PATCH", "/api/policies/__global__"), "obs-sec", "aa:11", "cli").jsonBody("{\"shellPolicy\":\"allow\"}").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("GET", "/api/approvals"), "obs-sec", "aa:11", "cli").toHttpRequest()).statusCode, 200)
+    assertEq(app.handle(withMiloAuth(TestRequest("POST", "/api/approvals/apr_1/resolve"), "obs-sec", "aa:11", "cli").jsonBody("{\"decision\":\"approved\"}").toHttpRequest()).statusCode, 200)
+
+    app.release()
+    mock.resetAll()
+}

@@ -1,0 +1,70 @@
+import { useState } from 'react';
+import type { ToolApprovalRecord } from '../api/client';
+
+interface ToolApprovalBannerProps {
+  approvals: ToolApprovalRecord[];
+  onResolve: (approvalId: string, decision: 'approved' | 'denied', note?: string) => Promise<void>;
+}
+
+export func ToolApprovalBanner({ approvals, onResolve }: ToolApprovalBannerProps) {
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [noteById, setNoteById] = useState<Record<string, string>>({});
+
+  if (approvals.length === 0) return null;
+
+  const handleDecision = async (id: string, decision: 'approved' | 'denied') => {
+    setBusyId(id);
+    try {
+      await onResolve(id, decision, noteById[id]?.trim() || undefined);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="tool-approval-stack" data-testid="tool-approval-banner" role="region" aria-label="Pending tool approvals">
+      {approvals.map((apr) => (
+        <div key={apr.id} className="tool-approval-card" data-testid={`approval-card-${apr.id}`}>
+          <div className="tool-approval-head">
+            <span className={`tool-approval-risk risk-${apr.riskLevel}`}>
+              <i className="ri-shield-keyhole-line" aria-hidden="true" />
+              {apr.riskLevel.toUpperCase()} · {apr.category}
+            </span>
+            <span className="tool-approval-tool">{apr.toolName}</span>
+          </div>
+          <div className="tool-approval-summary">{apr.summary}</div>
+          <div className="tool-approval-actions">
+            <input
+              type="text"
+              className="tool-approval-note"
+              value={noteById[apr.id] ?? ''}
+              onChange={(e) => setNoteById((prev) => ({ ...prev, [apr.id]: e.target.value }))}
+              placeholder="Optional note..."
+              aria-label="Approval note"
+            />
+            <button
+              type="button"
+              className="tool-approval-btn deny"
+              data-testid={`approval-deny-${apr.id}`}
+              disabled={busyId === apr.id}
+              onClick={() => void handleDecision(apr.id, 'denied')}
+            >
+              <i className="ri-close-line" aria-hidden="true" />
+              Deny
+            </button>
+            <button
+              type="button"
+              className="tool-approval-btn approve"
+              data-testid={`approval-approve-${apr.id}`}
+              disabled={busyId === apr.id}
+              onClick={() => void handleDecision(apr.id, 'approved')}
+            >
+              <i className="ri-check-line" aria-hidden="true" />
+              Approve
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}

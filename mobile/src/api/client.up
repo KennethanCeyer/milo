@@ -1,1024 +1,258 @@
-export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-export type ExecutionTarget = 'local' | 'federated';
-export type HostOs = 'windows' | 'macos' | 'linux' | 'cloud';
-export type FederationPeerStatus = 'online' | 'idle' | 'offline';
+import {
+  ApiHttpTransport,
+  ApiRequestError,
+  bootstrapPairFromHash,
+  getStoredServerUrl,
+  getStoredTwoFactorToken,
+  getStoredUnlockKey,
+  isRetryableClientError,
+  setStoredServerUrl,
+  setStoredTwoFactorToken,
+  setStoredUnlockKey,
+  type UnauthorizedInfo
+} from './http';
+import { subscribeDaemonEvents, type SseSubscriptionHandlers } from './eventsApi';
+import type {
+  AuthDevicesResponse,
+  AuthScope,
+  AuthSessionResponse,
+  BackgroundJobInspection,
+  BranchSessionInput,
+  ConcurrencySettings,
+  CrashRecoveryPolicy,
+  CreateAuthInviteResponse,
+  CreateDeviceTokenResponse,
+  DaemonStatusResponse,
+  FederationSummary,
+  HostActionPriority,
+  HostActionRecord,
+  HostActionStatus,
+  InterSessionSettings,
+  JobWatchSnapshot,
+  JobWatchStatus,
+  LiveWorkspaceDiffResult,
+  ObservabilitySummaryResponse,
+  ProjectRecord,
+  ProjectToolPolicyRecord,
+  SearchResultItem,
+  SessionRecord,
+  SteeringRecord,
+  TaskDetail,
+  TaskRecord,
+  TaskStepSnapshot,
+  ToolApprovalRecord,
+  ToolPolicyAction,
+  TwoFactorConfirmResponse,
+  TwoFactorSetupResponse,
+  TwoFactorStatus,
+  TwoFactorVerifyResponse,
+  UsageRange,
+  UsageSourceFilter,
+  UsageSummaryResponse,
+  VaultStatus,
+  WorkspaceEntry
+} from './types';
 
-export interface FederationNodeInfo {
-  peerId: string;
-  hostName: string;
-  hostOs: HostOs;
-  executionTarget: ExecutionTarget;
-  status: FederationPeerStatus;
-  activeTasks: number;
-  queuedTasks: number;
-  arch?: string | null;
-  agents?: string[];
-  lastSeenAt: string;
-  isLocal?: boolean;
-}
-
-export interface FederationSummary {
-  localHost: {
-    hostName: string;
-    hostOs: HostOs;
-    peerId: string;
-  };
-  nodes: FederationNodeInfo[];
-  connectedPeers: number;
-  activeFederatedTasks: number;
-  queuedFederatedTasks: number;
-  activeLocalTasks: number;
-  queuedLocalTasks: number;
-}
-
-export interface ProjectRecord {
-  id: string;
-  name: string;
-  directory: string;
-  createdAt: string;
-}
-
-export interface SessionRecord {
-  id: string;
-  projectId: string | null;
-  projectName: string;
-  projectDirectory: string;
-  title: string;
-  parentSessionId?: string | null;
-  parentSessionTitle?: string | null;
-  branchedFromTaskId?: string | null;
-  branchedAt?: string | null;
-  branchCount?: number;
-  createdAt: string;
-  updatedAt: string;
-  taskCount: number;
-  runningCount: number;
-  queuedCount: number;
-  executionTarget?: ExecutionTarget;
-  hostName?: string;
-  hostOs?: HostOs;
-  peerId?: string | null;
-  federatedActiveCount?: number;
-}
-
-export interface InterSessionSettings {
-  enabled: boolean;
-  allowEnqueueIfIdle: boolean;
-  maxPayloadChars: number;
-  maxHops: number;
-  maxPerMinutePerSource: number;
-  maxPerMinuteGlobal: number;
-  pairCooldownMs: number;
-  maxPendingPerTargetTask: number;
-}
-
-export interface BranchSessionInput {
-  title?: string;
-  fromTaskId?: string;
-  prompt?: string;
-  model?: string;
-  effort?: string;
-  liveSearch?: boolean;
-  thinkingBudget?: number;
-  attachments?: Array<{ name: string; data: string }>;
-}
-
-export interface TwoFactorStatus {
-  enabled: boolean;
-  verified: boolean;
-  label: string;
-  account: string;
-  issuer: string;
-  enforceOnMcp: boolean;
-  remainingRecoveryCodes: number;
-  totalRecoveryCodes: number;
-  enabledAt: string | null;
-  lockedUntil: string | null;
-  retryAfterSec: number;
-  hasPendingSetup: boolean;
-}
-
-export interface TwoFactorSetupPayload {
-  secret: string;
-  formattedSecret: string;
-  otpauthUri: string;
-  qrSvg: string;
-  label: string;
-  account: string;
-  issuer: string;
-  algorithm: string;
-  digits: number;
-  period: number;
-  expiresAt: string;
-}
-
-export interface TwoFactorVerifyResponse {
-  verified: boolean;
-  method: 'totp' | 'recovery';
-  sessionToken: string;
-  expiresAt: string;
-  remainingRecoveryCodes: number;
-  twoFactor: TwoFactorStatus;
-}
-
-export interface TwoFactorConfirmResponse {
-  enabled: boolean;
-  recoveryCodes: string[];
-  remainingRecoveryCodes: number;
-  sessionToken: string;
-  expiresAt: string;
-  twoFactor: TwoFactorStatus;
-}
-
-export interface TaskRecord {
-  id: string;
-  sessionId: string | null;
-  prompt: string;
-  status: TaskStatus;
-  position: number;
-  model: string;
-  thinkingBudget: number;
-  liveSearch?: boolean;
-  effort?: string;
-  attachments?: { name: string; path: string; mime: string; size: number }[];
-  clientCn: string;
-  clientRequestId?: string | null;
-  executionTarget?: ExecutionTarget;
-  hostName?: string;
-  hostOs?: HostOs;
-  peerId?: string | null;
-  retryCount?: number;
-  maxRetries?: number;
-  nextRetryAt?: string | null;
-  lastError?: string | null;
-  createdAt: string;
-  startedAt: string | null;
-  completedAt: string | null;
-  error: string | null;
-  notificationPreview?: {
-    title: string;
-    subtitle?: string;
-    body: string;
-    mediaPath?: string;
-    mediaKind?: 'image' | 'video' | 'audio';
-    imageUrl?: string;
-  };
-}
-
-export interface TaskEventRecord {
-  id: number;
-  taskId: string;
-  seq: number;
-  type: 'thought_delta' | 'content_delta' | 'tool_call' | 'tool_result' | 'steering' | 'status' | 'file_ref';
-  payload: Record<string, unknown>;
-  createdAt: string;
-}
-
-export interface SteeringRecord {
-  id: string;
-  taskId: string;
-  content: string;
-  applied: boolean;
-  createdAt: string;
-  appliedAt: string | null;
-}
-
-export interface TaskDetail extends TaskRecord {
-  events: TaskEventRecord[];
-  steerings: SteeringRecord[];
-}
-
-export type AuthPrincipalType = 'mtls' | 'passkey' | 'device_token';
-
-export type AuthScope =
-  | 'ui:full'
-  | 'mcp:read'
-  | 'mcp:write'
-  | 'queue:manage'
-  | 'host_actions:write'
-  | 'vault:unlock'
-  | 'admin:devices';
-
-export interface AuthSessionResponse {
-  authenticated: boolean;
-  authModes: {
-    mtls: boolean;
-    passkey: boolean;
-    deviceToken: boolean;
-    tunnel: boolean;
-  };
-  webAuthn: {
-    rpId: string;
-    prfSalt: string;
-    passkeyCount: number;
-  };
-  client: {
-    principalId: string;
-    principalType: AuthPrincipalType;
-    cn: string;
-    fingerprint: string;
-    scopes: AuthScope[];
-  } | null;
-  vault: {
-    version?: number;
-    unlocked: boolean;
-    hasPassphrase: boolean;
-  };
-}
-
-export interface EnrolledPasskeyItem {
-  id: string;
-  label: string;
-  algorithm: number;
-  signCount: number;
-  transports: string[];
-  prfSupported: boolean;
-  vaultBound: boolean;
-  createdAt: string;
-  lastUsedAt: string | null;
-}
-
-export interface ActiveAuthSessionItem {
-  id: string;
-  idHash: string;
-  principalId: string;
-  principalLabel: string;
-  scopes: AuthScope[];
-  current: boolean;
-  createdAt: string;
-  lastSeenAt: string;
-  expiresAt: string;
-}
-
-export interface DeviceTokenItem {
-  id: string;
-  label: string;
-  scopes: AuthScope[];
-  vaultBound: boolean;
-  createdBy: string;
-  createdAt: string;
-  expiresAt: string | null;
-  lastUsedAt: string | null;
-}
-
-export interface AuthInviteItem {
-  id: string;
-  label: string;
-  createdBy: string;
-  createdAt: string;
-  expiresAt: string;
-}
-
-export interface LegacyMtlsClientItem {
-  label: string;
-  fingerprint: string;
-  revoked: boolean;
-  createdAt: string;
-}
-
-export interface AuthDevicesResponse {
-  passkeys: EnrolledPasskeyItem[];
-  sessions: ActiveAuthSessionItem[];
-  deviceTokens: DeviceTokenItem[];
-  invites: AuthInviteItem[];
-  mtlsClients: LegacyMtlsClientItem[];
-  vault: VaultStatus;
-  availableScopes: AuthScope[];
-}
-
-export interface CreateDeviceTokenResponse {
-  token: string;
-  unlockKey: string | null;
-  deviceToken: DeviceTokenItem;
-}
-
-export interface CreateAuthInviteResponse {
-  code: string;
-  enrollUrl: string;
-  invite: AuthInviteItem;
-}
-
-export interface VaultStatus {
-  version?: number;
-  codexConfigured?: boolean;
-  providerKeysConfigured?: boolean;
-  providerKeyNames?: string[];
-  unlocked: boolean;
-  unlockedBy: string | null;
-  unlockedByPrincipalId?: string | null;
-  unlockedAt: string | null;
-  authorizedClients: number;
-  v2Principals?: number;
-  hasPassphrase?: boolean;
-}
-
-export interface ConcurrencySettings {
-  maxConcurrentSessions: number;
-  allowConcurrentCodex: boolean;
-  activeSessions: number;
-  min: number;
-  max: number;
-}
-
-export interface DaemonStatusResponse {
-  status: string;
-  startedAt: string;
-  client: {
-    cn: string;
-    fingerprint: string;
-    principalId?: string;
-    principalType?: AuthPrincipalType;
-    scopes?: AuthScope[];
-  };
-  vault: VaultStatus;
-  providers?: import('../utils/formatError').AgentProviderInfo[];
-  twoFactor?: TwoFactorStatus;
-  concurrency?: ConcurrencySettings;
-  interSession?: InterSessionSettings;
-  federation?: FederationSummary;
-  activeTaskId: string | null;
-  activeTaskIds?: string[];
-  pendingHostActions?: number;
-  activeJobWatches?: number;
-}
-
-export type BackgroundJobStatus = 'running' | 'exited' | 'stopped';
-
-export interface BackgroundJobInspection {
-  id: string;
-  label: string;
-  command: string;
-  cwd: string;
-  pid: number;
-  status: BackgroundJobStatus;
-  startedAt: string;
-  endedAt: string | null;
-  exitCode: number | null;
-  signal: string | null;
-  logPath: string;
-  alive: boolean;
-  elapsedSec: number;
-  logBytes: number;
-  lastOutputAt: string | null;
-  silentSec: number;
-  rssMb: number | null;
-  tail: string;
-}
-
-export type JobWatchStatus = 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
-
-export interface JobWatchSnapshot {
-  id: string;
-  jobId: string;
-  sessionId: string | null;
-  model: string;
-  thinkingBudget: number;
-  effort?: string;
-  clientCn: string;
-  notifyFingerprint: string | null;
-  label: string;
-  goal: string;
-  handoffNote: string;
-  status: JobWatchStatus;
-  checkIntervalSec: number;
-  nextCheckAt: string;
-  stallThresholdSec: number;
-  errorPatterns: string[];
-  maxRestarts: number;
-  restartCount: number;
-  checkCount: number;
-  lastCheckedAt: string | null;
-  lastLogBytes: number;
-  lastWakeReason: string | null;
-  activeTaskId: string | null;
-  createdAt: string;
-  updatedAt: string;
-  completedAt: string | null;
-  job: BackgroundJobInspection | null;
-  nextCheckInSec: number | null;
-}
-
-export type HostActionStatus = 'pending' | 'done' | 'dismissed';
-export type HostActionPriority = 'low' | 'normal' | 'high' | 'critical';
-
-export interface HostActionRecord {
-  id: string;
-  dedupeKey: string | null;
-  sessionId: string | null;
-  taskId: string | null;
-  project: string;
-  category: string;
-  title: string;
-  reason: string;
-  instructions: string;
-  command: string | null;
-  priority: HostActionPriority;
-  status: HostActionStatus;
-  resolutionNote: string | null;
-  createdAt: string;
-  updatedAt: string;
-  resolvedAt: string | null;
-}
-
-export type UsageRange = '24h' | '7d' | '30d' | 'all';
-export type UsageSourceFilter = 'all' | 'api_key' | 'oauth';
-
-export interface UsageBreakdownItem {
-  key: string;
-  label: string;
-  subtitle?: string;
-  provider?: string;
-  authSource?: 'api_key' | 'oauth';
-  projectId?: string | null;
-  projectName?: string;
-  sessionId?: string | null;
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  thoughtTokens: number;
-  cachedTokens: number;
-  totalTokens: number;
-  estimatedCostUsd: number;
-  apiKeyCostUsd: number;
-  tokenSharePct: number;
-  costSharePct: number;
-  pricingPer1M?: {
-    inputPer1M: number;
-    outputPer1M: number;
-    cachedInputPer1M: number;
-    tier: string;
-  };
-  lastUsedAt: string;
-}
-
-export interface UsageTotals {
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  thoughtTokens: number;
-  cachedTokens: number;
-  totalTokens: number;
-  estimatedCostUsd: number;
-  apiKeyCostUsd: number;
-  apiKeyTokens: number;
-  oauthTokens: number;
-}
-
-export interface UsageSummaryResponse {
-  range: UsageRange;
-  source: UsageSourceFilter;
-  apiKeyConfigured: boolean;
-  codexConfigured: boolean;
-  billingNote: string;
-  totals: UsageTotals;
-  byModel: UsageBreakdownItem[];
-  byProject: UsageBreakdownItem[];
-  bySession: UsageBreakdownItem[];
-  recent: Array<{
-    id: number;
-    taskId: string | null;
-    sessionId: string | null;
-    projectId: string | null;
-    projectName: string;
-    sessionTitle: string;
-    provider: string;
-    authSource: 'api_key' | 'oauth';
-    model: string;
-    inputTokens: number;
-    outputTokens: number;
-    thoughtTokens: number;
-    cachedTokens: number;
-    totalTokens: number;
-    estimatedCostUsd: number;
-    createdAt: string;
-  }>;
-}
-
-export type FileKind = 'directory' | 'code' | 'image' | 'audio' | 'video' | 'text' | 'binary';
-
-export interface WorkspaceEntry {
-  name: string;
-  path: string;
-  kind: FileKind;
-  mimeType: string;
-  size: number;
-  mtime: string;
-  language?: string;
-}
-
-const STORAGE_UNLOCK_KEY = 'agy_unlock_key_v1';
-const STORAGE_SERVER_URL = 'agy_server_url_v1';
-const STORAGE_2FA_TOKEN = 'milo_2fa_token_v1';
-
-export func getStoredTwoFactorToken(): string {
-  try {
-    return sessionStorage.getItem(STORAGE_2FA_TOKEN) ?? localStorage.getItem(STORAGE_2FA_TOKEN) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-export func setStoredTwoFactorToken(token: string): void {
-  const clean = token.trim();
-  try {
-    if (clean) {
-      sessionStorage.setItem(STORAGE_2FA_TOKEN, clean);
-      localStorage.setItem(STORAGE_2FA_TOKEN, clean);
-    } else {
-      sessionStorage.removeItem(STORAGE_2FA_TOKEN);
-      localStorage.removeItem(STORAGE_2FA_TOKEN);
-    }
-  } catch {
-    # Ignore storage errors in restricted environments
-  }
-}
-
-export func bootstrapPairFromHash(loc: Location = window.location): string | null {
-  if (!loc.hash) return null;
-  const match = /pair=([^&]+)/.exec(loc.hash);
-  if (!match) return null;
-  const key = decodeURIComponent(match[1]).trim();
-  if (key) {
-    localStorage.setItem(STORAGE_UNLOCK_KEY, key);
-    try {
-      window.history.replaceState(null, '', loc.pathname + loc.search);
-    } catch {
-      # Ignore in test environments
-    }
-    return key;
-  }
-  return null;
-}
-
-export func getStoredUnlockKey(): string {
-  return localStorage.getItem(STORAGE_UNLOCK_KEY) ?? '';
-}
-
-export func setStoredUnlockKey(key: string): void {
-  const trimmed = key.trim();
-  if (trimmed) {
-    localStorage.setItem(STORAGE_UNLOCK_KEY, trimmed);
-  } else {
-    localStorage.removeItem(STORAGE_UNLOCK_KEY);
-  }
-}
-
-export func getStoredServerUrl(): string {
-  return localStorage.getItem(STORAGE_SERVER_URL) ?? '';
-}
-
-export func setStoredServerUrl(url: string): void {
-  const clean = url.trim().replace(/\/+$/, '');
-  if (clean) {
-    localStorage.setItem(STORAGE_SERVER_URL, clean);
-  } else {
-    localStorage.removeItem(STORAGE_SERVER_URL);
-  }
-}
-
-export class ApiRequestError extends Error {
-  status?: number;
-  retryable: boolean;
-
-  constructor(message: string, opts?: { status?: number; retryable?: boolean }) {
-    super(message);
-    this.name = 'ApiRequestError';
-    this.status = opts?.status;
-    this.retryable = opts?.retryable ?? false;
-  }
-}
-
-export func isRetryableClientError(err: unknown): boolean {
-  if (err instanceof ApiRequestError) return err.retryable;
-  if (err instanceof Error) {
-    const msg = err.message.toLowerCase();
-    return (
-      msg.includes('failed to fetch') ||
-      msg.includes('networkerror') ||
-      msg.includes('network request failed') ||
-      msg.includes('load failed') ||
-      msg.includes('fetch failed') ||
-      msg.includes('timeout') ||
-      msg.includes('timed out') ||
-      msg.includes('http 502') ||
-      msg.includes('http 503') ||
-      msg.includes('http 504') ||
-      msg.includes('unavailable')
-    );
-  }
-  return false;
-}
+export * from './types';
+export {
+  ApiRequestError,
+  bootstrapPairFromHash,
+  getStoredServerUrl,
+  getStoredTwoFactorToken,
+  getStoredUnlockKey,
+  isRetryableClientError,
+  setStoredServerUrl,
+  setStoredTwoFactorToken,
+  setStoredUnlockKey,
+  type UnauthorizedInfo,
+  type SseSubscriptionHandlers
+};
 
 export class DaemonApiClient {
-  private baseUrl: string;
-  private unlockKey: string;
-  private twoFactorToken: string;
-  private unauthorizedHandler?: (info: { status: number; path: string; twoFactorRequired: boolean }) => void;
+  private http: ApiHttpTransport;
 
   constructor(opts?: {
     baseUrl?: string;
     unlockKey?: string;
     twoFactorToken?: string;
-    onUnauthorized?: (info: { status: number; path: string; twoFactorRequired: boolean }) => void;
+    onUnauthorized?: (info: UnauthorizedInfo) => void;
   }) {
-    this.baseUrl = (opts?.baseUrl ?? getStoredServerUrl()).replace(/\/+$/, '');
-    this.unlockKey = opts?.unlockKey ?? getStoredUnlockKey();
-    this.twoFactorToken = opts?.twoFactorToken ?? getStoredTwoFactorToken();
-    this.unauthorizedHandler = opts?.onUnauthorized;
+    this.http = new ApiHttpTransport(opts);
   }
 
-  setUnauthorizedHandler(
-    handler?: (info: { status: number; path: string; twoFactorRequired: boolean }) => void
-  ): void {
-    this.unauthorizedHandler = handler;
+  setUnauthorizedHandler(handler?: (info: UnauthorizedInfo) => void): void { this.http.unauthorizedHandler = handler; }
+  setUnlockKey(key: string): void { this.http.unlockKey = key.trim(); setStoredUnlockKey(this.http.unlockKey); }
+  getUnlockKey(): string { return this.http.unlockKey; }
+  setTwoFactorToken(token: string): void { this.http.twoFactorToken = token.trim(); setStoredTwoFactorToken(this.http.twoFactorToken); }
+  getTwoFactorToken(): string { return this.http.twoFactorToken; }
+  setBaseUrl(url: string): void { this.http.baseUrl = url.trim().replace(/\/+$/, ''); setStoredServerUrl(this.http.baseUrl); }
+  getBaseUrl(): string { return this.http.baseUrl; }
+  mediaUrl(relPath: string): string { return `${this.http.baseUrl}/api/files/content?path=${encodeURIComponent(relPath)}&raw=1`; }
+
+  private request<T>(path: string, init?: RequestInit): Promise<T> {
+    return this.http.request<T>(path, init);
   }
 
-  setUnlockKey(key: string): void {
-    this.unlockKey = key.trim();
-    setStoredUnlockKey(this.unlockKey);
-  }
+  # ---- System, Auth, Vault & 2FA ----
 
-  getUnlockKey(): string {
-    return this.unlockKey;
-  }
-
-  setTwoFactorToken(token: string): void {
-    this.twoFactorToken = token.trim();
-    setStoredTwoFactorToken(this.twoFactorToken);
-  }
-
-  getTwoFactorToken(): string {
-    return this.twoFactorToken;
-  }
-
-  setBaseUrl(url: string): void {
-    this.baseUrl = url.trim().replace(/\/+$/, '');
-    setStoredServerUrl(this.baseUrl);
-  }
-
-  getBaseUrl(): string {
-    return this.baseUrl;
-  }
-
-  mediaUrl(relPath: string): string {
-    const encoded = encodeURIComponent(relPath);
-    return `${this.baseUrl}/api/files/content?path=${encoded}&raw=1`;
-  }
-
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const headers: Record<string, string> = {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(this.unlockKey ? { 'X-Client-Unlock-Key': this.unlockKey } : {}),
-      ...(this.twoFactorToken ? { 'X-Milo-2FA-Token': this.twoFactorToken } : {}),
-      ...((init?.headers as Record<string, string>) ?? {})
-    };
-    let res: Response;
-    try {
-      res = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        headers,
-        credentials: 'same-origin'
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network connection lost';
-      throw new ApiRequestError(msg, { retryable: true });
-    }
-    const text = await res.text();
-    let parsed: Record<string, unknown> = {};
-    if (text) {
-      try {
-        parsed = JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        parsed = { error: res.ok ? 'Invalid server response' : `HTTP ${res.status}` };
-      }
-    }
-    if (!res.ok) {
-      const retryable = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
-      const twoFactorRequired = Boolean(parsed.twoFactorRequired);
-      if (res.status === 401) {
-        if (twoFactorRequired && this.twoFactorToken) {
-          this.setTwoFactorToken('');
-        }
-        this.unauthorizedHandler?.({ status: res.status, path, twoFactorRequired });
-      }
-      const err = new ApiRequestError(
-        typeof parsed.error === 'string' && parsed.error ? parsed.error : `HTTP ${res.status}`,
-        { status: res.status, retryable }
-      );
-      throw Object.assign(err, {
-        statusCode: res.status,
-        twoFactorRequired
-      });
-    }
-    return parsed as unknown as T;
-  }
-
-  pushInfo(): Promise<{ publicKey: string; subscribed: boolean }> {
-    return this.request('/api/push');
-  }
-
+  pushInfo(): Promise<{ publicKey: string; subscribed: boolean }> { return this.request('/api/push'); }
   setPush(subscription: PushSubscriptionJSON | null) {
-    return this.request('/api/push', subscription
-      ? { method: 'PUT', body: JSON.stringify({ subscription }) }
-      : { method: 'DELETE' });
+    return this.request('/api/push', subscription ? { method: 'PUT', body: JSON.stringify({ subscription }) } : { method: 'DELETE' });
   }
-
   getModels(refresh = false): Promise<import('../utils/formatError').ModelCatalog> {
     return this.request('/api/models' + (refresh ? '?refresh=1' : ''));
   }
-
-  getProviders(): Promise<{ providers: import('../utils/formatError').AgentProviderInfo[] }> {
-    return this.request('/api/providers');
-  }
-
-  getStatus(): Promise<DaemonStatusResponse> {
-    return this.request('/api/status');
-  }
-
-  getAuthSession(): Promise<AuthSessionResponse> {
-    return this.request('/api/auth/session');
-  }
-
+  getProviders(): Promise<{ providers: import('../utils/formatError').AgentProviderInfo[] }> { return this.request('/api/providers'); }
+  getStatus(): Promise<DaemonStatusResponse> { return this.request('/api/status'); }
+  getAuthSession(): Promise<AuthSessionResponse> { return this.request('/api/auth/session'); }
   beginPasskeyLogin(): Promise<{ challengeId: string; options: Record<string, unknown> }> {
     return this.request('/api/auth/passkey/login/options', { method: 'POST', body: '{}' });
   }
-
   verifyPasskeyLogin(payload: {
-    challengeId: string;
-    credentialId: string;
-    clientDataJSON: string;
-    authenticatorData: string;
-    signature: string;
-    prfKey?: string;
+    challengeId: string; credentialId: string; clientDataJSON: string;
+    authenticatorData: string; signature: string; prfKey?: string;
   }): Promise<{ authenticated: boolean; vaultUnlocked: boolean; vault: VaultStatus }> {
-    return this.request('/api/auth/passkey/login/verify', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
+    return this.request('/api/auth/passkey/login/verify', { method: 'POST', body: JSON.stringify(payload) });
   }
-
   beginPasskeyRegister(input?: { label?: string; inviteCode?: string }): Promise<{ challengeId: string; options: Record<string, unknown> }> {
-    return this.request('/api/auth/passkey/register/options', {
-      method: 'POST',
-      body: JSON.stringify(input ?? {})
-    });
+    return this.request('/api/auth/passkey/register/options', { method: 'POST', body: JSON.stringify(input ?? {}) });
   }
-
   verifyPasskeyRegister(payload: {
-    challengeId: string;
-    label?: string;
-    clientDataJSON: string;
-    attestationObject: string;
-    transports?: string[];
-    prfKey?: string;
-    prfSupported?: boolean;
+    challengeId: string; clientDataJSON: string; attestationObject: string;
+    label?: string; transports?: string[]; prfKey?: string; prfSupported?: boolean;
   }): Promise<{ credential: { id: string; label: string; vaultBound: boolean }; vault: VaultStatus }> {
-    return this.request('/api/auth/passkey/register/verify', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
+    return this.request('/api/auth/passkey/register/verify', { method: 'POST', body: JSON.stringify(payload) });
   }
-
   recoveryUnlock(passphrase: string, totpCode?: string): Promise<{ authenticated: boolean; vault: VaultStatus }> {
-    return this.request('/api/auth/recovery/unlock', {
-      method: 'POST',
-      body: JSON.stringify({ passphrase, totpCode })
-    });
+    return this.request('/api/auth/recovery/unlock', { method: 'POST', body: JSON.stringify({ passphrase, ...(totpCode ? { totpCode } : {}) }) });
   }
-
-  logout(): Promise<{ loggedOut: boolean }> {
-    return this.request('/api/auth/logout', { method: 'POST', body: '{}' });
-  }
-
-  listAuthDevices(): Promise<AuthDevicesResponse> {
-    return this.request('/api/auth/devices');
-  }
-
+  logout(): Promise<{ loggedOut: boolean }> { return this.request('/api/auth/logout', { method: 'POST', body: '{}' }); }
+  listAuthDevices(): Promise<AuthDevicesResponse> { return this.request('/api/auth/devices'); }
   createDeviceToken(input: { label: string; scopes: AuthScope[]; ttlDays?: number | null }): Promise<CreateDeviceTokenResponse> {
-    return this.request('/api/auth/tokens', {
-      method: 'POST',
-      body: JSON.stringify(input)
-    });
+    return this.request('/api/auth/tokens', { method: 'POST', body: JSON.stringify(input) });
   }
-
   createAuthInvite(label: string, ttlSeconds = 600): Promise<CreateAuthInviteResponse> {
-    return this.request('/api/auth/invites', {
-      method: 'POST',
-      body: JSON.stringify({ label, ttlSeconds })
-    });
+    return this.request('/api/auth/invites', { method: 'POST', body: JSON.stringify({ label, ttlSeconds }) });
   }
-
   revokeAuthDevice(kind: 'passkey' | 'token' | 'session' | 'invite' | 'mtls', id: string): Promise<{ revoked: boolean; vault: VaultStatus }> {
-    return this.request(`/api/auth/devices/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, {
-      method: 'DELETE'
-    });
+    return this.request(`/api/auth/devices/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
-
   setVaultPassphrase(passphrase: string): Promise<{ vault: VaultStatus }> {
-    return this.request('/api/vault/passphrase', {
-      method: 'POST',
-      body: JSON.stringify({ passphrase })
-    });
+    return this.request('/api/vault/passphrase', { method: 'POST', body: JSON.stringify({ passphrase }) });
   }
-
   unlockVault(opts?: { passphrase?: string; prfKey?: string; unlockKey?: string }): Promise<{ vault: VaultStatus }> {
-    return this.request('/api/vault/unlock', {
-      method: 'POST',
-      ...(opts ? { body: JSON.stringify(opts) } : {})
-    });
+    return this.request('/api/vault/unlock', { method: 'POST', body: JSON.stringify(opts ?? {}) });
+  }
+  lockVault(): Promise<{ vault: VaultStatus }> { return this.request('/api/vault/lock', { method: 'POST' }); }
+
+  getTwoFactorStatus(): Promise<{ twoFactor: TwoFactorStatus }> { return this.request('/api/2fa/status'); }
+  beginTwoFactorSetup(input?: { label?: string; account?: string; currentCode?: string }): Promise<{ setup: TwoFactorSetupResponse }> {
+    return this.request('/api/2fa/setup', { method: 'POST', body: JSON.stringify(input ?? {}) });
+  }
+  async confirmTwoFactorSetup(code: string, enforceOnMcp = true): Promise<TwoFactorConfirmResponse> {
+    const res = await this.request<TwoFactorConfirmResponse>('/api/2fa/confirm', { method: 'POST', body: JSON.stringify({ code, enforceOnMcp }) });
+    if (res.sessionToken) this.setTwoFactorToken(res.sessionToken);
+    return res;
+  }
+  async verifyTwoFactor(code: string): Promise<TwoFactorVerifyResponse> {
+    const res = await this.request<TwoFactorVerifyResponse>('/api/2fa/verify', { method: 'POST', body: JSON.stringify({ code }) });
+    if (res.sessionToken) this.setTwoFactorToken(res.sessionToken);
+    return res;
+  }
+  async recoverTwoFactor(recoveryCode: string): Promise<{ disabled: boolean; twoFactor: TwoFactorStatus }> {
+    const res = await this.request<{ disabled: boolean; twoFactor: TwoFactorStatus }>('/api/2fa/recover', { method: 'POST', body: JSON.stringify({ recoveryCode }) });
+    this.setTwoFactorToken('');
+    return res;
+  }
+  regenerateRecoveryCodes(code: string): Promise<{ recoveryCodes: string[]; remainingRecoveryCodes: number; twoFactor: TwoFactorStatus }> {
+    return this.request('/api/2fa/recovery-codes/regenerate', { method: 'POST', body: JSON.stringify({ code }) });
+  }
+  async disableTwoFactor(code: string): Promise<{ disabled: boolean; twoFactor: TwoFactorStatus }> {
+    const res = await this.request<{ disabled: boolean; twoFactor: TwoFactorStatus }>('/api/2fa/disable', { method: 'POST', body: JSON.stringify({ code }) });
+    this.setTwoFactorToken('');
+    return res;
+  }
+  updateTwoFactorConfig(enforceOnMcp: boolean): Promise<{ twoFactor: TwoFactorStatus }> {
+    return this.request('/api/2fa/config', { method: 'PATCH', body: JSON.stringify({ enforceOnMcp }) });
   }
 
-  lockVault(): Promise<{ vault: VaultStatus }> {
-    return this.request('/api/vault/lock', { method: 'POST' });
-  }
+  # ---- Projects, Sessions, Branching, Diff & Settings ----
 
-  listProjects(): Promise<{ projects: ProjectRecord[] }> {
-    return this.request('/api/projects');
-  }
-
+  listProjects(): Promise<{ projects: ProjectRecord[] }> { return this.request('/api/projects'); }
   createProject(name: string, directory: string, createIfMissing = false): Promise<{ project: ProjectRecord }> {
-    return this.request('/api/projects', {
-      method: 'POST',
-      body: JSON.stringify({ name, directory, createIfMissing })
-    });
+    return this.request('/api/projects', { method: 'POST', body: JSON.stringify({ name, directory, createIfMissing }) });
   }
-
   deleteProject(projectId: string): Promise<{ deleted: string }> {
     return this.request(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
   }
-
-  listSessions(): Promise<{ projects: ProjectRecord[]; sessions: SessionRecord[] }> {
-    return this.request('/api/sessions');
-  }
-
+  listSessions(): Promise<{ projects: ProjectRecord[]; sessions: SessionRecord[] }> { return this.request('/api/sessions'); }
   createSession(projectId?: string | null, title?: string): Promise<{ session: SessionRecord }> {
-    return this.request('/api/sessions', {
-      method: 'POST',
-      body: JSON.stringify({ projectId: projectId ?? null, title })
-    });
+    return this.request('/api/sessions', { method: 'POST', body: JSON.stringify({ projectId: projectId ?? null, title }) });
   }
-
-  autoSyncProjects(scanDir?: string): Promise<{ scanDir: string; scannedCount: number; added: ProjectRecord[]; existing: ProjectRecord[] }> {
-    return this.request('/api/projects/auto-sync', {
-      method: 'POST',
-      body: JSON.stringify({ scanDir })
-    });
+  autoSyncProjects(scanDir?: string): Promise<{ scanDir: string; scannedCount: number; added: ProjectRecord[]; existing: ProjectRecord[]; skipped: string[] }> {
+    return this.request('/api/projects/auto-sync', { method: 'POST', body: JSON.stringify(scanDir ? { scanDir } : {}) });
   }
-
-  addWorkspaceRepo(input: { url: string; targetDir?: string; branch?: string; projectName?: string; autoAddProject?: boolean }): Promise<{
-    ok: true;
-    action: string;
-    url: string;
-    directory: string;
-    project: ProjectRecord | null;
-    projectCreated: boolean;
-  }> {
-    return this.request('/api/repos/add', {
-      method: 'POST',
-      body: JSON.stringify(input)
-    });
+  addWorkspaceRepo(input: {
+    url: string; targetDir?: string; branch?: string; projectName?: string; autoAddProject?: boolean; pullIfExists?: boolean;
+  }): Promise<{ action: 'cloned' | 'pulled' | 'existing'; directory: string; branch: string | null; project: ProjectRecord | null; projectCreated: boolean }> {
+    return this.request('/api/repos/add', { method: 'POST', body: JSON.stringify(input) });
   }
-
-  getTwoFactorStatus(): Promise<{ twoFactor: TwoFactorStatus }> {
-    return this.request('/api/2fa/status');
+  getConcurrencySettings(): Promise<{ concurrency: ConcurrencySettings }> { return this.request('/api/settings/concurrency'); }
+  updateConcurrencySettings(patch: { maxConcurrentSessions?: number; allowConcurrentCodex?: boolean }): Promise<{ concurrency: ConcurrencySettings }> {
+    return this.request('/api/settings/concurrency', { method: 'PATCH', body: JSON.stringify(patch) });
   }
-
-  beginTwoFactorSetup(input?: { label?: string; account?: string; currentCode?: string }): Promise<{ setup: TwoFactorSetupPayload }> {
-    return this.request('/api/2fa/setup', {
-      method: 'POST',
-      body: JSON.stringify(input ?? {})
-    });
-  }
-
-  async confirmTwoFactorSetup(code: string, enforceOnMcp = true): Promise<TwoFactorConfirmResponse> {
-    const res = await this.request<TwoFactorConfirmResponse>('/api/2fa/confirm', {
-      method: 'POST',
-      body: JSON.stringify({ code, enforceOnMcp })
-    });
-    if (res.sessionToken) this.setTwoFactorToken(res.sessionToken);
-    return res;
-  }
-
-  async verifyTwoFactor(code: string): Promise<TwoFactorVerifyResponse> {
-    const res = await this.request<TwoFactorVerifyResponse>('/api/2fa/verify', {
-      method: 'POST',
-      body: JSON.stringify({ code })
-    });
-    if (res.sessionToken) this.setTwoFactorToken(res.sessionToken);
-    return res;
-  }
-
-  async recoverTwoFactor(recoveryCode: string): Promise<{ disabled: boolean; twoFactor: TwoFactorStatus }> {
-    const res = await this.request<{ disabled: boolean; twoFactor: TwoFactorStatus }>('/api/2fa/recover', {
-      method: 'POST',
-      body: JSON.stringify({ recoveryCode })
-    });
-    this.setTwoFactorToken('');
-    return res;
-  }
-
-  regenerateRecoveryCodes(code: string): Promise<{ recoveryCodes: string[]; remainingRecoveryCodes: number; twoFactor: TwoFactorStatus }> {
-    return this.request('/api/2fa/recovery-codes/regenerate', {
-      method: 'POST',
-      body: JSON.stringify({ code })
-    });
-  }
-
-  async disableTwoFactor(code: string): Promise<{ disabled: boolean; twoFactor: TwoFactorStatus }> {
-    const res = await this.request<{ disabled: boolean; twoFactor: TwoFactorStatus }>('/api/2fa/disable', {
-      method: 'POST',
-      body: JSON.stringify({ code })
-    });
-    this.setTwoFactorToken('');
-    return res;
-  }
-
-  updateTwoFactorConfig(enforceOnMcp: boolean): Promise<{ twoFactor: TwoFactorStatus }> {
-    return this.request('/api/2fa/config', {
-      method: 'PATCH',
-      body: JSON.stringify({ enforceOnMcp })
-    });
-  }
-
-  getConcurrencySettings(): Promise<{ concurrency: ConcurrencySettings }> {
-    return this.request('/api/settings/concurrency');
-  }
-
-  updateConcurrencySettings(patch: {
-    maxConcurrentSessions?: number;
-    allowConcurrentCodex?: boolean;
-  }): Promise<{ concurrency: ConcurrencySettings }> {
-    return this.request('/api/settings/concurrency', {
-      method: 'PATCH',
-      body: JSON.stringify(patch)
-    });
-  }
-
-  getInterSessionSettings(): Promise<{ interSession: InterSessionSettings }> {
-    return this.request('/api/settings/inter-session');
-  }
-
+  getInterSessionSettings(): Promise<{ interSession: InterSessionSettings }> { return this.request('/api/settings/inter-session'); }
   updateInterSessionSettings(patch: Partial<InterSessionSettings>): Promise<{ interSession: InterSessionSettings }> {
-    return this.request('/api/settings/inter-session', {
-      method: 'PATCH',
-      body: JSON.stringify(patch)
-    });
+    return this.request('/api/settings/inter-session', { method: 'PATCH', body: JSON.stringify(patch) });
   }
-
+  getCrashRecoveryPolicy(): Promise<{ policy: CrashRecoveryPolicy }> { return this.request('/api/settings/recovery'); }
+  updateCrashRecoveryPolicy(policy: CrashRecoveryPolicy): Promise<{ policy: CrashRecoveryPolicy }> {
+    return this.request('/api/settings/recovery', { method: 'PATCH', body: JSON.stringify({ policy }) });
+  }
   branchSession(parentSessionId: string, input: BranchSessionInput = {}): Promise<{ session: SessionRecord; task: TaskRecord | null }> {
-    return this.request(`/api/sessions/${encodeURIComponent(parentSessionId)}/branch`, {
-      method: 'POST',
-      body: JSON.stringify(input)
-    });
+    return this.request(`/api/sessions/${encodeURIComponent(parentSessionId)}/branch`, { method: 'POST', body: JSON.stringify(input) });
   }
-
   listSessionBranches(parentSessionId: string): Promise<{ parentSessionId: string; branches: SessionRecord[] }> {
     return this.request(`/api/sessions/${encodeURIComponent(parentSessionId)}/branches`);
   }
-
+  getSessionDiff(sessionId: string): Promise<{ sessionId: string; diff: LiveWorkspaceDiffResult }> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/diff`);
+  }
+  commentOnSessionDiff(
+    sessionId: string,
+    input: { filePath?: string; verdict?: 'approve' | 'comment'; comment?: string }
+  ): Promise<{ delivered: boolean; mode: 'steer' | 'enqueue'; taskId: string }> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/diff/comment`, { method: 'POST', body: JSON.stringify(input) });
+  }
   injectSessionMessage(
     targetSessionId: string,
-    input: { message: string; sourceSessionId?: string; mode?: 'auto' | 'steer_only' | 'enqueue' }
-  ): Promise<{ ok: boolean; delivered: boolean; deliveryMode?: string; targetTaskId?: string; blockedBy?: string; error?: string }> {
-    return this.request(`/api/sessions/${encodeURIComponent(targetSessionId)}/inject`, {
-      method: 'POST',
-      body: JSON.stringify(input)
-    });
+    input: { message: string; mode?: 'auto' | 'steer_only' | 'enqueue'; sourceSessionId?: string | null }
+  ): Promise<{ delivered: boolean; deliveryMode?: 'steer' | 'enqueue'; taskId?: string; reason?: string; blockedBy?: string }> {
+    return this.request(`/api/sessions/${encodeURIComponent(targetSessionId)}/inject`, { method: 'POST', body: JSON.stringify(input) });
   }
-
   renameSession(sessionId: string, title: string): Promise<{ session: SessionRecord }> {
-    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ title })
-    });
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'PATCH', body: JSON.stringify({ title }) });
   }
-
   deleteSession(sessionId: string): Promise<{ deleted: string }> {
     return this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
   }
 
+  # ---- Queue, Steps, Replay, Federation, Workspace, Watches ----
+
   listQueue(sessionId?: string): Promise<{ tasks: TaskRecord[]; activeTaskId: string | null; activeTaskIds?: string[]; federation?: FederationSummary; vault: VaultStatus }> {
-    const q = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
-    return this.request(`/api/queue${q}`);
+    return this.request(`/api/queue${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`);
   }
-
-  getFederation(): Promise<{ federation: FederationSummary }> {
-    return this.request('/api/federation');
+  getFederation(): Promise<{ federation: FederationSummary }> { return this.request('/api/federation'); }
+  getTaskDetail(taskId: string): Promise<{ task: TaskDetail }> { return this.request(`/api/queue/${encodeURIComponent(taskId)}`); }
+  getTaskSteps(taskId: string): Promise<{ taskId: string; steps: TaskStepSnapshot[] }> {
+    return this.request(`/api/queue/${encodeURIComponent(taskId)}/steps`);
   }
-
-  getTaskDetail(taskId: string): Promise<{ task: TaskDetail }> {
-    return this.request(`/api/queue/${encodeURIComponent(taskId)}`);
+  replayTask(taskId: string, opts?: { promptOverride?: string; model?: string; effort?: string; sessionId?: string }): Promise<{ task: TaskRecord; replayedFromTaskId: string }> {
+    return this.request(`/api/queue/${encodeURIComponent(taskId)}/replay`, { method: 'POST', body: JSON.stringify(opts ?? {}) });
   }
-
   enqueueTask(
-    prompt: string,
-    model?: string,
-    thinkingBudget?: number,
-    sessionId?: string,
-    effort?: string,
-    attachments?: { name: string; data: string }[],
-    liveSearch?: boolean,
-    clientRequestId?: string
+    prompt: string, model?: string, thinkingBudget?: number, sessionId?: string, effort?: string,
+    attachments?: Array<{ name: string; data: string }>, liveSearch?: boolean, clientRequestId?: string
   ): Promise<{ task: TaskRecord; deduplicated?: boolean }> {
     return this.request('/api/queue', {
       method: 'POST',
@@ -1026,15 +260,9 @@ export class DaemonApiClient {
       body: JSON.stringify({ prompt, model, thinkingBudget, sessionId, effort, attachments, liveSearch, clientRequestId })
     });
   }
-
   reorderQueue(orderedIds: string[], sessionId?: string): Promise<{ tasks: TaskRecord[] }> {
-    const payload: Record<string, unknown> = sessionId ? { orderedIds, sessionId } : { orderedIds };
-    return this.request('/api/queue/reorder', {
-      method: 'PATCH',
-      body: JSON.stringify(payload)
-    });
+    return this.request('/api/queue/reorder', { method: 'PATCH', body: JSON.stringify({ orderedIds, ...(sessionId ? { sessionId } : {}) }) });
   }
-
   steerTask(taskId: string, message: string, clientRequestId?: string): Promise<{ steering: SteeringRecord }> {
     return this.request(`/api/queue/${encodeURIComponent(taskId)}/steer`, {
       method: 'POST',
@@ -1042,129 +270,70 @@ export class DaemonApiClient {
       body: JSON.stringify({ message, clientRequestId })
     });
   }
-
   retryTaskNow(taskId: string): Promise<{ task: TaskRecord }> {
-    return this.request(`/api/queue/${encodeURIComponent(taskId)}/retry-now`, {
-      method: 'POST'
-    });
+    return this.request(`/api/queue/${encodeURIComponent(taskId)}/retry-now`, { method: 'POST' });
   }
-
   deleteOrCancelTask(taskId: string, cancelOnly = false): Promise<{ action: string; taskId: string }> {
-    return this.request(`/api/queue/${encodeURIComponent(taskId)}${cancelOnly ? '?cancelOnly=1' : ''}`, {
-      method: 'DELETE'
-    });
+    return this.request(`/api/queue/${encodeURIComponent(taskId)}${cancelOnly ? '?cancelOnly=1' : ''}`, { method: 'DELETE' });
   }
 
   listFiles(relPath = '', query?: string): Promise<{ path: string; entries: WorkspaceEntry[] }> {
     const params = new URLSearchParams();
-    if (query) {
-      params.set('q', query);
-    } else {
-      params.set('path', relPath);
-    }
-    return this.request(`/api/files?${params.toString()}`);
+    if (relPath) params.set('path', relPath);
+    if (query) params.set('query', query);
+    const qs = params.toString();
+    return this.request(`/api/files${qs ? `?${qs}` : ''}`);
   }
-
   makeDirectory(relPath: string): Promise<{ entry: WorkspaceEntry }> {
-    return this.request('/api/files/mkdir', {
-      method: 'POST',
-      body: JSON.stringify({ path: relPath })
-    });
+    return this.request('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: relPath }) });
   }
-
   statFile(relPath: string): Promise<{ entry: WorkspaceEntry }> {
     return this.request(`/api/files/stat?path=${encodeURIComponent(relPath)}`);
   }
-
   readTextFile(relPath: string): Promise<{ entry: WorkspaceEntry; content: string }> {
     return this.request(`/api/files/content?path=${encodeURIComponent(relPath)}`);
   }
-
   saveTextFile(relPath: string, content: string): Promise<{ entry: WorkspaceEntry }> {
-    return this.request('/api/files/content', {
-      method: 'PUT',
-      body: JSON.stringify({ path: relPath, content })
-    });
+    return this.request('/api/files/content', { method: 'PUT', body: JSON.stringify({ path: relPath, content }) });
   }
-
   deleteFile(relPath: string): Promise<{ deleted: string }> {
-    return this.request(`/api/files?path=${encodeURIComponent(relPath)}`, {
-      method: 'DELETE'
-    });
+    return this.request(`/api/files?path=${encodeURIComponent(relPath)}`, { method: 'DELETE' });
   }
 
   listHostActions(status?: HostActionStatus | 'all'): Promise<{ actions: HostActionRecord[]; pendingCount: number }> {
-    const q = status ? `?status=${encodeURIComponent(status)}` : '';
-    return this.request(`/api/host-actions${q}`);
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request(`/api/host-actions${qs}`);
   }
-
   recordHostAction(input: {
-    title: string;
-    reason: string;
-    instructions: string;
-    command?: string | null;
-    project?: string;
-    category?: string;
-    priority?: HostActionPriority;
-    dedupeKey?: string | null;
+    title: string; reason: string; instructions: string; command?: string | null; project?: string; category?: string; priority?: HostActionPriority; dedupeKey?: string | null;
   }): Promise<{ action: HostActionRecord; pendingCount: number }> {
-    return this.request('/api/host-actions', {
-      method: 'POST',
-      body: JSON.stringify(input)
-    });
+    return this.request('/api/host-actions', { method: 'POST', body: JSON.stringify(input) });
   }
-
-  updateHostAction(
-    id: string,
-    patch: { status?: HostActionStatus; resolutionNote?: string | null }
-  ): Promise<{ action: HostActionRecord; pendingCount: number }> {
-    return this.request(`/api/host-actions/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch)
-    });
+  updateHostAction(id: string, patch: { status?: HostActionStatus; resolutionNote?: string | null; priority?: HostActionPriority }): Promise<{ action: HostActionRecord; pendingCount: number }> {
+    return this.request(`/api/host-actions/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
   }
-
   deleteHostAction(id: string): Promise<{ deleted: string; pendingCount: number }> {
-    return this.request(`/api/host-actions/${encodeURIComponent(id)}`, {
-      method: 'DELETE'
-    });
+    return this.request(`/api/host-actions/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
-  listJobs(): Promise<{ jobs: BackgroundJobInspection[] }> {
-    return this.request('/api/jobs');
-  }
-
+  listJobs(): Promise<{ jobs: BackgroundJobInspection[] }> { return this.request('/api/jobs'); }
   stopJob(jobId: string): Promise<{ job: BackgroundJobInspection }> {
-    return this.request(`/api/jobs/${encodeURIComponent(jobId)}/stop`, {
-      method: 'POST'
-    });
+    return this.request(`/api/jobs/${encodeURIComponent(jobId)}/stop`, { method: 'POST' });
   }
-
   listJobWatches(status: JobWatchStatus | 'open' | 'all' = 'all'): Promise<{ watches: JobWatchSnapshot[]; activeCount: number }> {
     return this.request(`/api/job-watches?status=${encodeURIComponent(status)}`);
   }
-
   triggerJobWatchCheckNow(watchId: string): Promise<{ watch: JobWatchSnapshot; taskId: string; activeCount: number }> {
-    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}/check-now`, {
-      method: 'POST'
-    });
+    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}/check-now`, { method: 'POST' });
   }
-
-  updateJobWatch(
-    watchId: string,
-    patch: { status?: JobWatchStatus; checkIntervalSec?: number; stallThresholdSec?: number; handoffNote?: string; stopJob?: boolean }
-  ): Promise<{ watch: JobWatchSnapshot; activeCount: number }> {
-    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch)
-    });
+  updateJobWatch(watchId: string, patch: { status?: JobWatchStatus; checkIntervalSec?: number; stallThresholdSec?: number; handoffNote?: string; stopJob?: boolean }): Promise<{ watch: JobWatchSnapshot; activeCount: number }> {
+    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}`, { method: 'PATCH', body: JSON.stringify(patch) });
   }
-
   deleteJobWatch(watchId: string, stopJob = false): Promise<{ deleted: string; activeCount: number }> {
-    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}${stopJob ? '?stopJob=1' : ''}`, {
-      method: 'DELETE'
-    });
+    return this.request(`/api/job-watches/${encodeURIComponent(watchId)}${stopJob ? '?stopJob=1' : ''}`, { method: 'DELETE' });
   }
+
+  # ---- Usage, Observability, FTS5 Search, Policies & Approvals ----
 
   getUsage(range: UsageRange = '30d', source: UsageSourceFilter = 'all'): Promise<UsageSummaryResponse> {
     const params = new URLSearchParams();
@@ -1172,150 +341,47 @@ export class DaemonApiClient {
     params.set('source', source);
     return this.request(`/api/usage?${params.toString()}`);
   }
+  getObservability(opts?: { range?: UsageRange; sessionId?: string; projectId?: string; limit?: number }): Promise<ObservabilitySummaryResponse> {
+    const params = new URLSearchParams();
+    if (opts?.range) params.set('range', opts.range);
+    if (opts?.sessionId) params.set('sessionId', opts.sessionId);
+    if (opts?.projectId) params.set('projectId', opts.projectId);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return this.request(`/api/observability${qs ? `?${qs}` : ''}`);
+  }
+  searchSessions(opts: { query: string; projectId?: string; status?: string; since?: string; until?: string; limit?: number }): Promise<{ query: string; total: number; results: SearchResultItem[] }> {
+    const params = new URLSearchParams();
+    params.set('q', opts.query);
+    if (opts.projectId) params.set('projectId', opts.projectId);
+    if (opts.status && opts.status !== 'all') params.set('status', opts.status);
+    if (opts.since) params.set('since', opts.since);
+    if (opts.until) params.set('until', opts.until);
+    if (opts.limit) params.set('limit', String(opts.limit));
+    return this.request(`/api/search?${params.toString()}`);
+  }
+  listToolPolicies(): Promise<{ defaultPolicy: ProjectToolPolicyRecord; policies: ProjectToolPolicyRecord[] }> {
+    return this.request('/api/policies');
+  }
+  upsertToolPolicy(projectKey: string, patch: {
+    readPolicy?: ToolPolicyAction; writePolicy?: ToolPolicyAction; shellPolicy?: ToolPolicyAction; pushPolicy?: ToolPolicyAction; requireDangerousShellApproval?: boolean;
+  }): Promise<{ policy: ProjectToolPolicyRecord }> {
+    return this.request(`/api/policies/${encodeURIComponent(projectKey)}`, { method: 'PUT', body: JSON.stringify(patch) });
+  }
+  listToolApprovals(status = 'pending', sessionId?: string): Promise<{ approvals: ToolApprovalRecord[]; pendingCount: number }> {
+    const params = new URLSearchParams();
+    params.set('status', status);
+    if (sessionId) params.set('sessionId', sessionId);
+    return this.request(`/api/approvals?${params.toString()}`);
+  }
+  resolveToolApproval(approvalId: string, decision: 'approved' | 'denied', note?: string): Promise<{ approval: ToolApprovalRecord }> {
+    return this.request(`/api/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, ...(note ? { note } : {}) })
+    });
+  }
 
-  subscribeEvents(handlers: {
-    onSnapshot?: (data: {
-      projects?: ProjectRecord[];
-      sessions?: SessionRecord[];
-      tasks: TaskRecord[];
-      hostActions?: HostActionRecord[];
-      jobWatches?: JobWatchSnapshot[];
-      vault: VaultStatus;
-      concurrency?: ConcurrencySettings;
-      interSession?: InterSessionSettings;
-      federation?: FederationSummary;
-      activeTaskId: string | null;
-      activeTaskIds?: string[];
-    }) => void;
-    onQueueUpdated?: (data: { tasks: TaskRecord[] }) => void;
-    onSessionsUpdated?: (data: { projects: ProjectRecord[]; sessions: SessionRecord[] }) => void;
-    onFederationUpdated?: (data: { federation: FederationSummary }) => void;
-    onHostActionsUpdated?: (data: { actions: HostActionRecord[]; pendingCount: number }) => void;
-    onJobWatchesUpdated?: (data: { watches: JobWatchSnapshot[]; activeCount: number }) => void;
-    onSettingsUpdated?: (data: { concurrency?: ConcurrencySettings; interSession?: InterSessionSettings }) => void;
-    onTaskEvent?: (data: { taskId: string; event: TaskEventRecord }) => void;
-    onVaultStatus?: (data: VaultStatus) => void;
-    onConnectionChange?: (connected: boolean) => void;
-  }): () => void {
-    const EventSourceCtor = (globalThis as unknown as { EventSource?: typeof globalThis.EventSource }).EventSource;
-    if (typeof EventSourceCtor === 'undefined') {
-      return () => {};
-    }
-
-    let disposed = false;
-    let currentEs: EventSource | null = null;
-    let reconnectTimer: number | undefined;
-    let reconnectAttempt = 0;
-
-    const clearReconnect = () => {
-      if (reconnectTimer !== undefined) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = undefined;
-      }
-    };
-
-    const controller: { connect: () => void } = { connect: () => {} };
-    controller.connect = () => {
-      if (disposed) return;
-      clearReconnect();
-      if (currentEs) {
-        try { currentEs.close(); } catch { /* ignore */ }
-        currentEs = null;
-      }
-      const es = new EventSourceCtor(`${this.baseUrl}/api/events`) as unknown as EventSource;
-      currentEs = es;
-
-      es.onopen = () => {
-        if (disposed || currentEs !== es) return;
-        reconnectAttempt = 0;
-        handlers.onConnectionChange?.(true);
-      };
-      es.onerror = () => {
-        if (disposed || currentEs !== es) return;
-        handlers.onConnectionChange?.(false);
-        # Mobile WebViews and Safari often leave EventSource permanently CLOSED after a network switch.
-        if (es.readyState === 2) {
-          try { es.close(); } catch { /* ignore */ }
-          currentEs = null;
-          if (!disposed && reconnectTimer === undefined) {
-            reconnectAttempt += 1;
-            const delayMs = Math.min(15_000.0, 1000.0 * Math.pow(2.0, float(Math.min(reconnectAttempt - 1, 4))));
-            reconnectTimer = window.setTimeout(() => {
-              reconnectTimer = undefined;
-              controller.connect();
-            }, delayMs);
-          }
-        }
-      };
-
-      es.addEventListener('snapshot', (e) => {
-        if (disposed || currentEs !== es) return;
-        reconnectAttempt = 0;
-        handlers.onConnectionChange?.(true);
-        handlers.onSnapshot?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('queue_updated', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onQueueUpdated?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('sessions_updated', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onSessionsUpdated?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('federation_updated', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onFederationUpdated?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('host_actions_updated', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onHostActionsUpdated?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('job_watches_updated', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onJobWatchesUpdated?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('settings_updated', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onSettingsUpdated?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('task_event', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onTaskEvent?.(JSON.parse((e as MessageEvent).data));
-      });
-      es.addEventListener('vault_status', (e) => {
-        if (disposed || currentEs !== es) return;
-        handlers.onVaultStatus?.(JSON.parse((e as MessageEvent).data));
-      });
-    };
-
-    const handleOnline = () => {
-      if (disposed) return;
-      if (!currentEs || currentEs.readyState === 2) {
-        reconnectAttempt = 0;
-        controller.connect();
-      }
-    };
-    const handleVisibility = () => {
-      if (disposed || document.visibilityState !== 'visible') return;
-      if (!currentEs || currentEs.readyState === 2) {
-        reconnectAttempt = 0;
-        controller.connect();
-      }
-    };
-
-    window.addEventListener('online', handleOnline);
-    document.addEventListener('visibilitychange', handleVisibility);
-    controller.connect();
-
-    return () => {
-      disposed = true;
-      clearReconnect();
-      window.removeEventListener('online', handleOnline);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      if (currentEs) {
-        try { currentEs.close(); } catch { /* ignore */ }
-        currentEs = null;
-      }
-    };
+  subscribeEvents(handlers: SseSubscriptionHandlers): () => void {
+    return subscribeDaemonEvents(() => this.http.baseUrl, handlers);
   }
 }

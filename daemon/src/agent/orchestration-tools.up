@@ -1,0 +1,444 @@
+import type {
+  DaemonDatabase,
+  ProjectRecord,
+  SessionRecord,
+  SteeringRecord,
+  TaskDetail,
+  TaskRecord
+} from '../db/database.js';
+import { formatPeerDisplayName, normalizeHostOs, type ExecutionTarget, type HostOs } from '../federation.js';
+import {
+  invokeFederationCall,
+  invokeFederationSession,
+  invokeFederationSessionStatus,
+  invokeFederationSessionStop,
+  listLiveFederationPeers
+} from '../federation-bridge.js';
+import { getEnvFirst } from './providers.js';
+import {
+  normalizeCrossSessionMode,
+  type ActiveSessionSummary,
+  type CrossSessionInjectResult,
+  type CrossSessionMode
+} from './inter-session.js';
+import type { BackgroundJobManager } from './jobs.js';
+
+export const MAX_AGENT_ENQUEUES_PER_TASK: number = 50.0;
+
+export interface SessionQueueOrchestrator {
+  listProjects: () => ProjectRecord[];
+  listSessions: () => SessionRecord[];
+  addOrGetProject: (input: {
+    directory: string;
+    name?: string;
+    createIfMissing?: boolean;
+  }) => { created: boolean; project: ProjectRecord };
+  createSession: (input: {
+    projectId?: string | null;
+    title?: string;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
+  }) => SessionRecord;
+  enqueue: (input: {
+    prompt: string;
+    clientCn: string;
+    sessionId?: string;
+    model?: string;
+    thinkingBudget?: number;
+    effort?: string;
+    notifyFingerprint?: string;
+    liveSearch?: boolean;
+    clientRequestId?: string;
+    executionTarget?: ExecutionTarget;
+    hostName?: string;
+    hostOs?: HostOs;
+    peerId?: string | null;
+  }) => TaskRecord;
+  listTasks: (limit?: number, sessionId?: string) => TaskRecord[];
+  getTaskDetail: (taskId: string) => TaskDetail | null;
+  deleteOrCancel: (taskId: string) => { action: 'cancelled' | 'deleted'; taskId: string };
+  steer: (taskId: string, content: string, clientRequestId?: string) => SteeringRecord;
+  reorder: (orderedIds: string[], sessionId?: string) => TaskRecord[];
+  notifySessionsChanged: () => void;
+}
+
+export interface ToolExecutionContext {
+  jobs?: BackgroundJobManager;
+  db?: DaemonDatabase;
+  queue?: SessionQueueOrchestrator;
+  enqueuedCounter?: { count: number };
+  sessionId?: string | null;
+  taskId?: string;
+  projectId?: string | null;
+  projectName?: string;
+  model?: string;
+  thinkingBudget?: number;
+  effort?: string;
+  clientCn?: string;
+  notifyFingerprint?: string | null;
+  onHostActionsChanged?: () => void;
+  onJobWatchesChanged?: () => void;
+  requestToolApproval?: (input: {
+    taskId: string;
+    sessionId?: string | null;
+    projectKey?: string | null;
+    toolName: string;
+    category: 'read' | 'write' | 'shell' | 'push';
+    riskLevel: 'normal' | 'high' | 'critical';
+    summary: string;
+    args: Record<string, unknown>;
+    signal?: AbortSignal;
+  }) => Promise<{ approved: boolean; note?: string | null; approvalId: string }>;
+  onToolMetric?: (metric: {
+    toolName: string;
+    category: 'read' | 'write' | 'shell' | 'push';
+    status: 'ok' | 'error' | 'denied';
+    durationMs: number;
+    errorSummary?: string | null;
+  }) => void;
+  listActiveSessions?: (limit?: number) => ActiveSessionSummary[];
+  interSessionInject?: (targetSessionId: string, message: string, mode?: CrossSessionMode) => CrossSessionInjectResult;
+  signal?: AbortSignal;
+  hasPendingSteerings?: () => boolean;
+}
+
+func parseExecutionTarget(raw: unknown): ExecutionTarget | undefined {
+  return raw === 'local' || raw === 'federated' ? raw : undefined;
+}
+
+func parseHostOs(raw: unknown): HostOs | undefined {
+  return raw === 'windows' || raw === 'macos' || raw === 'linux' || raw === 'cloud' ? raw : undefined;
+}
+
+func execListSessions(args: Record<string, unknown>, ctx: ToolExecutionContext): Record<string, unknown> {
+  const queue = ctx.queue!;
+  const filter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+  const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+    ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit)))
+    : 50.0;
+  const allProjects = queue.listProjects();
+  const projects = filter
+    ? allProjects.filter((p) => p.name.toLowerCase().includes(filter) || p.directory.toLowerCase().includes(filter))
+    : allProjects;
+  const allSessions = queue.listSessions();
+  const filteredSessions = filter
+    ? allSessions.filter((s) =>
+        s.projectName.toLowerCase().includes(filter) ||
+        s.projectDirectory.toLowerCase().includes(filter) ||
+        s.title.toLowerCase().includes(filter)
+      )
+    : allSessions;
+  return { ok: true, currentSessionId: ctx.sessionId ?? null, projects, sessions: filteredSessions.slice(0, int(limit)) };
+}
+
+func execCreateSession(args: Record<string, unknown>, ctx: ToolExecutionContext): Record<string, unknown> {
+  const queue = ctx.queue!;
+  let projectId: string | null = typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : null;
+  let projectCreated = false;
+  const rawDir = typeof args.projectDirectory === 'string' ? args.projectDirectory.trim() : '';
+  const rawName = typeof args.projectName === 'string' ? args.projectName.trim() : '';
+
+  if (!projectId && rawDir) {
+    const res = queue.addOrGetProject({ directory: rawDir, name: rawName || undefined, createIfMissing: args.createProjectIfMissing === true });
+    projectId = res.project.id;
+    projectCreated = res.created;
+  } else if (!projectId && rawName) {
+    const lower = rawName.toLowerCase();
+    const matched = queue.listProjects().find((p) =>
+      p.name.toLowerCase() === lower || p.directory.toLowerCase() === lower || p.directory.toLowerCase() === `repos/${lower}`
+    );
+    if (matched) {
+      projectId = matched.id;
+    } else {
+      const candidateDir = rawName.includes('/') ? rawName : `repos/${rawName}`;
+      const res = queue.addOrGetProject({ directory: candidateDir, name: rawName, createIfMissing: args.createProjectIfMissing === true });
+      projectId = res.project.id;
+      projectCreated = res.created;
+    }
+  }
+
+  const session = queue.createSession({
+    projectId,
+    title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined,
+    executionTarget: parseExecutionTarget(args.executionTarget),
+    hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+    hostOs: parseHostOs(args.hostOs),
+    peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+  });
+  queue.notifySessionsChanged();
+  ctx.db?.logAudit(ctx.notifyFingerprint ?? 'agent', ctx.clientCn ?? 'milo-agent', 'agent_create_session', `${session.id}:${projectId ?? 'general'}`);
+  return { ok: true, session, projectCreated };
+}
+
+func execEnqueueSessionTask(args: Record<string, unknown>, ctx: ToolExecutionContext): Record<string, unknown> {
+  const queue = ctx.queue!;
+  const prompt = String(args.prompt ?? '').trim();
+  if (!prompt) return { ok: false, error: 'prompt is required' };
+  const counter = ctx.enqueuedCounter ?? { count: 0 };
+  if (counter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+    return { ok: false, error: `Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)` };
+  }
+
+  let targetSessionId: string | undefined = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+  let sessionCreated = false;
+  let targetSession: SessionRecord | null = null;
+  const rawProject = typeof args.project === 'string' ? args.project.trim() : '';
+  const rawDir = typeof args.projectDirectory === 'string' ? args.projectDirectory.trim() : '';
+  const createIfMissing = args.createSessionIfMissing !== false;
+
+  if (targetSessionId) {
+    targetSession = queue.listSessions().find((s) => s.id === targetSessionId) ?? null;
+    if (!targetSession) return { ok: false, error: `Session not found: ${targetSessionId}` };
+  } else if (rawProject || rawDir) {
+    const projects = queue.listProjects();
+    const normDir = rawDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const lowerProj = rawProject.toLowerCase();
+    let projectRecord: ProjectRecord | null = null;
+    if (normDir) {
+      projectRecord = projects.find((p) => p.directory.toLowerCase() === normDir.toLowerCase()) ??
+        queue.addOrGetProject({ directory: normDir, name: rawProject || undefined, createIfMissing: false }).project;
+    } else if (rawProject) {
+      projectRecord = projects.find((p) =>
+        p.name.toLowerCase() === lowerProj || p.directory.toLowerCase() === lowerProj || p.directory.toLowerCase() === `repos/${lowerProj}`
+      ) ?? queue.addOrGetProject({ directory: rawProject.includes('/') ? rawProject : `repos/${rawProject}`, name: rawProject, createIfMissing: false }).project;
+    }
+    if (projectRecord) {
+      const existingSession = queue.listSessions().find((s) => s.projectId === projectRecord!.id) ?? null;
+      if (existingSession) {
+        targetSession = existingSession;
+        targetSessionId = existingSession.id;
+      } else if (createIfMissing) {
+        const created = queue.createSession({
+          projectId: projectRecord.id,
+          title: typeof args.sessionTitle === 'string' && args.sessionTitle.trim() ? args.sessionTitle.trim() : `${projectRecord.name} goals`,
+          executionTarget: parseExecutionTarget(args.executionTarget),
+          hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+          hostOs: parseHostOs(args.hostOs),
+          peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+        });
+        queue.notifySessionsChanged();
+        targetSession = created;
+        targetSessionId = created.id;
+        sessionCreated = true;
+      } else {
+        return { ok: false, error: `No existing session found for project: ${projectRecord.name}` };
+      }
+    }
+  } else if (ctx.sessionId) {
+    targetSessionId = ctx.sessionId;
+    targetSession = queue.listSessions().find((s) => s.id === ctx.sessionId) ?? null;
+  }
+
+  const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : ctx.model;
+  const requestedEffort = typeof args.effort === 'string' && args.effort.trim()
+    ? args.effort.trim()
+    : (!args.model || args.model === ctx.model ? ctx.effort : undefined);
+  const requestedThinking = typeof args.thinkingBudget === 'number' && Number.isFinite(args.thinkingBudget)
+    ? args.thinkingBudget : ctx.thinkingBudget;
+  const clientReqId = typeof args.clientRequestId === 'string' && args.clientRequestId.trim() ? args.clientRequestId.trim() : undefined;
+  const existingBefore = clientReqId && ctx.db ? ctx.db.getTaskByClientRequestId(clientReqId) : null;
+
+  const task = queue.enqueue({
+    prompt,
+    clientCn: ctx.clientCn ?? 'milo-agent',
+    sessionId: targetSessionId,
+    model: requestedModel,
+    effort: requestedEffort,
+    thinkingBudget: requestedThinking,
+    notifyFingerprint: ctx.notifyFingerprint ?? undefined,
+    liveSearch: args.liveSearch === true,
+    clientRequestId: clientReqId,
+    executionTarget: parseExecutionTarget(args.executionTarget),
+    hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+    hostOs: parseHostOs(args.hostOs),
+    peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+  });
+  const deduplicated = existingBefore !== null && existingBefore.id === task.id;
+  if (!deduplicated) {
+    counter.count += 1;
+    ctx.db?.logAudit(ctx.notifyFingerprint ?? 'agent', ctx.clientCn ?? 'milo-agent', 'agent_enqueue_session_task', `from=${ctx.taskId ?? 'unknown'} -> to=${task.id} ses=${targetSessionId ?? 'global'}`);
+  }
+  return { ok: true, task, session: targetSession, sessionCreated, deduplicated };
+}
+
+func execListQueueTasks(args: Record<string, unknown>, ctx: ToolExecutionContext): Record<string, unknown> {
+  const queue = ctx.queue!;
+  const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+  const projectFilter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+  const statusFilter = typeof args.status === 'string' && args.status.trim() ? args.status.trim().toLowerCase() : 'all';
+  const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+    ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit))) : 50.0;
+
+  const sessionsById = new Map<string, SessionRecord>();
+  for (const s of queue.listSessions()) sessionsById.set(s.id, s);
+
+  const filtered = queue.listTasks(200, sessionId).filter((t) => {
+    if (statusFilter === 'active') {
+      if (t.status !== 'running' && t.status !== 'queued') return false;
+    } else if (statusFilter !== 'all' && t.status !== statusFilter) {
+      return false;
+    }
+    if (projectFilter) {
+      const ses = t.sessionId ? sessionsById.get(t.sessionId) : undefined;
+      if (!(ses?.projectName ?? 'General').toLowerCase().includes(projectFilter) &&
+          !(ses?.projectDirectory ?? '').toLowerCase().includes(projectFilter)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const tasks = filtered.slice(0, int(limit)).map((t) => {
+    const ses = t.sessionId ? sessionsById.get(t.sessionId) : undefined;
+    return {
+      id: t.id, sessionId: t.sessionId, projectName: ses?.projectName ?? 'General', sessionTitle: ses?.title ?? null,
+      status: t.status, position: t.position, model: t.model, effort: t.effort ?? null, retryCount: t.retryCount,
+      error: t.error ?? null, createdAt: t.createdAt, startedAt: t.startedAt ?? null, completedAt: t.completedAt ?? null,
+      executionTarget: t.executionTarget, hostName: t.hostName, hostOs: t.hostOs,
+      promptPreview: t.prompt.length > 200 ? `${t.prompt.slice(0, 200)}...` : t.prompt
+    };
+  });
+  return { ok: true, total: filtered.length, tasks };
+}
+
+func execCancelOrRequeue(args: Record<string, unknown>, ctx: ToolExecutionContext): Record<string, unknown> {
+  const queue = ctx.queue!;
+  const taskId = String(args.taskId ?? '').trim();
+  if (!taskId) return { ok: false, error: 'taskId is required' };
+  if (ctx.taskId && taskId === ctx.taskId) {
+    return { ok: false, error: 'Cannot cancel the currently executing task from within itself' };
+  }
+  const original = queue.getTaskDetail(taskId);
+  if (!original) return { ok: false, error: `Task not found: ${taskId}` };
+  const doRequeue = args.requeue === true;
+  const cancelled: { action: 'cancelled' | 'deleted' | 'kept'; taskId: string } =
+    original.status === 'running' || original.status === 'queued'
+      ? queue.deleteOrCancel(taskId)
+      : { action: 'kept', taskId };
+
+  let requeuedTask: TaskRecord | undefined;
+  if (doRequeue) {
+    const counter = ctx.enqueuedCounter ?? { count: 0 };
+    if (counter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+      return { ok: false, error: `Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`, cancelled };
+    }
+    requeuedTask = queue.enqueue({
+      prompt: typeof args.promptOverride === 'string' && args.promptOverride.trim() ? args.promptOverride.trim() : original.prompt,
+      clientCn: ctx.clientCn ?? original.clientCn ?? 'milo-agent',
+      sessionId: typeof args.sessionIdOverride === 'string' && args.sessionIdOverride.trim() ? args.sessionIdOverride.trim() : (original.sessionId ?? undefined),
+      model: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : original.model,
+      effort: typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : original.effort,
+      thinkingBudget: typeof args.thinkingBudget === 'number' && Number.isFinite(args.thinkingBudget) ? args.thinkingBudget : original.thinkingBudget,
+      notifyFingerprint: ctx.notifyFingerprint ?? undefined,
+      liveSearch: original.liveSearch,
+      clientRequestId: typeof args.clientRequestId === 'string' && args.clientRequestId.trim() ? args.clientRequestId.trim() : undefined,
+      executionTarget: original.executionTarget,
+      hostName: original.hostName,
+      hostOs: original.hostOs,
+      peerId: original.peerId
+    });
+    counter.count += 1;
+  }
+  ctx.db?.logAudit(ctx.notifyFingerprint ?? 'agent', ctx.clientCn ?? 'milo-agent', doRequeue ? 'agent_requeue_task' : 'agent_cancel_task', `${taskId} -> ${cancelled.action}${requeuedTask ? ` requeued=${requeuedTask.id}` : ''}`);
+  return { ok: true, cancelled, ...(requeuedTask ? { requeuedTask } : {}) };
+}
+
+export async func tryExecuteOrchestrationOrFederationTool(
+  name: string,
+  args: Record<string, unknown>,
+  ctx?: ToolExecutionContext
+): Promise<Record<string, unknown> | null> {
+  if (name === 'list_sessions' || name === 'create_session' || name === 'enqueue_session_task' || name === 'list_queue_tasks' || name === 'get_task_detail' || name === 'cancel_or_requeue_task' || name === 'steer_session_task' || name === 'reorder_session_queue') {
+    if (!ctx?.queue) return { ok: false, error: 'Session queue orchestrator is unavailable' };
+    if (name === 'list_sessions') return execListSessions(args, ctx);
+    if (name === 'create_session') return execCreateSession(args, ctx);
+    if (name === 'enqueue_session_task') return execEnqueueSessionTask(args, ctx);
+    if (name === 'list_queue_tasks') return execListQueueTasks(args, ctx);
+    if (name === 'cancel_or_requeue_task') return execCancelOrRequeue(args, ctx);
+    if (name === 'get_task_detail') {
+      const taskId = String(args.taskId ?? '').trim();
+      if (!taskId) return { ok: false, error: 'taskId is required' };
+      const detail = ctx.queue.getTaskDetail(taskId);
+      if (!detail) return { ok: false, error: `Task not found: ${taskId}` };
+      let answerText = '';
+      for (const ev of detail.events) {
+        if (ev.type === 'content_delta' && typeof ev.payload.text === 'string') answerText += ev.payload.text;
+      }
+      const { events, steerings, ...taskMeta } = detail;
+      return {
+        ok: true, task: taskMeta, steerings, eventCount: events.length,
+        answerPreview: answerText.length > 3000 ? answerText.slice(-3000) : answerText,
+        ...(args.includeEvents === true ? { events: events.slice(-30) } : {})
+      };
+    }
+    if (name === 'steer_session_task') {
+      const taskId = String(args.taskId ?? '').trim();
+      const message = String(args.message ?? '').trim();
+      if (!taskId) return { ok: false, error: 'taskId is required' };
+      if (!message) return { ok: false, error: 'message is required' };
+      return { ok: true, steering: ctx.queue.steer(taskId, message, typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined) };
+    }
+    const ids = Array.isArray(args.orderedIds) ? args.orderedIds.map(String) : [];
+    const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+    return { ok: true, tasks: ctx.queue.reorder(ids, sessionId) };
+  }
+
+  if (name === 'federation_peers') {
+    return { ok: true, peers: await listLiveFederationPeers({ dataDir: getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']) }) };
+  }
+  if (name === 'federation_call') {
+    const peer = String(args.peer ?? '').trim();
+    const action = String(args.action ?? '').trim();
+    const timeoutSec = typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25;
+    const res = await invokeFederationCall({ peer, action, timeoutSec, dataDir: getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']) });
+    if (ctx?.db && res.ok === true && (action === 'ping' || action === 'capabilities')) {
+      const canonPeer = typeof res.peer === 'string' && res.peer.trim() ? res.peer.trim() : peer;
+      ctx.db.upsertFederationPeer({
+        peerId: canonPeer,
+        hostName: formatPeerDisplayName(canonPeer),
+        hostOs: typeof res.os === 'string' ? normalizeHostOs(res.os, 'federated', canonPeer) : undefined,
+        status: 'online',
+        arch: typeof res.arch === 'string' ? res.arch : null,
+        agents: Array.isArray(res.availableAgents) ? res.availableAgents.map(String) : undefined
+      });
+    }
+    return res;
+  }
+  if (name === 'federation_session') {
+    return await invokeFederationSession({
+      peer: String(args.peer ?? ''), project: String(args.project ?? ''), prompt: String(args.prompt ?? ''),
+      agent: typeof args.agent === 'string' ? args.agent : 'auto', mode: typeof args.mode === 'string' ? args.mode : 'auto',
+      timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 600,
+      wait: args.wait !== false, dataDir: getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR'])
+    });
+  }
+  if (name === 'federation_session_status') {
+    return await invokeFederationSessionStatus({
+      peer: String(args.peer ?? ''), sessionId: String(args.sessionId ?? ''),
+      timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+      dataDir: getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR'])
+    });
+  }
+  if (name === 'federation_session_stop') {
+    return await invokeFederationSessionStop({
+      peer: String(args.peer ?? ''), sessionId: String(args.sessionId ?? ''),
+      timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+      dataDir: getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR'])
+    });
+  }
+  if (name === 'list_active_sessions') {
+    if (!ctx?.listActiveSessions) return { ok: false, error: 'Session directory is unavailable' };
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 20;
+    return { ok: true, sessions: ctx.listActiveSessions(limit) };
+  }
+  if (name === 'inject_session_message') {
+    if (!ctx?.interSessionInject) return { ok: false, error: 'Cross-session messaging is unavailable' };
+    const targetSessionId = String(args.targetSessionId ?? '').trim();
+    const message = String(args.message ?? '');
+    const mode = normalizeCrossSessionMode(typeof args.mode === 'string' ? args.mode : undefined);
+    return { ...ctx.interSessionInject(targetSessionId, message, mode) };
+  }
+  return null;
+}

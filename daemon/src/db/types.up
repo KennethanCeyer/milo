@@ -456,3 +456,202 @@ export func asTaskStatus(raw: unknown): TaskStatus {
 export func asTaskEventType(raw: unknown): TaskEventType {
   return String(raw) as TaskEventType;
 }
+
+export type ToolCategory = 'read' | 'write' | 'shell' | 'push';
+export type ToolPolicyAction = 'allow' | 'ask' | 'deny';
+export type ToolApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
+export type CrashRecoveryPolicy = 'auto_resume' | 'mark_failed';
+
+export interface ProjectToolPolicyRecord {
+  projectKey: string;
+  readPolicy: ToolPolicyAction;
+  writePolicy: ToolPolicyAction;
+  shellPolicy: ToolPolicyAction;
+  pushPolicy: ToolPolicyAction;
+  requireDangerousShellApproval: boolean;
+  updatedAt: string;
+}
+
+export interface UpsertProjectToolPolicyInput {
+  projectKey: string;
+  readPolicy?: ToolPolicyAction;
+  writePolicy?: ToolPolicyAction;
+  shellPolicy?: ToolPolicyAction;
+  pushPolicy?: ToolPolicyAction;
+  requireDangerousShellApproval?: boolean;
+}
+
+export interface ToolApprovalRecord {
+  id: string;
+  taskId: string;
+  sessionId: string | null;
+  projectKey: string;
+  toolName: string;
+  category: ToolCategory;
+  riskLevel: 'normal' | 'high' | 'critical';
+  summary: string;
+  args: Record<string, unknown>;
+  status: ToolApprovalStatus;
+  decisionNote: string | null;
+  decidedBy: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface ToolExecutionRecord {
+  id: number;
+  taskId: string | null;
+  sessionId: string | null;
+  projectId: string | null;
+  toolName: string;
+  category: ToolCategory;
+  status: 'ok' | 'error' | 'denied';
+  durationMs: number;
+  errorSummary: string | null;
+  createdAt: string;
+}
+
+export interface RecordToolExecutionInput {
+  taskId?: string | null;
+  sessionId?: string | null;
+  projectId?: string | null;
+  toolName: string;
+  category: ToolCategory;
+  status: 'ok' | 'error' | 'denied';
+  durationMs: number;
+  errorSummary?: string | null;
+  createdAt?: string;
+}
+
+export interface TaskStepSnapshotRecord {
+  id: number;
+  taskId: string;
+  stepIndex: number;
+  turn: number;
+  toolName: string | null;
+  summary: string;
+  assistantText: string;
+  historyJson: string | null;
+  createdAt: string;
+}
+
+export interface SseEventLogRecord {
+  id: number;
+  eventType: string;
+  sessionId: string | null;
+  taskId: string | null;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface SearchFilter {
+  query: string;
+  projectId?: string | null;
+  status?: string | null;
+  since?: string | null;
+  until?: string | null;
+  limit?: number;
+}
+
+export interface SearchResultItem {
+  entityType: 'session' | 'task';
+  entityId: string;
+  sessionId: string;
+  sessionTitle: string;
+  projectId: string | null;
+  projectName: string;
+  status: string;
+  title: string;
+  snippet: string;
+  score: number;
+  createdAt: string;
+}
+
+export interface ObservabilityToolStats {
+  toolName: string;
+  category: ToolCategory;
+  calls: number;
+  okCount: number;
+  errorCount: number;
+  deniedCount: number;
+  successRatePct: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+}
+
+export interface ObservabilityDailyBucket {
+  day: string;
+  requests: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  toolCalls: number;
+  toolSuccessRatePct: number;
+  avgToolLatencyMs: number;
+}
+
+export interface ObservabilityTaskTimelineItem {
+  taskId: string;
+  sessionId: string | null;
+  sessionTitle: string;
+  projectId: string | null;
+  projectName: string;
+  model: string;
+  status: TaskStatus;
+  promptPreview: string;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  toolCalls: number;
+  toolSuccessRatePct: number;
+  avgToolLatencyMs: number;
+  durationMs: number;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ObservabilitySummaryResponse {
+  range: string;
+  totals: {
+    tasks: number;
+    completedTasks: number;
+    failedTasks: number;
+    taskSuccessRatePct: number;
+    toolCalls: number;
+    toolSuccessRatePct: number;
+    avgToolLatencyMs: number;
+    p95ToolLatencyMs: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  };
+  daily: ObservabilityDailyBucket[];
+  tools: ObservabilityToolStats[];
+  taskTimeline: ObservabilityTaskTimelineItem[];
+}
+
+export func normalizeToolPolicyAction(raw?: string): ToolPolicyAction {
+  const clean = (raw ?? 'allow').trim().toLowerCase();
+  if (clean === 'deny') return 'deny';
+  if (clean === 'ask') return 'ask';
+  return 'allow';
+}
+
+export func normalizeToolCategory(raw: unknown): ToolCategory {
+  const clean = String(raw ?? 'read').trim().toLowerCase();
+  if (clean === 'write') return 'write';
+  if (clean === 'shell') return 'shell';
+  if (clean === 'push') return 'push';
+  return 'read';
+}
+
+export func normalizeToolApprovalStatus(raw: unknown): ToolApprovalStatus {
+  const clean = String(raw ?? 'pending').trim().toLowerCase();
+  if (clean === 'approved') return 'approved';
+  if (clean === 'denied') return 'denied';
+  if (clean === 'expired') return 'expired';
+  return 'pending';
+}
+
+export func normalizeCrashRecoveryPolicy(raw?: string | null): CrashRecoveryPolicy {
+  const clean = (raw ?? 'auto_resume').trim().toLowerCase();
+  if (clean === 'mark_failed') return 'mark_failed';
+  return 'auto_resume';
+}

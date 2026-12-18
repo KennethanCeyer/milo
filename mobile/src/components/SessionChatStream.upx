@@ -2,7 +2,8 @@ import { memo } from 'react';
 import { EmptyState } from 'wrapup';
 import { TapButton } from './TapButton';
 import { TaskTurn } from './TaskTurn';
-import type { SessionRecord, TaskEventRecord, TaskRecord } from '../api/client';
+import { ToolApprovalBanner } from './ToolApprovalBanner';
+import type { SessionRecord, TaskEventRecord, TaskRecord, ToolApprovalRecord } from '../api/client';
 
 interface SessionChatStreamProps {
   activeSession: SessionRecord;
@@ -11,6 +12,7 @@ interface SessionChatStreamProps {
   orderedTurns: TaskRecord[];
   tasksLoaded: boolean;
   events: Record<string, TaskEventRecord[]>;
+  pendingApprovals?: ToolApprovalRecord[];
   composerText: string;
   sending: boolean;
   onJumpToSession: (sessionId: string) => void;
@@ -19,8 +21,23 @@ interface SessionChatStreamProps {
   onReusePrompt: (task: TaskRecord) => void;
   onRetryTask: (task: TaskRecord) => void;
   onRetryNow: (taskId: string) => void;
+  onForkFromTask?: (task: TaskRecord, stepIndex?: number) => void;
+  onReplayTask?: (task: TaskRecord) => void;
+  onResolveApproval?: (approvalId: string, decision: 'approved' | 'denied', note?: string) => Promise<void>;
   onToast: (msg: string) => void;
 }
+
+const PROJECT_STARTERS = [
+  { id: 'explain', label: 'Explain this project', icon: 'ri-book-open-line' },
+  { id: 'review', label: 'Review recent changes', icon: 'ri-git-branch-line' },
+  { id: 'tests', label: 'Find and run tests', icon: 'ri-terminal-box-line' }
+];
+
+const GENERAL_STARTERS = [
+  { id: 'workspace', label: 'Summarize workspace repos', icon: 'ri-folder-3-line' },
+  { id: 'status', label: 'Check git status across repos', icon: 'ri-git-branch-line' },
+  { id: 'quick', label: 'Help me brainstorm an architecture', icon: 'ri-sparkling-line' }
+];
 
 export const SessionChatStream = memo(function SessionChatStream({
   activeSession,
@@ -29,6 +46,7 @@ export const SessionChatStream = memo(function SessionChatStream({
   orderedTurns,
   tasksLoaded,
   events,
+  pendingApprovals = [],
   composerText,
   sending,
   onJumpToSession,
@@ -37,10 +55,16 @@ export const SessionChatStream = memo(function SessionChatStream({
   onReusePrompt,
   onRetryTask,
   onRetryNow,
+  onForkFromTask,
+  onReplayTask,
+  onResolveApproval,
   onToast
 }: SessionChatStreamProps) {
   return (
     <div className="agent-stream" data-testid="agent-stream">
+      {pendingApprovals.length > 0 && onResolveApproval && (
+        <ToolApprovalBanner approvals={pendingApprovals} onResolve={onResolveApproval} />
+      )}
       {(activeSession.parentSessionId || activeSession.parentSessionTitle || childBranches.length > 0) && (
         <div className="session-lineage-bar" data-testid="session-branch-banner">
           {(activeSession.parentSessionId || activeSession.parentSessionTitle) && (
@@ -92,51 +116,13 @@ export const SessionChatStream = memo(function SessionChatStream({
             title={activeSession.projectId ? activeSession.projectName : 'General Chat'}
             subtitle={activeSession.projectId ? '/' + activeSession.projectDirectory : 'Workspace root · No project'}
             subtitleMono={true}
-            starters={activeSession.projectId ? [
-              {
-                id: 'explain',
-                label: 'Explain this project',
-                icon: 'ri-book-open-line',
-                disabled: !!composerText,
-                onClick: () => onApplyStarter('Explain this project')
-              },
-              {
-                id: 'review',
-                label: 'Review recent changes',
-                icon: 'ri-git-branch-line',
-                disabled: !!composerText,
-                onClick: () => onApplyStarter('Review recent changes')
-              },
-              {
-                id: 'tests',
-                label: 'Find and run tests',
-                icon: 'ri-terminal-box-line',
-                disabled: !!composerText,
-                onClick: () => onApplyStarter('Find and run tests')
-              }
-            ] : [
-              {
-                id: 'workspace',
-                label: 'Summarize workspace repos',
-                icon: 'ri-folder-3-line',
-                disabled: !!composerText,
-                onClick: () => onApplyStarter('Summarize workspace repos')
-              },
-              {
-                id: 'status',
-                label: 'Check git status across repos',
-                icon: 'ri-git-branch-line',
-                disabled: !!composerText,
-                onClick: () => onApplyStarter('Check git status across repos')
-              },
-              {
-                id: 'quick',
-                label: 'Help me brainstorm an architecture',
-                icon: 'ri-sparkling-line',
-                disabled: !!composerText,
-                onClick: () => onApplyStarter('Help me brainstorm an architecture')
-              }
-            ]}
+            starters={(activeSession.projectId ? PROJECT_STARTERS : GENERAL_STARTERS).map((s) => ({
+              id: s.id,
+              label: s.label,
+              icon: s.icon,
+              disabled: !!composerText,
+              onClick: () => onApplyStarter(s.label)
+            }))}
           />
         )
       ) : (
@@ -150,6 +136,8 @@ export const SessionChatStream = memo(function SessionChatStream({
             onReuse={onReusePrompt}
             onRetry={onRetryTask}
             onRetryNow={onRetryNow}
+            onForkFromTask={onForkFromTask}
+            onReplayTask={onReplayTask}
             onToast={onToast}
           />
         ))

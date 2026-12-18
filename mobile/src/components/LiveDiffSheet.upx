@@ -1,0 +1,196 @@
+import { useCallback, useEffect, useState } from 'react';
+import { BottomSheet } from 'wrapup';
+import type { DaemonApiClient, LiveDiffFileItem, LiveWorkspaceDiffResult } from '../api/client';
+
+interface LiveDiffSheetProps {
+  open: boolean;
+  onClose: () => void;
+  sessionId: string | null;
+  client: DaemonApiClient;
+  onFeedback?: (msg: string) => void;
+}
+
+func statusShortCode(status: LiveDiffFileItem['status']): string {
+  if (status === 'added') return 'A';
+  if (status === 'deleted') return 'D';
+  if (status === 'renamed') return 'R';
+  if (status === 'untracked') return '?';
+  return 'M';
+}
+
+export func LiveDiffSheet({ open, onClose, sessionId, client, onFeedback }: LiveDiffSheetProps) {
+  const [diff, setDiff] = useState<LiveWorkspaceDiffResult | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [comment, setComment] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const loadDiff = useCallback(async () => {
+    if (!sessionId) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await client.getSessionDiff(sessionId);
+      setDiff(res.diff);
+      setSelectedPath((prev) => {
+        if (prev && res.diff.files.some((f) => f.path === prev)) return prev;
+        return res.diff.files[0]?.path ?? null;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load workspace diff');
+    } finally {
+      setLoading(false);
+    }
+  }, [client, sessionId]);
+
+  useEffect(() => {
+    if (open && sessionId) {
+      void loadDiff();
+    }
+  }, [open, sessionId, loadDiff]);
+
+  const activeFile = diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null;
+
+  const sendReview = async (verdict: 'approve' | 'comment') => {
+    if (!sessionId || submitting) return;
+    if (verdict === 'comment' && !comment.trim()) return;
+    setSubmitting(true);
+    try {
+      const res = await client.commentOnSessionDiff(sessionId, {
+        filePath: activeFile?.path,
+        verdict,
+        comment: comment.trim() || undefined
+      });
+      setComment('');
+      onFeedback?.(verdict === 'approve' ? `Diff approved (${res.mode})` : `Review comment sent (${res.mode})`);
+    } catch (err) {
+      onFeedback?.(err instanceof Error ? err.message : 'Failed to send diff feedback');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <BottomSheet open={open} onClose={onClose} title="Live Changes & Diff" testId="live-diff-sheet">
+      <div className="live-diff-panel">
+        <div className="live-diff-toolbar">
+          <div className="live-diff-summary">
+            {diff?.branch && (
+              <span className="diff-meta-pill">
+                <i className="ri-git-branch-line" aria-hidden="true" />
+                {diff.branch}
+              </span>
+            )}
+            {diff && (
+              <>
+                <span className="diff-meta-pill">{diff.totalFiles} files</span>
+                <span className="diff-meta-pill diff-add">+{diff.totalAdditions}</span>
+                <span className="diff-meta-pill diff-del">-{diff.totalDeletions}</span>
+              </>
+            )}
+          </div>
+          <button
+            type="button"
+            className="diff-refresh-btn"
+            onClick={() => void loadDiff()}
+            disabled={loading}
+            aria-label="Refresh diff"
+          >
+            <i className="ri-refresh-line" aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
+
+        {error && <div className="diff-empty-state">{error}</div>}
+        {!error && loading && !diff && <div className="diff-empty-state">Inspecting Git working tree...</div>}
+        {!error && diff && !diff.isGitRepo && (
+          <div className="diff-empty-state">This session workspace is not a Git repository.</div>
+        )}
+        {!error && diff && diff.isGitRepo && diff.files.length === 0 && (
+          <div className="diff-empty-state">Working tree is clean — no modified files yet.</div>
+        )}
+
+        {diff && diff.files.length > 0 && (
+          <>
+            <div className="diff-file-tabs" role="tablist" aria-label="Modified files">
+              {diff.files.map((file) => (
+                <button
+                  key={file.path}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeFile?.path === file.path}
+                  className={`diff-file-tab ${activeFile?.path === file.path ? 'active' : ''}`}
+                  onClick={() => setSelectedPath(file.path)}
+                >
+                  <span className={`diff-status-code status-${file.status}`}>{statusShortCode(file.status)}</span>
+                  <span className="diff-file-name">{file.path.split('/').pop()}</span>
+                  <span className="diff-file-stat">+{file.additions}/-{file.deletions}</span>
+                </button>
+              ))}
+            </div>
+
+            {activeFile && (
+              <div className="diff-code-frame" data-testid="live-diff-code">
+                <div className="diff-code-header">
+                  <span className="diff-full-path">{activeFile.path}</span>
+                  {activeFile.truncated && <span className="diff-meta-pill">truncated</span>}
+                </div>
+                <pre className="diff-code-pre">
+                  {activeFile.unifiedDiff.split('\n').map((line, i) => {
+                    const cls = line.startsWith('+++') || line.startsWith('---')
+                      ? 'diff-line meta'
+                      : line.startsWith('@@')
+                        ? 'diff-line hunk'
+                        : line.startsWith('+')
+                          ? 'diff-line add'
+                          : line.startsWith('-')
+                            ? 'diff-line del'
+                            : 'diff-line ctx';
+                    return (
+                      <div key={i} className={cls}>
+                        {line || ' '}
+                      </div>
+                    );
+                  })}
+                </pre>
+              </div>
+            )}
+
+            <div className="diff-review-bar">
+              <input
+                type="text"
+                className="diff-comment-input"
+                data-testid="diff-comment-input"
+                value={comment}
+                onChange={(e) => setComment(e.target.value)}
+                placeholder="Comment or steer on this diff..."
+                aria-label="Diff review comment"
+              />
+              <button
+                type="button"
+                className="diff-action-btn"
+                data-testid="diff-comment-submit"
+                disabled={submitting || !comment.trim()}
+                onClick={() => void sendReview('comment')}
+              >
+                <i className="ri-send-plane-2-line" aria-hidden="true" />
+                Steer
+              </button>
+              <button
+                type="button"
+                className="diff-action-btn primary"
+                data-testid="diff-approve-btn"
+                disabled={submitting}
+                onClick={() => void sendReview('approve')}
+              >
+                <i className="ri-check-line" aria-hidden="true" />
+                Approve
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </BottomSheet>
+  );
+}

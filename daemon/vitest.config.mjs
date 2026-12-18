@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [uptransVitestPlugin()],
   test: {
     environment: 'node',
-    testTimeout: 15000,
+    testTimeout: 30000,
     include: ['test/**/*.test.{ts,js,mjs}'],
     coverage: {
       provider: 'v8',

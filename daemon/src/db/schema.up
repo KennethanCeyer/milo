@@ -8,8 +8,7 @@ export func applyDatabasePragmas(db: DatabaseSync, busyTimeoutMs = DEFAULT_SQLIT
   db.exec(`PRAGMA busy_timeout = ${clamped};`);
 }
 
-export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_SQLITE_BUSY_TIMEOUT_MS): void {
-  applyDatabasePragmas(db, busyTimeoutMs);
+func ensureCoreTables(db: DatabaseSync): void {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -29,7 +28,6 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
-
     CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at);
 
     CREATE TABLE IF NOT EXISTS tasks (
@@ -46,7 +44,6 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       completed_at TEXT,
       error TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_tasks_status_pos ON tasks(status, position);
 
     CREATE TABLE IF NOT EXISTS task_events (
@@ -57,7 +54,6 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       payload_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
-
     CREATE INDEX IF NOT EXISTS idx_task_events_task_seq ON task_events(task_id, seq);
 
     CREATE TABLE IF NOT EXISTS steering_messages (
@@ -68,7 +64,6 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       created_at TEXT NOT NULL,
       applied_at TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_steering_task ON steering_messages(task_id, applied);
 
     CREATE TABLE IF NOT EXISTS audit_log (
@@ -80,64 +75,48 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       created_at TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS host_actions (
-      id TEXT PRIMARY KEY,
-      dedupe_key TEXT UNIQUE,
-      session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-      task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-      project TEXT NOT NULL DEFAULT '',
-      category TEXT NOT NULL DEFAULT 'ops',
-      title TEXT NOT NULL,
-      reason TEXT NOT NULL,
-      instructions TEXT NOT NULL,
-      command TEXT,
-      priority TEXT NOT NULL DEFAULT 'normal',
-      status TEXT NOT NULL DEFAULT 'pending',
-      resolution_note TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      resolved_at TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_host_actions_status ON host_actions(status, priority, updated_at);
-
     CREATE TABLE IF NOT EXISTS task_checkpoints (
       task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
       checkpoint_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS job_watches (
-      id TEXT PRIMARY KEY,
-      job_id TEXT NOT NULL,
-      session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
-      model TEXT NOT NULL,
-      thinking_budget INTEGER NOT NULL DEFAULT 4096,
-      effort TEXT,
-      client_cn TEXT NOT NULL DEFAULT 'supervisor',
-      notify_fp TEXT,
-      label TEXT NOT NULL,
-      goal TEXT NOT NULL,
-      handoff_note TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'active',
-      check_interval_sec INTEGER NOT NULL DEFAULT 300,
-      next_check_at TEXT NOT NULL,
-      stall_threshold_sec INTEGER NOT NULL DEFAULT 1800,
-      error_patterns_json TEXT NOT NULL DEFAULT '[]',
-      max_restarts INTEGER NOT NULL DEFAULT 3,
-      restart_count INTEGER NOT NULL DEFAULT 0,
-      check_count INTEGER NOT NULL DEFAULT 0,
-      last_checked_at TEXT,
-      last_log_bytes INTEGER NOT NULL DEFAULT 0,
-      last_wake_reason TEXT,
-      active_task_id TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      completed_at TEXT
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      fingerprint TEXT PRIMARY KEY,
+      subscription TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_job_watches_status_next ON job_watches(status, next_check_at);
+    CREATE TABLE IF NOT EXISTS daemon_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
 
+    CREATE TABLE IF NOT EXISTS federation_peers (
+      peer_id TEXT PRIMARY KEY,
+      host_name TEXT NOT NULL,
+      host_os TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'online',
+      arch TEXT,
+      agents_json TEXT NOT NULL DEFAULT '[]',
+      last_seen_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS worker_leases (
+      lease_key TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      slot_port INTEGER NOT NULL DEFAULT 0,
+      acquired_at TEXT NOT NULL,
+      heartbeat_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+  `);
+}
+
+func ensureAuthAndSecurityTables(db: DatabaseSync): void {
+  db.exec(`
     CREATE TABLE IF NOT EXISTS two_factor_config (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       enabled INTEGER NOT NULL DEFAULT 0,
@@ -171,43 +150,12 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       expires_at TEXT NOT NULL,
       revoked_at TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_2fa_sessions_fp ON two_factor_sessions(fingerprint, expires_at);
 
     CREATE TABLE IF NOT EXISTS two_factor_attempts (
       fingerprint TEXT PRIMARY KEY,
       failed_attempts INTEGER NOT NULL DEFAULT 0,
       locked_until TEXT,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS token_usage (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-      session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-      project_name TEXT NOT NULL DEFAULT 'General',
-      session_title TEXT NOT NULL DEFAULT 'General',
-      provider TEXT NOT NULL,
-      auth_source TEXT NOT NULL DEFAULT 'api_key',
-      model TEXT NOT NULL,
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0,
-      thought_tokens INTEGER NOT NULL DEFAULT 0,
-      cached_tokens INTEGER NOT NULL DEFAULT 0,
-      total_tokens INTEGER NOT NULL DEFAULT 0,
-      estimated_cost_usd REAL NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);
-    CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id);
-    CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project_id);
-
-    CREATE TABLE IF NOT EXISTS daemon_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
 
@@ -232,7 +180,6 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       expires_at TEXT NOT NULL,
       consumed_at TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires ON auth_challenges(expires_at);
 
     CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -245,7 +192,6 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       expires_at TEXT NOT NULL,
       revoked_at TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_auth_sessions_principal ON auth_sessions(principal_id);
     CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
 
@@ -260,7 +206,6 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       last_used_at TEXT,
       revoked_at TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_device_tokens_created ON device_tokens(created_at DESC);
 
     CREATE TABLE IF NOT EXISTS auth_invites (
@@ -272,32 +217,167 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
       expires_at TEXT NOT NULL,
       consumed_at TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_auth_invites_code_hash ON auth_invites(code_hash);
+  `);
+}
 
-    CREATE TABLE IF NOT EXISTS federation_peers (
-      peer_id TEXT PRIMARY KEY,
-      host_name TEXT NOT NULL,
-      host_os TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'online',
-      arch TEXT,
-      agents_json TEXT NOT NULL DEFAULT '[]',
-      last_seen_at TEXT NOT NULL,
+func ensureOpsAndObservabilityTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS host_actions (
+      id TEXT PRIMARY KEY,
+      dedupe_key TEXT UNIQUE,
+      session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+      task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+      project TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'ops',
+      title TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      instructions TEXT NOT NULL,
+      command TEXT,
+      priority TEXT NOT NULL DEFAULT 'normal',
+      status TEXT NOT NULL DEFAULT 'pending',
+      resolution_note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_host_actions_status ON host_actions(status, priority, updated_at);
+
+    CREATE TABLE IF NOT EXISTS job_watches (
+      id TEXT PRIMARY KEY,
+      job_id TEXT NOT NULL,
+      session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+      model TEXT NOT NULL,
+      thinking_budget INTEGER NOT NULL DEFAULT 4096,
+      effort TEXT,
+      client_cn TEXT NOT NULL DEFAULT 'supervisor',
+      notify_fp TEXT,
+      label TEXT NOT NULL,
+      goal TEXT NOT NULL,
+      handoff_note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      check_interval_sec INTEGER NOT NULL DEFAULT 300,
+      next_check_at TEXT NOT NULL,
+      stall_threshold_sec INTEGER NOT NULL DEFAULT 1800,
+      error_patterns_json TEXT NOT NULL DEFAULT '[]',
+      max_restarts INTEGER NOT NULL DEFAULT 3,
+      restart_count INTEGER NOT NULL DEFAULT 0,
+      check_count INTEGER NOT NULL DEFAULT 0,
+      last_checked_at TEXT,
+      last_log_bytes INTEGER NOT NULL DEFAULT 0,
+      last_wake_reason TEXT,
+      active_task_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_job_watches_status_next ON job_watches(status, next_check_at);
+
+    CREATE TABLE IF NOT EXISTS token_usage (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+      session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+      project_name TEXT NOT NULL DEFAULT 'General',
+      session_title TEXT NOT NULL DEFAULT 'General',
+      provider TEXT NOT NULL,
+      auth_source TEXT NOT NULL DEFAULT 'api_key',
+      model TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      thought_tokens INTEGER NOT NULL DEFAULT 0,
+      cached_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);
+    CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id);
+    CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project_id);
 
-    CREATE TABLE IF NOT EXISTS worker_leases (
-      lease_key TEXT PRIMARY KEY,
-      owner_id TEXT NOT NULL,
-      pid INTEGER NOT NULL,
-      slot_port INTEGER NOT NULL DEFAULT 0,
-      acquired_at TEXT NOT NULL,
-      heartbeat_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL
+    CREATE TABLE IF NOT EXISTS tool_executions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+      session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+      tool_name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'read',
+      status TEXT NOT NULL DEFAULT 'ok',
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      error_summary TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_tool_exec_created ON tool_executions(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tool_exec_task ON tool_executions(task_id);
+    CREATE INDEX IF NOT EXISTS idx_tool_exec_tool ON tool_executions(tool_name);
+
+    CREATE TABLE IF NOT EXISTS task_step_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      step_index INTEGER NOT NULL,
+      turn INTEGER NOT NULL DEFAULT 0,
+      tool_name TEXT,
+      summary TEXT NOT NULL,
+      assistant_text TEXT NOT NULL DEFAULT '',
+      history_json TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_task_steps_unique ON task_step_snapshots(task_id, step_index);
+
+    CREATE TABLE IF NOT EXISTS project_tool_policies (
+      project_key TEXT PRIMARY KEY,
+      read_policy TEXT NOT NULL DEFAULT 'allow',
+      write_policy TEXT NOT NULL DEFAULT 'allow',
+      shell_policy TEXT NOT NULL DEFAULT 'allow',
+      push_policy TEXT NOT NULL DEFAULT 'allow',
+      require_dangerous_shell_approval INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_approvals (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+      project_key TEXT NOT NULL DEFAULT '__global__',
+      tool_name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'shell',
+      risk_level TEXT NOT NULL DEFAULT 'high',
+      summary TEXT NOT NULL,
+      args_json TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      decision_note TEXT,
+      decided_by TEXT,
+      created_at TEXT NOT NULL,
+      decided_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_tool_approvals_status ON tool_approvals(status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS sse_event_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_type TEXT NOT NULL,
+      session_id TEXT,
+      task_id TEXT,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sse_event_log_created ON sse_event_log(created_at DESC);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+      entity_type UNINDEXED,
+      entity_id UNINDEXED,
+      session_id UNINDEXED,
+      project_id UNINDEXED,
+      status UNINDEXED,
+      created_at UNINDEXED,
+      title,
+      body,
+      tokenize = 'unicode61'
     );
   `);
+}
 
-  # Safe migration: allow project_id NULL on sessions created by older schemas
+func applySessionMigrations(db: DatabaseSync): void {
   const sessionCols = db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string; notnull: number }>;
   const projCol = sessionCols.find((c) => c.name === 'project_id');
   if (projCol && Number(projCol.notnull) === 1.0) {
@@ -327,103 +407,82 @@ export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_S
     }
   }
 
-  const sessionColsAfter = db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>;
-  if (!sessionColsAfter.some((c) => c.name === 'execution_target')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'local'`);
-  }
-  if (!sessionColsAfter.some((c) => c.name === 'host_name')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN host_name TEXT NOT NULL DEFAULT 'Cloud VM'`);
-  }
-  if (!sessionColsAfter.some((c) => c.name === 'host_os')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN host_os TEXT NOT NULL DEFAULT 'cloud'`);
-  }
-  if (!sessionColsAfter.some((c) => c.name === 'peer_id')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN peer_id TEXT`);
-  }
-  # Safe migration: session lineage & branch context columns
-  if (!sessionColsAfter.some((c) => c.name === 'parent_session_id')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL`);
-  }
-  if (!sessionColsAfter.some((c) => c.name === 'branched_from_task_id')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN branched_from_task_id TEXT`);
-  }
-  if (!sessionColsAfter.some((c) => c.name === 'branched_at')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN branched_at TEXT`);
-  }
-  if (!sessionColsAfter.some((c) => c.name === 'branch_parent_title')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN branch_parent_title TEXT`);
-  }
-  if (!sessionColsAfter.some((c) => c.name === 'branch_context_json')) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN branch_context_json TEXT`);
+  const cols = new Set(
+    (db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  const additions: Array<[string, string]> = [
+    ['execution_target', `TEXT NOT NULL DEFAULT 'local'`],
+    ['host_name', `TEXT NOT NULL DEFAULT 'Cloud VM'`],
+    ['host_os', `TEXT NOT NULL DEFAULT 'cloud'`],
+    ['peer_id', `TEXT`],
+    ['parent_session_id', `TEXT REFERENCES sessions(id) ON DELETE SET NULL`],
+    ['branched_from_task_id', `TEXT`],
+    ['branched_at', `TEXT`],
+    ['branch_parent_title', `TEXT`],
+    ['branch_context_json', `TEXT`]
+  ];
+  for (const [col, def] of additions) {
+    if (!cols.has(col)) db.exec(`ALTER TABLE sessions ADD COLUMN ${col} ${def}`);
   }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id, created_at)`);
+}
 
-  # Safe migration for existing databases created before session_id existed
-  const cols = db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>;
-  db.exec('CREATE TABLE IF NOT EXISTS push_subscriptions (fingerprint TEXT PRIMARY KEY, subscription TEXT NOT NULL)');
-  if (!cols.some(c => c.name === 'notify_fp')) db.exec('ALTER TABLE tasks ADD COLUMN notify_fp TEXT');
-  if (!cols.some(c => c.name === 'live_search')) db.exec('ALTER TABLE tasks ADD COLUMN live_search INTEGER DEFAULT 0');
-  if (!cols.some((c) => c.name === 'attachments')) db.exec('ALTER TABLE tasks ADD COLUMN attachments TEXT');
-  if (!cols.some((c) => c.name === 'effort')) db.exec('ALTER TABLE tasks ADD COLUMN effort TEXT');
-  if (!cols.some((c) => c.name === 'session_id')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE`);
+func applyTaskAndSteeringMigrations(db: DatabaseSync): void {
+  const cols = new Set(
+    (db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  const taskAdditions: Array<[string, string]> = [
+    ['notify_fp', `TEXT`],
+    ['live_search', `INTEGER DEFAULT 0`],
+    ['attachments', `TEXT`],
+    ['effort', `TEXT`],
+    ['session_id', `TEXT REFERENCES sessions(id) ON DELETE CASCADE`],
+    ['client_request_id', `TEXT`],
+    ['execution_target', `TEXT NOT NULL DEFAULT 'local'`],
+    ['host_name', `TEXT NOT NULL DEFAULT 'Cloud VM'`],
+    ['host_os', `TEXT NOT NULL DEFAULT 'cloud'`],
+    ['peer_id', `TEXT`],
+    ['retry_count', `INTEGER NOT NULL DEFAULT 0`],
+    ['max_retries', `INTEGER NOT NULL DEFAULT 20`],
+    ['next_retry_at', `TEXT`],
+    ['last_error', `TEXT`],
+    ['injection_depth', `INTEGER NOT NULL DEFAULT 0`],
+    ['injection_source_session_id', `TEXT`],
+    ['owner_id', `TEXT`]
+  ];
+  for (const [col, def] of taskAdditions) {
+    if (!cols.has(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${def}`);
   }
-  if (!cols.some((c) => c.name === 'client_request_id')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN client_request_id TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'execution_target')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'local'`);
-  }
-  if (!cols.some((c) => c.name === 'host_name')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN host_name TEXT NOT NULL DEFAULT 'Cloud VM'`);
-  }
-  if (!cols.some((c) => c.name === 'host_os')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN host_os TEXT NOT NULL DEFAULT 'cloud'`);
-  }
-  if (!cols.some((c) => c.name === 'peer_id')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN peer_id TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'retry_count')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
-  }
-  if (!cols.some((c) => c.name === 'max_retries')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 20`);
-  }
-  if (!cols.some((c) => c.name === 'next_retry_at')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN next_retry_at TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'last_error')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN last_error TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'injection_depth')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN injection_depth INTEGER NOT NULL DEFAULT 0`);
-  }
-  if (!cols.some((c) => c.name === 'injection_source_session_id')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN injection_source_session_id TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'owner_id')) {
-    db.exec(`ALTER TABLE tasks ADD COLUMN owner_id TEXT`);
-  }
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)`);
-  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_req ON tasks(client_request_id) WHERE client_request_id IS NOT NULL`);
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_retry_due ON tasks(status, next_retry_at)`);
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_execution_target ON tasks(execution_target, status)`);
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_status_owner ON tasks(status, owner_id)`);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_req ON tasks(client_request_id) WHERE client_request_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_tasks_retry_due ON tasks(status, next_retry_at);
+    CREATE INDEX IF NOT EXISTS idx_tasks_execution_target ON tasks(execution_target, status);
+    CREATE INDEX IF NOT EXISTS idx_tasks_status_owner ON tasks(status, owner_id);
+  `);
 
-  const steerCols = db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>;
-  if (!steerCols.some((c) => c.name === 'client_request_id')) {
-    db.exec(`ALTER TABLE steering_messages ADD COLUMN client_request_id TEXT`);
-  }
-  if (!steerCols.some((c) => c.name === 'source_session_id')) {
-    db.exec(`ALTER TABLE steering_messages ADD COLUMN source_session_id TEXT`);
-  }
-  if (!steerCols.some((c) => c.name === 'source_task_id')) {
-    db.exec(`ALTER TABLE steering_messages ADD COLUMN source_task_id TEXT`);
-  }
-  if (!steerCols.some((c) => c.name === 'hop_depth')) {
-    db.exec(`ALTER TABLE steering_messages ADD COLUMN hop_depth INTEGER NOT NULL DEFAULT 0`);
+  const steerCols = new Set(
+    (db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  const steerAdditions: Array<[string, string]> = [
+    ['client_request_id', `TEXT`],
+    ['source_session_id', `TEXT`],
+    ['source_task_id', `TEXT`],
+    ['hop_depth', `INTEGER NOT NULL DEFAULT 0`]
+  ];
+  for (const [col, def] of steerAdditions) {
+    if (!steerCols.has(col)) db.exec(`ALTER TABLE steering_messages ADD COLUMN ${col} ${def}`);
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_steering_client_req ON steering_messages(task_id, client_request_id) WHERE client_request_id IS NOT NULL`);
+}
+
+export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_SQLITE_BUSY_TIMEOUT_MS): void {
+  applyDatabasePragmas(db, busyTimeoutMs);
+  ensureCoreTables(db);
+  ensureAuthAndSecurityTables(db);
+  ensureOpsAndObservabilityTables(db);
+  applySessionMigrations(db);
+  applyTaskAndSteeringMigrations(db);
 }
 
 export func verifyDatabaseSchema(db: DatabaseSync): { ok: boolean; missing: string[] } {
@@ -441,11 +500,20 @@ export func verifyDatabaseSchema(db: DatabaseSync): { ok: boolean; missing: stri
     for (const req of ['injection_depth', 'injection_source_session_id', 'owner_id']) {
       if (!tCols.has(req)) missing.push(`tasks.${req}`);
     }
-    const leaseTable = db
-      .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'worker_leases'`)
-      .get() as { ok?: number } | undefined;
-    if (!leaseTable?.ok) {
-      missing.push('table.worker_leases');
+    const requiredTables = [
+      'worker_leases',
+      'tool_executions',
+      'task_step_snapshots',
+      'project_tool_policies',
+      'tool_approvals',
+      'sse_event_log',
+      'search_fts'
+    ];
+    for (const tbl of requiredTables) {
+      const exists = db
+        .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`)
+        .get(tbl) as { ok?: number } | undefined;
+      if (!exists?.ok) missing.push(`table.${tbl}`);
     }
     const stCols = new Set(
       (db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>).map((c) => c.name)

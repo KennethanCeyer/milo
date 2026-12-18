@@ -2,15 +2,18 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { BottomSheet, SegmentedControl, StatusBadge } from 'wrapup';
 import type {
   DaemonApiClient,
+  ObservabilitySummaryResponse,
   UsageBreakdownItem,
   UsageRange,
   UsageSourceFilter,
   UsageSummaryResponse
 } from '../api/client';
+import { ObservabilityView } from './ObservabilityView';
 import { TapButton } from './TapButton';
 
 type UsageDimension = 'model' | 'project' | 'session';
 type UsageMetric = 'tokens' | 'cost';
+type UsageViewTab = 'usage' | 'observability';
 
 interface UsageSheetProps {
   open: boolean;
@@ -93,11 +96,14 @@ export func buildPieSlices(items: UsageBreakdownItem[], metric: UsageMetric): Pi
 }
 
 export func UsageSheet({ open, onClose, api }: UsageSheetProps) {
+  const [viewTab, setViewTab] = useState<UsageViewTab>('usage');
   const [range, setRange] = useState<UsageRange>('30d');
   const [source, setSource] = useState<UsageSourceFilter>('all');
   const [dimension, setDimension] = useState<UsageDimension>('model');
   const [metric, setMetric] = useState<UsageMetric>('tokens');
   const [summary, setSummary] = useState<UsageSummaryResponse | null>(null);
+  const [obsData, setObsData] = useState<ObservabilitySummaryResponse | null>(null);
+  const [obsError, setObsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
@@ -105,9 +111,19 @@ export func UsageSheet({ open, onClose, api }: UsageSheetProps) {
   const loadUsage = useCallback(async (nextRange: UsageRange, nextSource: UsageSourceFilter) => {
     setLoading(true);
     setError(null);
+    setObsError(null);
     try {
-      const res = await api.getUsage(nextRange, nextSource);
+      const [res, obs] = await Promise.all([
+        api.getUsage(nextRange, nextSource),
+        typeof api.getObservability === 'function'
+          ? api.getObservability({ range: nextRange }).catch((err) => {
+              setObsError(err instanceof Error ? err.message : 'Observability unavailable');
+              return null;
+            })
+          : Promise.resolve(null)
+      ]);
       setSummary(res);
+      if (obs) setObsData(obs);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load usage analytics');
     } finally {
@@ -166,6 +182,15 @@ export func UsageSheet({ open, onClose, api }: UsageSheetProps) {
       testId="usage-sheet"
     >
       <div className="usage-controls">
+        <SegmentedControl
+          ariaLabel="Analytics view mode"
+          value={viewTab}
+          onChange={(next) => setViewTab(next as UsageViewTab)}
+          options={[
+            { value: 'usage', label: 'Tokens & Cost' },
+            { value: 'observability', label: 'Observability' }
+          ]}
+        />
         <div className="usage-control-head">
           <SegmentedControl
             ariaLabel="Usage time range"
@@ -206,6 +231,10 @@ export func UsageSheet({ open, onClose, api }: UsageSheetProps) {
         </div>
       </div>
 
+      {viewTab === 'observability' ? (
+        <ObservabilityView data={obsData} loading={loading} error={obsError} />
+      ) : (
+        <>
       {error && (
         <div className="send-error" role="alert" data-testid="usage-error">
           <i className="ri-error-warning-line" aria-hidden="true" />
@@ -439,6 +468,8 @@ export func UsageSheet({ open, onClose, api }: UsageSheetProps) {
         <p className="agent-note usage-billing-note" data-testid="usage-billing-note">
           {summary.billingNote}
         </p>
+      )}
+        </>
       )}
     </BottomSheet>
   );

@@ -1,0 +1,117 @@
+import type { ObservabilitySummaryResponse } from '../api/client';
+
+func formatCompactNum(n: number): string {
+  if (!Number.isFinite(n) || n <= 0.0) return '0';
+  if (n >= 1_000_000.0) return `${(n / 1_000_000.0).toFixed(2)}M`;
+  if (n >= 1_000.0) return `${(n / 1_000.0).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+func formatCostUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0.0) return '$0.00';
+  if (usd < 0.01) return `${usd.toFixed(4)}`;
+  return `${usd.toFixed(2)}`;
+}
+
+interface ObservabilityViewProps {
+  data: ObservabilitySummaryResponse | null;
+  loading: boolean;
+  error: string | null;
+}
+
+export func ObservabilityView({ data, loading, error }: ObservabilityViewProps) {
+  if (error) {
+    return (
+      <div className="send-error" role="alert" data-testid="observability-error">
+        <i className="ri-error-warning-line" aria-hidden="true" />
+        <span>{error}</span>
+      </div>
+    );
+  }
+  if (loading && !data) {
+    return <div className="usage-empty">Loading execution observability...</div>;
+  }
+  if (!data) {
+    return <div className="usage-empty">No observability metrics recorded yet.</div>;
+  }
+
+  const { totals, tools, daily, taskTimeline } = data;
+  return (
+    <div className="observability-panel" data-testid="observability-panel">
+      <div className="usage-kpi-grid">
+        <div className="usage-kpi-card">
+          <span className="usage-kpi-label">Task Success</span>
+          <strong className="mono usage-kpi-value" data-testid="obs-task-success">{totals.taskSuccessRatePct}%</strong>
+          <span className="usage-kpi-sub">{totals.completedTasks} ok / {totals.failedTasks} failed</span>
+        </div>
+        <div className="usage-kpi-card">
+          <span className="usage-kpi-label">Tool Latency</span>
+          <strong className="mono usage-kpi-value" data-testid="obs-tool-latency">{totals.avgToolLatencyMs}ms</strong>
+          <span className="usage-kpi-sub">p95 {totals.p95ToolLatencyMs}ms · {totals.toolSuccessRatePct}% ok</span>
+        </div>
+      </div>
+
+      {tools.length > 0 && (
+        <section className="obs-section" aria-label="Tool latency and success breakdown">
+          <div className="obs-section-title">Tool Performance ({totals.toolCalls} calls)</div>
+          <div className="obs-list">
+            {tools.slice(0, 10).map((t) => (
+              <div key={t.toolName} className="obs-row">
+                <div className="obs-row-main">
+                  <strong className="mono">{t.toolName}</strong>
+                  <span className="obs-pill">{t.category}</span>
+                </div>
+                <div className="obs-row-stats mono">
+                  <span>{t.calls}×</span>
+                  <span>{t.successRatePct}%</span>
+                  <span>{t.avgLatencyMs}ms avg</span>
+                  <span>p95 {t.p95LatencyMs}ms</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {daily.length > 0 && (
+        <section className="obs-section" aria-label="Daily cost and token rollup">
+          <div className="obs-section-title">Daily Rollup</div>
+          <div className="obs-list">
+            {daily.slice(-7).reverse().map((d) => (
+              <div key={d.day} className="obs-row">
+                <strong className="mono">{d.day}</strong>
+                <div className="obs-row-stats mono">
+                  <span>{formatCompactNum(d.totalTokens)} tok</span>
+                  <span>{formatCostUsd(d.estimatedCostUsd)}</span>
+                  <span>{d.toolCalls} tools</span>
+                  <span>{d.avgToolLatencyMs}ms</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {taskTimeline.length > 0 && (
+        <section className="obs-section" aria-label="Per-task execution timeline">
+          <div className="obs-section-title">Recent Task Timeline</div>
+          <div className="obs-list">
+            {taskTimeline.slice(0, 10).map((t) => (
+              <div key={t.taskId} className="obs-row obs-task-row">
+                <div className="obs-row-main">
+                  <span className="obs-task-prompt">{t.promptPreview || t.sessionTitle}</span>
+                  <span className={`obs-pill status-${t.status}`}>{t.status}</span>
+                </div>
+                <div className="obs-row-stats mono">
+                  <span>{formatCompactNum(t.totalTokens)} tok</span>
+                  <span>{formatCostUsd(t.estimatedCostUsd)}</span>
+                  <span>{t.toolCalls} tools ({t.avgToolLatencyMs}ms)</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,563 @@
+export const MCP_TOOLS = [
+  {
+    name: 'agent_enqueue_task',
+    description: 'Submit a new task to the Milo daemon sequential queue through the single-writer QueueManager. Targets sessionId, or auto-resolves/creates a session from project/projectDirectory, or falls back to the active session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Instruction or task prompt for the agent' },
+        sessionId: { type: 'string', description: 'Optional session ID bound to a project directory' },
+        project: { type: 'string', description: 'Optional target project name (e.g. "up.num", "milo") when sessionId is omitted' },
+        projectDirectory: { type: 'string', description: 'Optional workspace-relative project directory (e.g. "repos/up.num") when sessionId is omitted' },
+        createSessionIfMissing: { type: 'boolean', description: 'Auto-create a session for the resolved project if none exists (default true)' },
+        sessionTitle: { type: 'string', description: 'Optional title when auto-creating a session' },
+        model: {
+          type: 'string',
+          description:
+            'Agent model identifier across any configured provider: Gemini (e.g. gemini-4-neon), Codex (codex or codex:<model>), Claude Code (claude or claude:<model>), OpenCode (opencode or opencode:<provider/model>), or Aider (aider:<model>)'
+        },
+        liveSearch: { type: 'boolean', description: 'Allow live web search for current public information' },
+        effort: { type: 'string', description: 'Reasoning level supported by the model, or auto' },
+        thinkingBudget: { type: 'number', description: 'Optional thinking token budget' },
+        clientRequestId: { type: 'string', description: 'Optional idempotency key to prevent duplicate tasks' },
+        executionTarget: { type: 'string', enum: ['local', 'federated'], description: 'Execution host target (local Cloud VM or federated remote node)' },
+        hostName: { type: 'string', description: 'Display name of the execution host (e.g. Mac Studio, Windows PC, Cloud VM)' },
+        hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Operating system of the execution host' },
+        peerId: { type: 'string', description: 'Federated peer identifier when delegated to an external node' }
+      },
+      required: ['prompt']
+    }
+  },
+  {
+    name: 'agent_list_queue',
+    description: 'List active, queued, and recent tasks in the Milo daemon queue with optional session, project, and status filters.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Optional session ID filter' },
+        project: { type: 'string', description: 'Optional project name or directory substring filter' },
+        status: { type: 'string', description: 'Optional status filter: active (running+queued), queued, running, completed, failed, cancelled, or all (default all)' },
+        limit: { type: 'number', description: 'Maximum tasks to return (default 50, max 200)' }
+      }
+    }
+  },
+  {
+    name: 'agent_get_task',
+    description: 'Get full task details including thought trace, tool calls, answer text, and steering history.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Task ID (e.g., tsk_...)' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
+    name: 'agent_reorder_queue',
+    description: 'Reorder pending queued tasks by specifying their IDs in desired execution order. Optionally pass sessionId to restrict reordering to that session without displacing other sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        orderedIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Ordered array of queued task IDs'
+        },
+        sessionId: {
+          type: 'string',
+          description: 'Optional session ID scope'
+        }
+      },
+      required: ['orderedIds']
+    }
+  },
+  {
+    name: 'agent_steer_task',
+    description: 'Send a live steering instruction to a running or queued task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Target task ID' },
+        message: { type: 'string', description: 'Steering instruction to inject' },
+        clientRequestId: { type: 'string', description: 'Optional idempotency key' }
+      },
+      required: ['taskId', 'message']
+    }
+  },
+  {
+    name: 'agent_cancel_task',
+    description: 'Delete a queued task or cancel a currently running task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Target task ID' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
+    name: 'workspace_list_files',
+    description: 'List files and folders inside the remote daemon workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside workspace (empty for root)' }
+      }
+    }
+  },
+  {
+    name: 'workspace_read_file',
+    description: 'Read a text/code file from the remote daemon workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative file path' }
+      },
+      required: ['path']
+    }
+  },
+  {
+    name: 'workspace_write_file',
+    description: 'Create or update a text/code file in the remote daemon workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative file path' },
+        content: { type: 'string', description: 'Full file content' }
+      },
+      required: ['path', 'content']
+    }
+  },
+  {
+    name: 'daemon_status',
+    description: 'Inspect daemon health, vault lock state, configured agent providers, concurrency, federation nodes, queue depth, and active tasks.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'federation_status',
+    description: 'Inspect connected federation nodes (Cloud VM, macOS, Windows, Linux peers) and active/queued delegated task counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'federation_register_peer',
+    description: 'Register or heartbeat an external federated node (Windows, macOS, or Linux) with its OS and status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peerId: { type: 'string', description: 'Unique federation peer identifier (e.g. mac-studio, win-workstation)' },
+        hostName: { type: 'string', description: 'Human-friendly node name (e.g. Mac Studio, Windows PC)' },
+        hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Peer operating system' },
+        status: { type: 'string', enum: ['online', 'idle', 'offline'], description: 'Node status (default online)' },
+        arch: { type: 'string', description: 'Optional CPU architecture (e.g. arm64, x86_64)' },
+        agents: { type: 'array', items: { type: 'string' }, description: 'Optional list of installed agents on the peer' }
+      },
+      required: ['peerId']
+    }
+  },
+  {
+    name: 'federation_call',
+    description: 'Send a synchronous inspection or control call to a live cross-OS federation peer (such as win-runner on Windows or mac-runner on macOS): ping, capabilities, system_status, screen_status, session_list, or self_update.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner, milo-runner)' },
+        action: { type: 'string', enum: ['ping', 'capabilities', 'system_status', 'screen_status', 'session_list', 'self_update'], description: 'Federation RPC action to invoke' },
+        timeoutSec: { type: 'number', description: 'Timeout in seconds (default 25, max 120)' }
+      },
+      required: ['peer', 'action']
+    }
+  },
+  {
+    name: 'federation_session',
+    description: 'Delegate an autonomous build, rendering, GUI, shader, or test session to a live cross-OS federation peer (win-runner for Windows GPU/Vulkan/D3D12/Win32/PowerShell/MSI tasks, mac-runner for macOS Aqua/Metal/DMG tasks). Waits until completion by default or returns sessionId immediately when wait=false.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        project: { type: 'string', description: 'Project directory name on the target peer workspace (e.g. bluemartini, upterm, milo)' },
+        prompt: { type: 'string', description: 'Detailed task instructions for the remote peer agent' },
+        agent: { type: 'string', enum: ['auto', 'agy', 'codex', 'claude', 'gemini', 'opencode', 'aider'], description: 'Remote CLI agent to use (default auto)' },
+        mode: { type: 'string', enum: ['auto', 'accept-edits', 'plan'], description: 'Execution permission mode on the peer (default auto)' },
+        timeoutSec: { type: 'number', description: 'Maximum session runtime in seconds (default 600, max 3600)' },
+        wait: { type: 'boolean', description: 'Wait for session completion before returning (default true; set false to return sessionId immediately and poll via federation_session_status)' }
+      },
+      required: ['peer', 'project', 'prompt']
+    }
+  },
+  {
+    name: 'federation_session_status',
+    description: 'Poll the live status, exit code, summary, and output tail of a delegated cross-OS federation session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        sessionId: { type: 'string', description: 'Federated session ID (e.g. fed_ses_...)' },
+        timeoutSec: { type: 'number', description: 'Status query timeout in seconds (default 25)' }
+      },
+      required: ['peer', 'sessionId']
+    }
+  },
+  {
+    name: 'federation_session_stop',
+    description: 'Stop a currently running delegated cross-OS federation session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        peer: { type: 'string', description: 'Target federation peer ID (e.g. win-runner, mac-runner)' },
+        sessionId: { type: 'string', description: 'Federated session ID to stop' },
+        timeoutSec: { type: 'number', description: 'Stop command timeout in seconds (default 25)' }
+      },
+      required: ['peer', 'sessionId']
+    }
+  },
+  {
+    name: 'agent_list_providers',
+    description: 'List all AI agent providers supported by Milo (Gemini, Codex, Claude Code, OpenCode, Aider) along with live installation and readiness status.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'steam_status',
+    description: 'Inspect SteamCMD cached login status, Tier 1/2 base-binary cache, GitHub Actions runner status, and live Steamworks app branches and depots.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        appId: { type: 'string', description: 'Steam AppID (defaults to MILO_STEAM_APP_ID / AGY_STEAM_APP_ID)' },
+        account: { type: 'string', description: 'Steam builder account name (defaults to MILO_STEAM_ACCOUNT / AGY_STEAM_ACCOUNT)' },
+        repo: { type: 'string', description: 'GitHub repository slug (defaults to MILO_STEAM_REPO / AGY_STEAM_REPO)' },
+        querySteamworks: { type: 'boolean', description: 'Run SteamCMD app_info_print to query live Steamworks branches and depots (default true)' }
+      }
+    }
+  },
+  {
+    name: 'steam_list_runs',
+    description: 'List recent GitHub Actions Steam Distribution workflow runs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'GitHub repository slug (defaults to MILO_STEAM_REPO / AGY_STEAM_REPO)' },
+        workflow: { type: 'string', description: 'Workflow filename (default steam-distribution.yml)' },
+        limit: { type: 'number', description: 'Maximum runs to return (default 10, max 30)' }
+      }
+    }
+  },
+  {
+    name: 'steam_trigger_deploy',
+    description: 'Trigger the GitHub Actions Steam Distribution workflow (dry-run preview by default; set deployToInternal=true to upload to the private internal branch).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'GitHub repository slug (defaults to MILO_STEAM_REPO / AGY_STEAM_REPO)' },
+        workflow: { type: 'string', description: 'Workflow filename (default steam-distribution.yml)' },
+        ref: { type: 'string', description: 'Git branch or tag to build (default main)' },
+        deployToInternal: { type: 'boolean', description: 'Upload and SetLive on Steam internal branch (default false)' },
+        forceNativeRebuild: { type: 'boolean', description: 'Force rebuilding Tier 1/2 Rust base binaries even when cached (default false)' }
+      }
+    }
+  },
+  {
+    name: 'host_actions_list',
+    description: 'List external host/operator actions stored in Milo SQLite host_actions table (pending by default).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', description: 'Filter by status: pending (default), done, dismissed, or all' },
+        project: { type: 'string', description: 'Optional project name filter' },
+        category: { type: 'string', description: 'Optional category filter' },
+        limit: { type: 'number', description: 'Maximum actions to return (default 100)' }
+      }
+    }
+  },
+  {
+    name: 'host_actions_record',
+    description: 'Create or upsert an external host/operator action in Milo SQLite host_actions table.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Short action title' },
+        reason: { type: 'string', description: 'Why external host intervention is needed' },
+        instructions: { type: 'string', description: 'Step-by-step operator instructions' },
+        command: { type: 'string', description: 'Optional copy-pasteable shell command' },
+        project: { type: 'string', description: 'Optional repository or project name' },
+        category: { type: 'string', description: 'Category tag (gcp-iam, cloudflare, deploy, workstation, hardware, security, ops)' },
+        priority: { type: 'string', description: 'Priority: low, normal, high, or critical' },
+        dedupeKey: { type: 'string', description: 'Stable slug to avoid duplicate entries' }
+      },
+      required: ['title', 'reason', 'instructions']
+    }
+  },
+  {
+    name: 'host_actions_update',
+    description: 'Update status (pending, done, dismissed) and optional resolution note for a host action.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Host action ID (hst_...)' },
+        status: { type: 'string', description: 'New status: pending, done, or dismissed' },
+        resolutionNote: { type: 'string', description: 'Optional resolution note' }
+      },
+      required: ['id', 'status']
+    }
+  },
+  {
+    name: 'job_watches_list',
+    description: 'List supervised long-running background job watches with live process telemetry (status, elapsedSec, silentSec, nextCheckAt, restartCount).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', description: 'Filter by status: active, open, paused, completed, failed, cancelled, or all (default all)' }
+      }
+    }
+  },
+  {
+    name: 'job_watch_check_now',
+    description: 'Immediately wake Milo to inspect a supervised long-running job watch and report progress.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        watchId: { type: 'string', description: 'Job watch ID (wat_...)' }
+      },
+      required: ['watchId']
+    }
+  },
+  {
+    name: 'job_watch_update',
+    description: 'Pause, resume, cancel, or adjust check interval for a supervised long-running job watch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        watchId: { type: 'string', description: 'Job watch ID (wat_...)' },
+        status: { type: 'string', description: 'Optional status: active, paused, completed, failed, or cancelled' },
+        checkIntervalSec: { type: 'number', description: 'Optional check interval in seconds (15..86400)' },
+        stopJob: { type: 'boolean', description: 'Optional: also terminate the underlying background job process' }
+      },
+      required: ['watchId']
+    }
+  },
+  {
+    name: 'workspace_add_repo',
+    description: 'Clone a Git repository (HTTPS, SSH, or owner/repo shorthand) into the Milo workspace and optionally register it as a Milo project automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Git repository URL or GitHub owner/repo shorthand' },
+        targetDir: { type: 'string', description: 'Optional workspace-relative target directory (defaults to repos/<repo-name>)' },
+        branch: { type: 'string', description: 'Optional git branch to checkout' },
+        depth: { type: 'number', description: 'Optional shallow clone depth (e.g. 1)' },
+        projectName: { type: 'string', description: 'Optional display name for the auto-created project' },
+        autoAddProject: { type: 'boolean', description: 'Automatically register the repository as a Milo project (default true)' },
+        pullIfExists: { type: 'boolean', description: 'If target git repo already exists, fetch and fast-forward pull (default true)' }
+      },
+      required: ['url']
+    }
+  },
+  {
+    name: 'project_list',
+    description: 'List all registered Milo projects and their workspace directories.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'project_add',
+    description: 'Register an existing (or newly created) workspace directory as a Milo project idempotently.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        directory: { type: 'string', description: 'Workspace-relative directory path (e.g. repos/milo)' },
+        name: { type: 'string', description: 'Optional display name (defaults to directory leaf name)' },
+        createIfMissing: { type: 'boolean', description: 'Create directory if it does not exist yet (default false)' }
+      },
+      required: ['directory']
+    }
+  },
+  {
+    name: 'project_auto_sync',
+    description: 'Scan a workspace directory (default repos/) for Git repositories and automatically register all unregistered ones as Milo projects.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scanDir: { type: 'string', description: 'Workspace-relative directory to scan (default repos)' },
+        maxDepth: { type: 'number', description: 'Directory scan depth from 1 to 4 (default 2)' },
+        includeNonGit: { type: 'boolean', description: 'Also register non-Git leaf directories at maxDepth (default false)' }
+      }
+    }
+  },
+  {
+    name: 'session_list',
+    description: 'List Milo sessions and projects with parent branch lineage, branch counts, and live running/queued task counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: 'Optional project name or directory substring filter' },
+        projectId: { type: 'string', description: 'Optional exact project ID filter' },
+        limit: { type: 'number', description: 'Maximum sessions to return (default 50, max 200)' }
+      }
+    }
+  },
+  {
+    name: 'agent_requeue_task',
+    description: 'Cancel a running task or delete a queued task and immediately re-enqueue it with optional updated model, effort, prompt, or sessionId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Original task ID (tsk_...)' },
+        prompt: { type: 'string', description: 'Optional replacement prompt (defaults to original task prompt)' },
+        sessionId: { type: 'string', description: 'Optional replacement sessionId (defaults to original task sessionId)' },
+        model: { type: 'string', description: 'Optional model override' },
+        effort: { type: 'string', description: 'Optional effort override (e.g. high)' },
+        thinkingBudget: { type: 'number', description: 'Optional thinking budget override' },
+        clientRequestId: { type: 'string', description: 'Optional idempotency key for the re-enqueued task' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
+    name: 'session_create',
+    description: 'Create a new Milo chat session bound to a project or as a top-level general session without a project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Optional project ID (omit for a top-level General session without a project)' },
+        projectName: { type: 'string', description: 'Optional registered project name to bind (e.g. "up.num", "milo")' },
+        projectDirectory: { type: 'string', description: 'Optional project directory to resolve or auto-register a project' },
+        createProjectIfMissing: { type: 'boolean', description: 'If true, create the project directory when auto-registering' },
+        title: { type: 'string', description: 'Optional session title' },
+        executionTarget: { type: 'string', enum: ['local', 'federated'], description: 'Optional execution host target' },
+        hostName: { type: 'string', description: 'Optional execution host name' },
+        hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Optional execution host OS' },
+        peerId: { type: 'string', description: 'Optional federated peer identifier' }
+      }
+    }
+  },
+  {
+    name: 'session_branch',
+    description: 'Branch (fork) an existing Milo session under the same project, inheriting its conversation context up to the branch point, and optionally enqueueing a new prompt immediately.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Parent session ID to branch from (ses_...)' },
+        title: { type: 'string', description: 'Optional title for the new branched session' },
+        fromTaskId: { type: 'string', description: 'Optional task ID inside the parent session to branch from (defaults to latest completed turn)' },
+        prompt: { type: 'string', description: 'Optional prompt to immediately execute/enqueue in the newly branched session' },
+        model: { type: 'string', description: 'Optional agent model identifier when prompt is provided' },
+        effort: { type: 'string', description: 'Optional thinking effort when prompt is provided' },
+        liveSearch: { type: 'boolean', description: 'Allow live web search when prompt is provided' },
+        thinkingBudget: { type: 'number', description: 'Optional thinking token budget when prompt is provided' }
+      },
+      required: ['sessionId']
+    }
+  },
+  {
+    name: 'session_inject_message',
+    description: 'Deliver a concise, anti-loop/anti-bloat guarded cross-session steering or handoff message into another Milo session without blocking.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetSessionId: { type: 'string', description: 'Target session ID (ses_...)' },
+        message: { type: 'string', description: 'Concise actionable message to inject into the target session' },
+        sourceSessionId: { type: 'string', description: 'Optional sender session ID for provenance and ping-pong loop protection' },
+        mode: { type: 'string', description: 'Delivery mode: auto (steer running/queued else enqueue), steer_only, or enqueue' }
+      },
+      required: ['targetSessionId', 'message']
+    }
+  },
+  {
+    name: 'search_sessions',
+    description: 'Full-text FTS5 search across sessions and messages (Korean and English) with optional project, status, and date filters.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query text' },
+        projectId: { type: 'string', description: 'Optional project ID filter' },
+        status: { type: 'string', description: 'Optional status filter (active, queued, running, completed, failed)' },
+        since: { type: 'string', description: 'Optional ISO start timestamp' },
+        until: { type: 'string', description: 'Optional ISO end timestamp' },
+        limit: { type: 'number', description: 'Max results (default 30)' }
+      },
+      required: ['query']
+    }
+  },
+  {
+    name: 'get_observability',
+    description: 'Get token usage, estimated cost, tool call latency (avg/p95), tool success rates, and daily/task timeline rollups.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        range: { type: 'string', description: 'Time window: 24h, 7d, 30d, or all' },
+        sessionId: { type: 'string', description: 'Optional session ID filter' },
+        projectId: { type: 'string', description: 'Optional project ID filter' }
+      }
+    }
+  },
+  {
+    name: 'get_session_diff',
+    description: 'Collect live Git changed files and unified diffs for a session workspace directory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target session ID' }
+      },
+      required: ['sessionId']
+    }
+  },
+  {
+    name: 'tool_policy_get',
+    description: 'Inspect project-level tool permission policies (read/write/shell/push and dangerous shell approval).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectKey: { type: 'string', description: 'Optional project ID or __global__' }
+      }
+    }
+  },
+  {
+    name: 'tool_policy_set',
+    description: 'Update project-level tool permission policies (allow, ask, or deny).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectKey: { type: 'string' },
+        readPolicy: { type: 'string', enum: ['allow', 'ask', 'deny'] },
+        writePolicy: { type: 'string', enum: ['allow', 'ask', 'deny'] },
+        shellPolicy: { type: 'string', enum: ['allow', 'ask', 'deny'] },
+        pushPolicy: { type: 'string', enum: ['allow', 'ask', 'deny'] },
+        requireDangerousShellApproval: { type: 'boolean' }
+      },
+      required: ['projectKey']
+    }
+  },
+  {
+    name: 'tool_approval_list',
+    description: 'List pending or resolved tool execution approval requests.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', description: 'pending, approved, denied, expired, or all' },
+        sessionId: { type: 'string' }
+      }
+    }
+  },
+  {
+    name: 'tool_approval_resolve',
+    description: 'Approve or deny a pending dangerous tool approval request.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        approvalId: { type: 'string' },
+        decision: { type: 'string', enum: ['approved', 'denied'] },
+        note: { type: 'string' }
+      },
+      required: ['approvalId', 'decision']
+    }
+  }
+];

@@ -71,7 +71,12 @@ export const MCP_READ_ONLY_TOOLS = new Set([
   'steam_status',
   'steam_list_runs',
   'steam_deploy_status',
-  'steam_deploy_list_runs'
+  'steam_deploy_list_runs',
+  'search_sessions',
+  'get_observability',
+  'get_session_diff',
+  'tool_policy_get',
+  'tool_approval_list'
 ]);
 
 export const STATIC_MIME: Record<string, string> = {

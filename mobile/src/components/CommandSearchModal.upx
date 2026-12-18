@@ -1,0 +1,198 @@
+import { useEffect, useRef, useState } from 'react';
+import { BottomSheet } from 'wrapup';
+import type { DaemonApiClient, ProjectRecord, SearchResultItem } from '../api/client';
+
+interface CommandSearchModalProps {
+  open: boolean;
+  onClose: () => void;
+  client: DaemonApiClient;
+  projects: ProjectRecord[];
+  onSelectSession: (sessionId: string) => void;
+}
+
+func rangeToSinceIso(range: string): string | undefined {
+  if (range === '24h') return new Date(Date.now() - 86_400_000.0).toISOString();
+  if (range === '7d') return new Date(Date.now() - 7.0 * 86_400_000.0).toISOString();
+  if (range === '30d') return new Date(Date.now() - 30.0 * 86_400_000.0).toISOString();
+  return undefined;
+}
+
+export func CommandSearchModal({
+  open,
+  onClose,
+  client,
+  projects,
+  onSelectSession
+}: CommandSearchModalProps) {
+  const [query, setQuery] = useState('');
+  const [projectId, setProjectId] = useState('');
+  const [status, setStatus] = useState('all');
+  const [dateRange, setDateRange] = useState('all');
+  const [results, setResults] = useState<SearchResultItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setSelectedIdx(0);
+    const id = window.setTimeout(() => inputRef.current?.focus(), 40);
+    return () => window.clearTimeout(id);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const clean = query.trim();
+    if (!clean) {
+      setResults([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    const timer = window.setTimeout(() => {
+      void client
+        .searchSessions({
+          query: clean,
+          projectId: projectId || undefined,
+          status: status === 'all' ? undefined : status,
+          since: rangeToSinceIso(dateRange),
+          limit: 30
+        })
+        .then((res) => {
+          if (cancelled) return;
+          setResults(res.results ?? []);
+          setSelectedIdx(0);
+          setError(null);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setError(err instanceof Error ? err.message : 'Search failed');
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, query, projectId, status, dateRange, client]);
+
+  const pick = (item: SearchResultItem) => {
+    if (!item.sessionId) return;
+    onSelectSession(item.sessionId);
+    onClose();
+  };
+
+  return (
+    <BottomSheet open={open} onClose={onClose} title="Search Sessions & Messages" testId="command-search-modal">
+      <div className="search-palette">
+        <div className="search-palette-input-row">
+          <i className="ri-search-line" aria-hidden="true" />
+          <input
+            ref={inputRef}
+            type="search"
+            className="search-palette-input"
+            data-testid="command-search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown' && results.length > 0) {
+                e.preventDefault();
+                setSelectedIdx((i) => Math.min(results.length - 1, i + 1));
+              } else if (e.key === 'ArrowUp' && results.length > 0) {
+                e.preventDefault();
+                setSelectedIdx((i) => Math.max(0, i - 1));
+              } else if (e.key === 'Enter' && results[selectedIdx]) {
+                e.preventDefault();
+                pick(results[selectedIdx]);
+              }
+            }}
+            placeholder="Search prompts, answers, sessions (Korean & English)..."
+            aria-label="Full-text search across sessions and messages"
+          />
+          <kbd className="search-kbd">ESC</kbd>
+        </div>
+
+        <div className="search-palette-filters">
+          <select
+            className="search-filter-select"
+            aria-label="Filter by project"
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+          >
+            <option value="">All projects</option>
+            <option value="__general__">General</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+
+          <select
+            className="search-filter-select"
+            aria-label="Filter by status"
+            value={status}
+            onChange={(e) => setStatus(e.target.value)}
+          >
+            <option value="all">All statuses</option>
+            <option value="completed">Completed</option>
+            <option value="running">Running</option>
+            <option value="queued">Queued</option>
+            <option value="failed">Failed</option>
+          </select>
+
+          <select
+            className="search-filter-select"
+            aria-label="Filter by date"
+            value={dateRange}
+            onChange={(e) => setDateRange(e.target.value)}
+          >
+            <option value="all">Any time</option>
+            <option value="24h">Last 24h</option>
+            <option value="7d">Last 7d</option>
+            <option value="30d">Last 30d</option>
+          </select>
+        </div>
+
+        {error && <div className="search-palette-empty">{error}</div>}
+        {!error && loading && <div className="search-palette-empty">Searching FTS5 index...</div>}
+        {!error && !loading && !query.trim() && (
+          <div className="search-palette-empty">Type a keyword to search across all sessions, prompts, and assistant replies.</div>
+        )}
+        {!error && !loading && query.trim() && results.length === 0 && (
+          <div className="search-palette-empty">No matching sessions or messages found.</div>
+        )}
+
+        {results.length > 0 && (
+          <div className="search-palette-results" role="listbox" data-testid="command-search-results">
+            {results.map((item, idx) => (
+              <button
+                key={`${item.entityType}-${item.entityId}`}
+                type="button"
+                role="option"
+                aria-selected={idx === selectedIdx}
+                className={`search-result-row ${idx === selectedIdx ? 'active' : ''}`}
+                onClick={() => pick(item)}
+              >
+                <div className="search-result-head">
+                  <span className="search-result-title">
+                    <i className={item.entityType === 'session' ? 'ri-chat-3-line' : 'ri-terminal-box-line'} aria-hidden="true" />
+                    {item.sessionTitle || item.title}
+                  </span>
+                  <span className="search-result-meta">
+                    <span className="search-meta-pill">{item.projectName}</span>
+                    <span className="search-meta-pill">{item.status}</span>
+                  </span>
+                </div>
+                <div className="search-result-snippet">{item.snippet}</div>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </BottomSheet>
+  );
+}

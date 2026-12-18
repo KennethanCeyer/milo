@@ -1,0 +1,181 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { WorkspaceManager } from '../files/workspace.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface LiveDiffFileItem {
+  path: string;
+  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+  staged: boolean;
+  additions: number;
+  deletions: number;
+  unifiedDiff: string;
+  truncated: boolean;
+}
+
+export interface LiveWorkspaceDiffResult {
+  directory: string;
+  isGitRepo: boolean;
+  branch: string | null;
+  totalFiles: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  files: LiveDiffFileItem[];
+  generatedAt: string;
+}
+
+const MAX_DIFF_BYTES_PER_FILE = 48_000;
+const MAX_FILES_DEFAULT = 40;
+
+async func execGitSafe(cwd: string, args: string[], timeoutMs = 8000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const res = await execFileAsync('git', args, {
+      cwd,
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+      encoding: 'utf8'
+    });
+    return { ok: true, stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string };
+    return { ok: false, stdout: String(e.stdout ?? ''), stderr: String(e.stderr ?? '') };
+  }
+}
+
+func countDiffLines(diffText: string): { additions: number; deletions: number } {
+  let additions = 0.0;
+  let deletions = 0.0;
+  for (const line of diffText.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) continue;
+    if (line.startsWith('+')) {
+      additions += 1.0;
+    } else if (line.startsWith('-')) {
+      deletions += 1.0;
+    }
+  }
+  return { additions, deletions };
+}
+
+func mapPorcelainStatus(xy: string): { status: LiveDiffFileItem['status']; staged: boolean } {
+  if (xy === '??') return { status: 'untracked', staged: false };
+  const x = xy[0] ?? ' ';
+  const y = xy[1] ?? ' ';
+  const staged = x !== ' ' && x !== '?';
+  const code = x !== ' ' ? x : y;
+  if (code === 'A') return { status: 'added', staged };
+  if (code === 'D') return { status: 'deleted', staged };
+  if (code === 'R') return { status: 'renamed', staged };
+  return { status: 'modified', staged };
+}
+
+func buildUntrackedDiff(absFile: string, relFile: string): { diff: string; additions: number; truncated: boolean } {
+  try {
+    const stat = fs.statSync(absFile);
+    if (!stat.isFile()) return { diff: `Binary or directory: ${relFile}`, additions: 0.0, truncated: false };
+    const buf = fs.readFileSync(absFile);
+    if (buf.includes(0)) {
+      return { diff: `--- /dev/null\n+++ b/${relFile}\nBinary file (${stat.size} bytes)`, additions: 0.0, truncated: false };
+    }
+    const raw = buf.toString('utf8');
+    const truncated = raw.length > MAX_DIFF_BYTES_PER_FILE;
+    const body = truncated ? raw.slice(0, MAX_DIFF_BYTES_PER_FILE) : raw;
+    const lines = body.split('\n');
+    const prefixed = lines.map((l) => `+${l}`).join('\n');
+    const diff = `--- /dev/null\n+++ b/${relFile}\n@@ -0,0 +1,${lines.length} @@\n${prefixed}${truncated ? '\n... (diff truncated)' : ''}`;
+    return { diff, additions: Number(lines.length), truncated };
+  } catch {
+    return { diff: '', additions: 0.0, truncated: false };
+  }
+}
+
+export async func collectWorkspaceDiff(
+  workspace: WorkspaceManager,
+  projectDirectory?: string | null,
+  maxFiles = MAX_FILES_DEFAULT
+): Promise<LiveWorkspaceDiffResult> {
+  const cleanDir = (projectDirectory ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const targetDir = cleanDir ? workspace.resolveSafe(cleanDir) : workspace.rootDir;
+  const now = new Date().toISOString();
+
+  if (!fs.existsSync(targetDir)) {
+    return { directory: cleanDir, isGitRepo: false, branch: null, totalFiles: 0.0, totalAdditions: 0.0, totalDeletions: 0.0, files: [], generatedAt: now };
+  }
+
+  const topCheck = await execGitSafe(targetDir, ['rev-parse', '--is-inside-work-tree']);
+  if (!topCheck.ok || topCheck.stdout.trim() !== 'true') {
+    return { directory: cleanDir, isGitRepo: false, branch: null, totalFiles: 0.0, totalAdditions: 0.0, totalDeletions: 0.0, files: [], generatedAt: now };
+  }
+
+  const branchRes = await execGitSafe(targetDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : null;
+  const statusRes = await execGitSafe(targetDir, ['status', '--porcelain=v1', '-uall']);
+  const statusLines = statusRes.stdout.split('\n').filter((l) => l.length >= 4);
+
+  const safeMax = Math.max(1, Math.min(100, Math.trunc(maxFiles)));
+  const files: LiveDiffFileItem[] = [];
+  let totalAdditions = 0.0;
+  let totalDeletions = 0.0;
+
+  for (const line of statusLines.slice(0, safeMax)) {
+    const xy = line.slice(0, 2);
+    let filePath = line.slice(3).trim();
+    if (filePath.includes(' -> ')) {
+      filePath = filePath.split(' -> ').pop()!.trim();
+    }
+    if (filePath.startsWith('"') && filePath.endsWith('"')) {
+      filePath = filePath.slice(1, -1);
+    }
+    const { status, staged } = mapPorcelainStatus(xy);
+    let unifiedDiff = '';
+    let additions = 0.0;
+    let deletions = 0.0;
+    let truncated = false;
+
+    if (status === 'untracked') {
+      const built = buildUntrackedDiff(path.join(targetDir, filePath), filePath);
+      unifiedDiff = built.diff;
+      additions = built.additions;
+      truncated = built.truncated;
+    } else {
+      const diffRes = await execGitSafe(targetDir, ['diff', 'HEAD', '--', filePath]);
+      const rawDiff = diffRes.ok && diffRes.stdout.trim()
+        ? diffRes.stdout
+        : (await execGitSafe(targetDir, ['diff', '--cached', '--', filePath])).stdout;
+      if (rawDiff.length > MAX_DIFF_BYTES_PER_FILE) {
+        unifiedDiff = `${rawDiff.slice(0, MAX_DIFF_BYTES_PER_FILE)}\n... (diff truncated)`;
+        truncated = true;
+      } else {
+        unifiedDiff = rawDiff;
+      }
+      const counts = countDiffLines(unifiedDiff);
+      additions = counts.additions;
+      deletions = counts.deletions;
+    }
+
+    totalAdditions += additions;
+    totalDeletions += deletions;
+    files.push({
+      path: cleanDir ? `${cleanDir}/${filePath}` : filePath,
+      status,
+      staged,
+      additions,
+      deletions,
+      unifiedDiff,
+      truncated
+    });
+  }
+
+  return {
+    directory: cleanDir,
+    isGitRepo: true,
+    branch,
+    totalFiles: Number(statusLines.length),
+    totalAdditions,
+    totalDeletions,
+    files,
+    generatedAt: now
+  };
+}

@@ -1,0 +1,298 @@
+import { useCallback, useRef, useState } from 'react';
+import {
+  isRetryableClientError,
+  type DaemonApiClient,
+  type SessionRecord,
+  type TaskRecord,
+  type ToolApprovalRecord
+} from '../api/client';
+import { encodeFiles, maxBytes } from '../components/Attachments';
+import { loadDrafts, saveDrafts } from '../utils/drafts';
+import { formatErrorMessage } from '../utils/formatError';
+import { pulse } from '../utils/haptics';
+import { createClientRequestId, type OutboxItem } from '../utils/outbox';
+import type { AppRoute } from '../utils/router';
+import { STATUS_RANK } from './useDaemonSync';
+
+interface UseComposerActionsOptions {
+  api: DaemonApiClient;
+  activeSession: SessionRecord | null;
+  activeSessionId: string | null;
+  activeTask: TaskRecord | null;
+  model: string;
+  effort?: string;
+  liveSearch: boolean;
+  modelUnavailable: boolean;
+  routeStateRef: { current: { route: AppRoute } };
+  followLatestRef: { current: boolean };
+  queueRevision: { current: number };
+  inputRef: { current: HTMLTextAreaElement | null };
+  setSessions: React.Dispatch<React.SetStateAction<SessionRecord[]>>;
+  setTasks: React.Dispatch<React.SetStateAction<TaskRecord[]>>;
+  setPendingApprovals: React.Dispatch<React.SetStateAction<ToolApprovalRecord[]>>;
+  updateOutbox: (updater: (prev: OutboxItem[]) => OutboxItem[]) => void;
+  reuse: (task: TaskRecord) => void;
+  navigate: (route: AppRoute) => void;
+  jumpToLatest: () => void;
+  refreshAll: () => Promise<void>;
+  showToast: (msg: string) => void;
+}
+
+export func useComposerActions({
+  api,
+  activeSession,
+  activeSessionId,
+  activeTask,
+  model,
+  effort,
+  liveSearch,
+  modelUnavailable,
+  routeStateRef,
+  followLatestRef,
+  queueRevision,
+  inputRef,
+  setSessions,
+  setTasks,
+  setPendingApprovals,
+  updateOutbox,
+  reuse,
+  navigate,
+  jumpToLatest,
+  refreshAll,
+  showToast
+}: UseComposerActionsOptions) {
+  const sendingRef = useRef(false);
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => loadDrafts());
+  const [fileDrafts, setFileDrafts] = useState<Record<string, File[]>>({});
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [steerTarget, setSteerTarget] = useState<string | null>(null);
+  const [effortTrayOpen, setEffortTrayOpen] = useState(false);
+  const [sendError, setSendError] = useState<{ session: string; message: string } | null>(null);
+
+  const composerText = activeSessionId ? drafts[activeSessionId] ?? '' : '';
+  const files = activeSessionId ? fileDrafts[activeSessionId] ?? [] : [];
+  const steerMode = activeTask?.id === steerTarget;
+
+  const setComposerText = useCallback((text: string) => {
+    const sid = routeStateRef.current.route.sessionId;
+    if (!sid) return;
+    setDrafts((prev) => {
+      const next = { ...prev };
+      if (text) {
+        next[sid] = text;
+      } else {
+        delete next[sid];
+      }
+      saveDrafts(next);
+      return next;
+    });
+  }, [routeStateRef]);
+
+  const updateFiles = useCallback((next: File[]) => {
+    const sid = routeStateRef.current.route.sessionId;
+    if (!sid) return;
+    if (next.length > 6 || next.some((f) => !f.size) || next.reduce((n, f) => n + f.size, 0.0) > float(maxBytes)) {
+      setSendError({ session: sid, message: 'Choose up to 6 non-empty files, 10 MB total.' });
+      return;
+    }
+    setSendError(null);
+    setFileDrafts((prev) => ({ ...prev, [sid]: next }));
+  }, [routeStateRef]);
+
+  const upsertTaskOptimistic = useCallback((nextTask: TaskRecord) => {
+    queueRevision.current++;
+    setTasks((prev) => {
+      const existing = prev.find((t) => t.id === nextTask.id);
+      if (existing && STATUS_RANK[existing.status] > STATUS_RANK[nextTask.status]) return prev;
+      return [nextTask, ...prev.filter((t) => t.id !== nextTask.id)];
+    });
+  }, [queueRevision, setTasks]);
+
+  const handleSubmitComposer = async (forceSteer = false) => {
+    const useSteer = Boolean((forceSteer || steerMode) && activeTask);
+    if (useSteer && files.length > 0) {
+      if (activeSession) {
+        setSendError({ session: activeSession.id, message: 'Steering supports text only. Remove attachments or press Alt+Enter to branch with attachments.' });
+      }
+      return;
+    }
+    const text = composerText.trim() || (!useSteer && files.length ? 'Please review the attached files.' : '');
+    if (!text || !activeSession || sendingRef.current || (!useSteer && modelUnavailable)) return;
+    sendingRef.current = true;
+    setSending(true);
+    setSendError(null);
+    const clientRequestId = createClientRequestId();
+    const hasFiles = files.length > 0;
+    try {
+      if (useSteer && activeTask) {
+        await api.steerTask(activeTask.id, text, clientRequestId);
+        showToast('Steering sent');
+        setSteerTarget(null);
+      } else {
+        const res = await api.enqueueTask(
+          text, model, undefined, activeSession.id, effort,
+          hasFiles ? await encodeFiles(files) : undefined, liveSearch, clientRequestId
+        );
+        if (hasFiles) updateFiles([]);
+        upsertTaskOptimistic(res.task);
+        setEffortTrayOpen(false);
+      }
+      setComposerText('');
+      if (!activeTask || useSteer) jumpToLatest();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Request failed';
+      if (!hasFiles && isRetryableClientError(err)) {
+        updateOutbox((prev) => [...prev, {
+          id: clientRequestId, kind: useSteer && activeTask ? 'steer' : 'enqueue',
+          sessionId: activeSession.id, taskId: useSteer && activeTask ? activeTask.id : undefined,
+          prompt: text, model, effort, liveSearch, createdAt: new Date().toISOString(), attempts: 1, lastError: reason
+        }]);
+        setComposerText('');
+        if (steerMode) setSteerTarget(null);
+        setEffortTrayOpen(false);
+        showToast('Offline · Queued locally, will sync automatically');
+      } else {
+        setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
+      }
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleBranchComposer = async (fromTaskId?: string, fromStepIndex?: number) => {
+    if (!activeSession || sendingRef.current) return;
+    const rawText = fromTaskId ? '' : composerText.trim();
+    const hasFiles = !fromTaskId && files.length > 0;
+    const prompt = rawText || (hasFiles ? 'Please review the attached files.' : '');
+    if (prompt && modelUnavailable) return;
+
+    const sourceSessionId = activeSession.id;
+    sendingRef.current = true;
+    setSending(true);
+    setSendError(null);
+    try {
+      const encodedFiles = hasFiles ? await encodeFiles(files) : undefined;
+      const res = await api.branchSession(sourceSessionId, {
+        ...(fromTaskId ? { fromTaskId } : {}),
+        ...(fromStepIndex !== undefined ? { fromStepIndex } : {}),
+        ...(prompt ? { prompt, model, effort, liveSearch, attachments: encodedFiles } : {})
+      });
+      setSessions((prev) => {
+        const updatedParent = prev.map((s) => (s.id === sourceSessionId ? { ...s, branchCount: (s.branchCount ?? 0) + 1 } : s));
+        return [res.session, ...updatedParent.filter((s) => s.id !== res.session.id)];
+      });
+      if (res.task) upsertTaskOptimistic(res.task);
+      if (hasFiles) updateFiles([]);
+      if (!fromTaskId) setComposerText('');
+      setSteerTarget(null);
+      setEffortTrayOpen(false);
+      followLatestRef.current = true;
+      navigate({ tab: 'sessions', sessionId: res.session.id, filePath: null });
+      pulse('step');
+      showToast(fromStepIndex !== undefined ? `Forked from step ${fromStepIndex}` : (res.task ? 'Branched session started' : 'Branched session created'));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Branch failed';
+      setSendError({ session: sourceSessionId, message: formatErrorMessage(reason).summary });
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleForkFromTask = useCallback((task: TaskRecord, stepIndex?: number) => {
+    void handleBranchComposer(task.id, stepIndex);
+  }, [activeSession, api]);
+
+  const handleReplayTask = useCallback(async (task: TaskRecord) => {
+    if (!activeSession || sendingRef.current) return;
+    sendingRef.current = true;
+    setSending(true);
+    setSendError(null);
+    try {
+      const res = typeof api.replayTask === 'function'
+        ? await api.replayTask(task.id)
+        : await api.enqueueTask(task.prompt, task.model, task.thinkingBudget, task.sessionId ?? activeSession.id, task.effort, undefined, task.liveSearch);
+      upsertTaskOptimistic(res.task);
+      showToast('Replaying task with diagnostics');
+      jumpToLatest();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Replay failed';
+      setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  }, [activeSession, api, upsertTaskOptimistic, showToast, jumpToLatest]);
+
+  const retryTask = useCallback(async (task: TaskRecord) => {
+    if (!activeSession || sendingRef.current) return;
+    sendingRef.current = true;
+    setSending(true);
+    setSendError(null);
+    try {
+      const res = await api.enqueueTask(task.prompt, task.model, task.thinkingBudget, task.sessionId ?? activeSession.id, task.effort, undefined, task.liveSearch);
+      upsertTaskOptimistic(res.task);
+      showToast('Retrying request');
+      jumpToLatest();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Retry failed';
+      setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  }, [activeSession, api, upsertTaskOptimistic, showToast, jumpToLatest]);
+
+  const handleRetryNow = useCallback(async (taskId: string) => {
+    try {
+      await api.retryTaskNow(taskId);
+      showToast('Retrying immediately');
+      void refreshAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not trigger immediate retry');
+    }
+  }, [api, showToast, refreshAll]);
+
+  const stopTask = async (id: string) => {
+    setStopping(true);
+    try {
+      await api.deleteOrCancelTask(id, true);
+      void refreshAll();
+    } catch {
+      showToast('Could not stop the task. Check the queue.');
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const reusePrompt = useCallback((task: TaskRecord) => {
+    if (task.attachments?.length) showToast('Only the prompt is copied. Reattach any files.');
+    if (composerText && composerText !== task.prompt) { showToast('Clear your draft before reusing a request'); return; }
+    setSteerTarget(null);
+    reuse(task);
+    setSendError(null);
+    setEffortTrayOpen(false);
+    setComposerText(task.prompt);
+    inputRef.current?.focus();
+  }, [composerText, showToast, reuse, setComposerText, inputRef]);
+
+  const handleResolveApproval = useCallback(async (approvalId: string, decision: 'approved' | 'denied', note?: string) => {
+    try {
+      await api.resolveToolApproval(approvalId, decision, note);
+      setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+      showToast(decision === 'approved' ? 'Tool execution approved' : 'Tool execution denied');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to resolve approval');
+    }
+  }, [api, setPendingApprovals, showToast]);
+
+  return {
+    composerText, setComposerText, files, updateFiles, sending, stopping,
+    steerTarget, setSteerTarget, steerMode, effortTrayOpen, setEffortTrayOpen,
+    sendError, setSendError, handleSubmitComposer, handleBranchComposer,
+    handleForkFromTask, handleReplayTask, retryTask, handleRetryNow, stopTask,
+    reusePrompt, handleResolveApproval
+  };
+}

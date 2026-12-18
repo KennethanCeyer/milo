@@ -1,0 +1,409 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  asTaskStatus,
+  normalizeToolCategory,
+  type ObservabilityDailyBucket,
+  type ObservabilitySummaryResponse,
+  type ObservabilityTaskTimelineItem,
+  type ObservabilityToolStats,
+  type RecordTokenUsageInput,
+  type RecordToolExecutionInput,
+  type TokenUsageRecord,
+  type ToolCategory,
+  type ToolExecutionRecord
+} from './types.js';
+
+func round1(n: number): number {
+  if (!Number.isFinite(n)) return 0.0;
+  return Number(n.toFixed(1));
+}
+
+func percentile(sorted: number[], pct: number): number {
+  const count = Number(sorted.length);
+  if (count <= 0.0) return 0.0;
+  const rank = Number(Math.ceil((pct / 100.0) * count));
+  const idx = Math.min(count - 1.0, Math.max(0.0, rank - 1.0));
+  return Number(Math.round(sorted[Math.trunc(idx)]));
+}
+
+export class MetricsRepo {
+  private db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  private resolveExistingId(table: 'tasks' | 'sessions' | 'projects', id?: string | null): string | null {
+    const clean = (id ?? '').trim();
+    if (!clean) return null;
+    const row = this.db.prepare(`SELECT id FROM ${table} WHERE id = ?`).get(clean) as { id?: string } | undefined;
+    return row?.id ? String(row.id) : null;
+  }
+
+  recordTokenUsage(input: RecordTokenUsageInput): TokenUsageRecord {
+    const now = input.createdAt ?? new Date().toISOString();
+    const taskId = this.resolveExistingId('tasks', input.taskId);
+    const sessionId = this.resolveExistingId('sessions', input.sessionId);
+    const projectId = this.resolveExistingId('projects', input.projectId);
+    const projectName = (input.projectName ?? '').trim() || 'General';
+    const sessionTitle = (input.sessionTitle ?? '').trim() || 'General';
+    const authSource = input.authSource === 'oauth' ? 'oauth' : 'api_key';
+    const inputTokens = Math.max(0.0, Math.trunc(input.inputTokens));
+    const outputTokens = Math.max(0.0, Math.trunc(input.outputTokens));
+    const thoughtTokens = Math.max(0.0, Math.trunc(input.thoughtTokens ?? 0.0));
+    const cachedTokens = Math.max(0.0, Math.trunc(input.cachedTokens ?? 0.0));
+    const totalTokens = Math.max(inputTokens + outputTokens + thoughtTokens, Math.trunc(input.totalTokens));
+    const estimatedCostUsd = Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0.0 ? input.estimatedCostUsd : 0.0;
+    const provider = input.provider.trim() || 'gemini';
+    const model = input.model.trim() || 'unknown';
+
+    const info = this.db
+      .prepare(`
+        INSERT INTO token_usage (
+          task_id, session_id, project_id, project_name, session_title,
+          provider, auth_source, model,
+          input_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
+          estimated_cost_usd, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        taskId, sessionId, projectId, projectName, sessionTitle, provider, authSource, model,
+        inputTokens, outputTokens, thoughtTokens, cachedTokens, totalTokens, estimatedCostUsd, now
+      );
+
+    return {
+      id: Number(info.lastInsertRowid),
+      taskId, sessionId, projectId, projectName, sessionTitle, provider, authSource, model,
+      inputTokens, outputTokens, thoughtTokens, cachedTokens, totalTokens, estimatedCostUsd, createdAt: now
+    };
+  }
+
+  listTokenUsage(opts?: { sinceIso?: string; authSource?: 'api_key' | 'oauth'; limit?: number }): TokenUsageRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.sinceIso) {
+      clauses.push(`u.created_at >= ?`);
+      params.push(opts.sinceIso);
+    }
+    if (opts?.authSource) {
+      clauses.push(`u.auth_source = ?`);
+      params.push(opts.authSource);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
+      ? Math.max(1.0, Math.min(10_000.0, Math.trunc(opts.limit)))
+      : 5000.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT
+          u.*,
+          COALESCE(p.name, u.project_name, 'General') AS resolved_project_name,
+          COALESCE(s.title, u.session_title, 'General') AS resolved_session_title
+        FROM token_usage u
+        LEFT JOIN projects p ON p.id = u.project_id
+        LEFT JOIN sessions s ON s.id = u.session_id
+        ${where}
+        ORDER BY u.created_at DESC, u.id DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      id: Number(r.id),
+      taskId: r.task_id ? String(r.task_id) : null,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      projectId: r.project_id ? String(r.project_id) : null,
+      projectName: String(r.resolved_project_name ?? r.project_name ?? 'General'),
+      sessionTitle: String(r.resolved_session_title ?? r.session_title ?? 'General'),
+      provider: String(r.provider ?? 'gemini'),
+      authSource: String(r.auth_source ?? 'api_key') === 'oauth' ? 'oauth' : 'api_key',
+      model: String(r.model ?? 'unknown'),
+      inputTokens: Number(r.input_tokens ?? 0),
+      outputTokens: Number(r.output_tokens ?? 0),
+      thoughtTokens: Number(r.thought_tokens ?? 0),
+      cachedTokens: Number(r.cached_tokens ?? 0),
+      totalTokens: Number(r.total_tokens ?? 0),
+      estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
+      createdAt: String(r.created_at)
+    }));
+  }
+
+  recordToolExecution(input: RecordToolExecutionInput): ToolExecutionRecord {
+    const now = input.createdAt ?? new Date().toISOString();
+    const taskId = this.resolveExistingId('tasks', input.taskId);
+    const sessionId = this.resolveExistingId('sessions', input.sessionId);
+    const projectId = this.resolveExistingId('projects', input.projectId);
+    const durationMs = Math.max(0.0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0.0));
+    const errorSummary = input.errorSummary && input.errorSummary.trim() ? input.errorSummary.trim().slice(0, 300) : null;
+
+    const info = this.db
+      .prepare(`
+        INSERT INTO tool_executions (
+          task_id, session_id, project_id, tool_name, category, status, duration_ms, error_summary, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(taskId, sessionId, projectId, input.toolName, input.category, input.status, durationMs, errorSummary, now);
+
+    return {
+      id: Number(info.lastInsertRowid),
+      taskId,
+      sessionId,
+      projectId,
+      toolName: input.toolName,
+      category: input.category,
+      status: input.status,
+      durationMs,
+      errorSummary,
+      createdAt: now
+    };
+  }
+
+  listToolExecutions(opts?: { sinceIso?: string; taskId?: string; sessionId?: string; limit?: number }): ToolExecutionRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.sinceIso) {
+      clauses.push(`created_at >= ?`);
+      params.push(opts.sinceIso);
+    }
+    if (opts?.taskId) {
+      clauses.push(`task_id = ?`);
+      params.push(opts.taskId);
+    }
+    if (opts?.sessionId) {
+      clauses.push(`session_id = ?`);
+      params.push(opts.sessionId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
+      ? Math.max(1.0, Math.min(10_000.0, Math.trunc(opts.limit)))
+      : 2000.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`SELECT * FROM tool_executions ${where} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      id: Number(r.id),
+      taskId: r.task_id ? String(r.task_id) : null,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      projectId: r.project_id ? String(r.project_id) : null,
+      toolName: String(r.tool_name),
+      category: normalizeToolCategory(r.category),
+      status: String(r.status) === 'denied' ? 'denied' : String(r.status) === 'error' ? 'error' : 'ok',
+      durationMs: Number(r.duration_ms ?? 0),
+      errorSummary: r.error_summary ? String(r.error_summary) : null,
+      createdAt: String(r.created_at)
+    }));
+  }
+
+  getObservabilitySummary(opts?: { range?: string; sinceIso?: string; sessionId?: string; projectId?: string; limit?: number }): ObservabilitySummaryResponse {
+    const range = opts?.range ?? '30d';
+    const sinceIso = opts?.sinceIso;
+    const usageRows = this.listTokenUsage({ sinceIso, limit: 5000 }).filter((u) => {
+      if (opts?.sessionId && u.sessionId !== opts.sessionId) return false;
+      if (opts?.projectId && (u.projectId ?? '__general__') !== opts.projectId) return false;
+      return true;
+    });
+    const toolRows = this.listToolExecutions({ sinceIso, sessionId: opts?.sessionId, limit: 5000 }).filter((t) => {
+      if (opts?.projectId && (t.projectId ?? '__general__') !== opts.projectId) return false;
+      return true;
+    });
+
+    const taskClauses: string[] = [];
+    const taskParams: Array<string | number> = [];
+    if (sinceIso) {
+      taskClauses.push(`t.created_at >= ?`);
+      taskParams.push(sinceIso);
+    }
+    if (opts?.sessionId) {
+      taskClauses.push(`t.session_id = ?`);
+      taskParams.push(opts.sessionId);
+    }
+    if (opts?.projectId) {
+      if (opts.projectId === '__general__') {
+        taskClauses.push(`s.project_id IS NULL`);
+      } else {
+        taskClauses.push(`s.project_id = ?`);
+        taskParams.push(opts.projectId);
+      }
+    }
+    const taskWhere = taskClauses.length > 0 ? `WHERE ${taskClauses.join(' AND ')}` : '';
+    const taskLimit = Math.max(1.0, Math.min(200.0, Math.trunc(opts?.limit ?? 60.0)));
+    taskParams.push(taskLimit);
+
+    const taskRows = this.db
+      .prepare(`
+        SELECT t.*, COALESCE(s.title, 'General') AS session_title,
+               s.project_id AS project_id, COALESCE(p.name, 'General') AS project_name
+        FROM tasks t
+        LEFT JOIN sessions s ON s.id = t.session_id
+        LEFT JOIN projects p ON p.id = s.project_id
+        ${taskWhere}
+        ORDER BY t.created_at DESC
+        LIMIT ?
+      `)
+      .all(...taskParams) as Array<Record<string, unknown>>;
+
+    return this.assembleObservability(range, usageRows, toolRows, taskRows);
+  }
+
+  private assembleObservability(
+    range: string,
+    usageRows: TokenUsageRecord[],
+    toolRows: ToolExecutionRecord[],
+    taskRows: Array<Record<string, unknown>>
+  ): ObservabilitySummaryResponse {
+    const usageByTask = new Map<string, { tokens: number; cost: number }>();
+    const dailyMap = new Map<string, { requests: number; tokens: number; cost: number; toolCalls: number; toolOk: number; toolDurSum: number }>();
+    let totalTokens = 0.0;
+    let totalCost = 0.0;
+
+    for (const u of usageRows) {
+      totalTokens += u.totalTokens;
+      totalCost += u.estimatedCostUsd;
+      if (u.taskId) {
+        const prev = usageByTask.get(u.taskId) ?? { tokens: 0.0, cost: 0.0 };
+        prev.tokens += u.totalTokens;
+        prev.cost += u.estimatedCostUsd;
+        usageByTask.set(u.taskId, prev);
+      }
+      const day = u.createdAt.slice(0, 10);
+      const d = dailyMap.get(day) ?? { requests: 0.0, tokens: 0.0, cost: 0.0, toolCalls: 0.0, toolOk: 0.0, toolDurSum: 0.0 };
+      d.requests += 1.0;
+      d.tokens += u.totalTokens;
+      d.cost += u.estimatedCostUsd;
+      dailyMap.set(day, d);
+    }
+
+    const toolByTask = new Map<string, { calls: number; ok: number; durSum: number }>();
+    const toolAccMap = new Map<string, { category: ToolCategory; calls: number; ok: number; err: number; denied: number; durations: number[] }>();
+    const allToolDurations: number[] = [];
+    let toolOkTotal = 0.0;
+
+    for (const t of toolRows) {
+      allToolDurations.push(t.durationMs);
+      if (t.status === 'ok') toolOkTotal += 1.0;
+      if (t.taskId) {
+        const prev = toolByTask.get(t.taskId) ?? { calls: 0.0, ok: 0.0, durSum: 0.0 };
+        prev.calls += 1.0;
+        if (t.status === 'ok') prev.ok += 1.0;
+        prev.durSum += t.durationMs;
+        toolByTask.set(t.taskId, prev);
+      }
+      const acc = toolAccMap.get(t.toolName) ?? { category: t.category, calls: 0.0, ok: 0.0, err: 0.0, denied: 0.0, durations: [] };
+      acc.calls += 1.0;
+      if (t.status === 'ok') {
+        acc.ok += 1.0;
+      } else if (t.status === 'denied') {
+        acc.denied += 1.0;
+      } else {
+        acc.err += 1.0;
+      }
+      acc.durations.push(t.durationMs);
+      toolAccMap.set(t.toolName, acc);
+
+      const day = t.createdAt.slice(0, 10);
+      const d = dailyMap.get(day) ?? { requests: 0.0, tokens: 0.0, cost: 0.0, toolCalls: 0.0, toolOk: 0.0, toolDurSum: 0.0 };
+      d.toolCalls += 1.0;
+      if (t.status === 'ok') d.toolOk += 1.0;
+      d.toolDurSum += t.durationMs;
+      dailyMap.set(day, d);
+    }
+
+    allToolDurations.sort((a, b) => a - b);
+    const totalDurCount = Number(allToolDurations.length);
+    const avgToolLatencyMs = totalDurCount > 0.0
+      ? Math.round(allToolDurations.reduce((s, x) => s + x, 0.0) / totalDurCount)
+      : 0.0;
+
+    const tools: ObservabilityToolStats[] = Array.from(toolAccMap.entries())
+      .map(([toolName, acc]) => {
+        const sorted = [...acc.durations].sort((a, b) => a - b);
+        const sCount = Number(sorted.length);
+        const avg = sCount > 0.0 ? Math.round(sorted.reduce((s, x) => s + x, 0.0) / sCount) : 0.0;
+        return {
+          toolName,
+          category: acc.category,
+          calls: acc.calls,
+          okCount: acc.ok,
+          errorCount: acc.err,
+          deniedCount: acc.denied,
+          successRatePct: acc.calls > 0.0 ? round1((acc.ok / acc.calls) * 100.0) : 100.0,
+          avgLatencyMs: avg,
+          p95LatencyMs: percentile(sorted, 95.0)
+        };
+      })
+      .sort((a, b) => b.calls - a.calls || b.avgLatencyMs - a.avgLatencyMs);
+
+    const daily: ObservabilityDailyBucket[] = Array.from(dailyMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([day, d]) => ({
+        day,
+        requests: d.requests,
+        totalTokens: d.tokens,
+        estimatedCostUsd: Number(d.cost.toFixed(6)),
+        toolCalls: d.toolCalls,
+        toolSuccessRatePct: d.toolCalls > 0.0 ? round1((d.toolOk / d.toolCalls) * 100.0) : 100.0,
+        avgToolLatencyMs: d.toolCalls > 0.0 ? Math.round(d.toolDurSum / d.toolCalls) : 0.0
+      }));
+
+    let completedTasks = 0.0;
+    let failedTasks = 0.0;
+    const taskTimeline: ObservabilityTaskTimelineItem[] = taskRows.map((r) => {
+      const id = String(r.id);
+      const st = asTaskStatus(r.status);
+      if (st === 'completed') {
+        completedTasks += 1.0;
+      } else if (st === 'failed') {
+        failedTasks += 1.0;
+      }
+      const u = usageByTask.get(id) ?? { tokens: 0.0, cost: 0.0 };
+      const tm = toolByTask.get(id) ?? { calls: 0.0, ok: 0.0, durSum: 0.0 };
+      const startedMs = r.started_at ? Date.parse(String(r.started_at)) : Date.parse(String(r.created_at));
+      const completedMs = r.completed_at ? Date.parse(String(r.completed_at)) : startedMs;
+      const durationMs = Number.isFinite(completedMs - startedMs) && completedMs >= startedMs ? completedMs - startedMs : 0.0;
+      return {
+        taskId: id,
+        sessionId: r.session_id ? String(r.session_id) : null,
+        sessionTitle: String(r.session_title ?? 'General'),
+        projectId: r.project_id ? String(r.project_id) : null,
+        projectName: String(r.project_name ?? 'General'),
+        model: String(r.model ?? ''),
+        status: st,
+        promptPreview: String(r.prompt ?? '').replace(/\s+/g, ' ').trim().slice(0, 120),
+        totalTokens: u.tokens,
+        estimatedCostUsd: Number(u.cost.toFixed(6)),
+        toolCalls: tm.calls,
+        toolSuccessRatePct: tm.calls > 0.0 ? round1((tm.ok / tm.calls) * 100.0) : 100.0,
+        avgToolLatencyMs: tm.calls > 0.0 ? Math.round(tm.durSum / tm.calls) : 0.0,
+        durationMs,
+        createdAt: String(r.created_at),
+        completedAt: r.completed_at ? String(r.completed_at) : null
+      };
+    });
+
+    const terminal = completedTasks + failedTasks;
+    const totalToolCount = Number(toolRows.length);
+    return {
+      range,
+      totals: {
+        tasks: Number(taskTimeline.length),
+        completedTasks,
+        failedTasks,
+        taskSuccessRatePct: terminal > 0.0 ? round1((completedTasks / terminal) * 100.0) : 100.0,
+        toolCalls: totalToolCount,
+        toolSuccessRatePct: totalToolCount > 0.0 ? round1((toolOkTotal / totalToolCount) * 100.0) : 100.0,
+        avgToolLatencyMs,
+        p95ToolLatencyMs: percentile(allToolDurations, 95.0),
+        totalTokens,
+        estimatedCostUsd: Number(totalCost.toFixed(6))
+      },
+      daily,
+      tools,
+      taskTimeline
+    };
+  }
+}

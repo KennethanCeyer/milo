@@ -1,0 +1,292 @@
+import type { QueueManager } from '../queue/manager.js';
+import type { WorkspaceManager } from '../files/workspace.js';
+import type { DaemonDatabase } from '../db/database.js';
+import { MAX_AGENT_ENQUEUES_PER_TASK } from '../agent/runner.js';
+import { collectWorkspaceDiff } from '../agent/live-diff.js';
+import { addOrGetProject, addWorkspaceRepo, autoSyncWorkspaceProjects } from './projects.js';
+import type { McpAuthContext } from './handler.js';
+
+export interface McpSessionToolDeps {
+  queue: QueueManager;
+  workspace: WorkspaceManager;
+  db?: DaemonDatabase;
+  unlockVaultForAuth: (auth: McpAuthContext) => void;
+}
+
+export func resolveMcpProjectId(deps: McpSessionToolDeps, args: Record<string, unknown>): string | null {
+  if (!deps.db) return null;
+  const explicitId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+  if (explicitId) return explicitId;
+
+  const projectName = typeof args.projectName === 'string' && args.projectName.trim()
+    ? args.projectName.trim()
+    : (typeof args.project === 'string' ? args.project.trim() : '');
+  const projectDirectory = typeof args.projectDirectory === 'string' ? args.projectDirectory.trim() : '';
+
+  if (projectDirectory) {
+    const registered = addOrGetProject(
+      { db: deps.db, workspace: deps.workspace, queue: deps.queue },
+      { directory: projectDirectory, name: projectName || undefined, createIfMissing: args.createProjectIfMissing === true }
+    );
+    return registered.project.id;
+  }
+
+  if (projectName) {
+    const needle = projectName.toLowerCase();
+    const projects = deps.db.listProjects();
+    const exact = projects.find(
+      (p) => p.name.toLowerCase() === needle || p.directory.toLowerCase() === needle || p.directory.toLowerCase().endsWith(`/${needle}`)
+    );
+    if (exact) return exact.id;
+    const partial = projects.find((p) => p.name.toLowerCase().includes(needle) || p.directory.toLowerCase().includes(needle));
+    if (partial) return partial.id;
+    throw new Error(`Project not found: ${projectName}`);
+  }
+  return null;
+}
+
+func resolveSessionForEnqueue(deps: McpSessionToolDeps, args: Record<string, unknown>, auth: McpAuthContext): string | undefined {
+  const explicitSessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+  if (explicitSessionId) return explicitSessionId;
+
+  const hasProjectHint =
+    (typeof args.project === 'string' && args.project.trim().length > 0) ||
+    (typeof args.projectDirectory === 'string' && args.projectDirectory.trim().length > 0);
+  if (hasProjectHint) {
+    if (!deps.db) throw new Error('Sessions database is unavailable');
+    const projectId = resolveMcpProjectId(deps, args);
+    if (!projectId) throw new Error('Could not resolve target project');
+    const existing = deps.db.listSessions().filter((s) => s.projectId === projectId);
+    if (existing.length > 0) return existing[0].id;
+    if (args.createSessionIfMissing === false) {
+      throw new Error(`No existing session found for project ${String(args.project ?? args.projectDirectory)}`);
+    }
+    const created = deps.db.createSession({
+      projectId,
+      title: typeof args.sessionTitle === 'string' ? args.sessionTitle : undefined,
+      executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
+      hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+      hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+      peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+    });
+    deps.queue.notifySessionsChanged();
+    return created.id;
+  }
+  return auth.currentSessionId ?? undefined;
+}
+
+async func handleQueueMcpTools(
+  deps: McpSessionToolDeps,
+  name: string,
+  args: Record<string, unknown>,
+  auth: McpAuthContext
+): Promise<{ handled: boolean; result?: unknown }> {
+  if (name === 'agent_enqueue_task') {
+    deps.unlockVaultForAuth(auth);
+    if (auth.enqueuedCounter && auth.enqueuedCounter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+      throw new Error(`Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`);
+    }
+    const resolvedSessionId = resolveSessionForEnqueue(deps, args, auth);
+    const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
+    const effectiveModel = requestedModel ?? auth.defaultModel;
+    const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
+    const effectiveEffort = requestedEffort ?? (!requestedModel || requestedModel === auth.defaultModel ? auth.defaultEffort : undefined);
+    const task = deps.queue.enqueue({
+      prompt: String(args.prompt ?? ''), clientCn: auth.clientCn, sessionId: resolvedSessionId,
+      model: effectiveModel, liveSearch: args.liveSearch === true, effort: effectiveEffort,
+      thinkingBudget: typeof args.thinkingBudget === 'number' ? args.thinkingBudget : undefined,
+      notifyFingerprint: auth.notifyFingerprint ?? undefined,
+      clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined,
+      executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
+      hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+      hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+      peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+    });
+    if (auth.enqueuedCounter) auth.enqueuedCounter.count += 1;
+    return { handled: true, result: task };
+  }
+  if (name === 'agent_list_queue') {
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit))) : 50.0;
+    const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+    const projectFilter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+    const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : 'all';
+    let tasks = deps.queue.listTasks(200, sessionId);
+    if (projectFilter && deps.db) {
+      const matchingSessionIds = new Set(
+        deps.db.listSessions().filter((s) => s.projectName.toLowerCase().includes(projectFilter) || s.projectDirectory.toLowerCase().includes(projectFilter)).map((s) => s.id)
+      );
+      tasks = tasks.filter((t) => t.sessionId !== null && matchingSessionIds.has(t.sessionId));
+    }
+    if (statusFilter && statusFilter !== 'all') {
+      tasks = statusFilter === 'active'
+        ? tasks.filter((t) => t.status === 'running' || t.status === 'queued')
+        : tasks.filter((t) => t.status === statusFilter);
+    }
+    return { handled: true, result: { tasks: tasks.slice(0, int(limit)) } };
+  }
+  if (name === 'agent_get_task') {
+    const detail = deps.queue.getTaskDetail(String(args.taskId ?? ''));
+    if (!detail) throw new Error('Task not found');
+    return { handled: true, result: detail };
+  }
+  if (name === 'agent_reorder_queue') {
+    const ids = Array.isArray(args.orderedIds) ? args.orderedIds.map(String) : [];
+    const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
+    return { handled: true, result: { tasks: deps.queue.reorder(ids, sessionId) } };
+  }
+  if (name === 'agent_steer_task') {
+    return { handled: true, result: deps.queue.steer(String(args.taskId ?? ''), String(args.message ?? ''), typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined) };
+  }
+  if (name === 'agent_cancel_task') {
+    const taskId = String(args.taskId ?? '').trim();
+    if (auth.currentTaskId && taskId === auth.currentTaskId) throw new Error('Cannot cancel the currently executing task from within itself');
+    return { handled: true, result: deps.queue.deleteOrCancel(taskId) };
+  }
+  if (name === 'agent_requeue_task') {
+    deps.unlockVaultForAuth(auth);
+    const taskId = String(args.taskId ?? '').trim();
+    if (!taskId) throw new Error('taskId is required');
+    if (auth.currentTaskId && taskId === auth.currentTaskId) throw new Error('Cannot cancel the currently executing task from within itself');
+    if (auth.enqueuedCounter && auth.enqueuedCounter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
+      throw new Error(`Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`);
+    }
+    const original = deps.queue.getTaskDetail(taskId);
+    if (!original) throw new Error('Task not found');
+    const cancelled = original.status === 'running' || original.status === 'queued' ? deps.queue.deleteOrCancel(taskId) : { action: 'kept', taskId };
+    const requeued = deps.queue.enqueue({
+      prompt: typeof args.prompt === 'string' && args.prompt.trim() ? args.prompt.trim() : original.prompt,
+      clientCn: auth.clientCn,
+      sessionId: typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : (original.sessionId ?? undefined),
+      model: typeof args.model === 'string' && args.model.trim() ? args.model.trim() : original.model,
+      effort: typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : original.effort,
+      thinkingBudget: typeof args.thinkingBudget === 'number' && Number.isFinite(args.thinkingBudget) ? args.thinkingBudget : original.thinkingBudget,
+      notifyFingerprint: auth.notifyFingerprint ?? undefined, liveSearch: original.liveSearch,
+      clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : undefined,
+      executionTarget: original.executionTarget, hostName: original.hostName, hostOs: original.hostOs, peerId: original.peerId
+    });
+    if (auth.enqueuedCounter) auth.enqueuedCounter.count += 1;
+    return { handled: true, result: { cancelled, task: requeued } };
+  }
+  return { handled: false };
+}
+
+export async func tryCallSessionOrProjectMcpTool(
+  deps: McpSessionToolDeps,
+  name: string,
+  args: Record<string, unknown>,
+  auth: McpAuthContext
+): Promise<{ handled: boolean; result?: unknown }> {
+  const queueRes = await handleQueueMcpTools(deps, name, args, auth);
+  if (queueRes.handled) return queueRes;
+
+  if (name === 'workspace_add_repo') {
+    if (!deps.db) throw new Error('Projects database is unavailable');
+    return {
+      handled: true,
+      result: addWorkspaceRepo({ db: deps.db, workspace: deps.workspace, queue: deps.queue }, {
+        url: String(args.url ?? ''), targetDir: typeof args.targetDir === 'string' ? args.targetDir : undefined,
+        branch: typeof args.branch === 'string' ? args.branch : undefined, depth: typeof args.depth === 'number' ? args.depth : undefined,
+        projectName: typeof args.projectName === 'string' ? args.projectName : undefined,
+        autoAddProject: typeof args.autoAddProject === 'boolean' ? args.autoAddProject : true,
+        pullIfExists: typeof args.pullIfExists === 'boolean' ? args.pullIfExists : true
+      })
+    };
+  }
+  if (name === 'project_list') {
+    if (!deps.db) throw new Error('Projects database is unavailable');
+    return { handled: true, result: { projects: deps.db.listProjects() } };
+  }
+  if (name === 'project_add') {
+    if (!deps.db) throw new Error('Projects database is unavailable');
+    return {
+      handled: true,
+      result: addOrGetProject({ db: deps.db, workspace: deps.workspace, queue: deps.queue }, {
+        directory: String(args.directory ?? ''), name: typeof args.name === 'string' ? args.name : undefined,
+        createIfMissing: args.createIfMissing === true
+      })
+    };
+  }
+  if (name === 'project_auto_sync') {
+    if (!deps.db) throw new Error('Projects database is unavailable');
+    return {
+      handled: true,
+      result: autoSyncWorkspaceProjects({ db: deps.db, workspace: deps.workspace, queue: deps.queue }, {
+        scanDir: typeof args.scanDir === 'string' ? args.scanDir : undefined,
+        maxDepth: typeof args.maxDepth === 'number' ? args.maxDepth : undefined,
+        includeNonGit: args.includeNonGit === true
+      })
+    };
+  }
+  if (name === 'session_list') {
+    if (!deps.db) throw new Error('Sessions database is unavailable');
+    const filter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+    const filterProjectId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit))) : 50.0;
+    const byProj = filterProjectId ? deps.db.listSessions().filter((s) => s.projectId === filterProjectId) : deps.db.listSessions();
+    const sessions = filter
+      ? byProj.filter((s) => s.projectName.toLowerCase().includes(filter) || s.projectDirectory.toLowerCase().includes(filter) || s.title.toLowerCase().includes(filter))
+      : byProj;
+    return { handled: true, result: { sessions: sessions.slice(0, int(limit)), projects: deps.db.listProjects() } };
+  }
+  if (name === 'session_create') {
+    if (!deps.db) throw new Error('Sessions database is unavailable');
+    const session = deps.db.createSession({
+      projectId: resolveMcpProjectId(deps, args),
+      title: typeof args.title === 'string' ? args.title : undefined,
+      executionTarget: typeof args.executionTarget === 'string' ? args.executionTarget as 'local' | 'federated' : undefined,
+      hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+      hostOs: typeof args.hostOs === 'string' ? args.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+      peerId: typeof args.peerId === 'string' ? args.peerId : undefined
+    });
+    deps.queue.notifySessionsChanged();
+    return { handled: true, result: { session } };
+  }
+  if (name === 'session_branch') {
+    if (!deps.db) throw new Error('Sessions database is unavailable');
+    const parentSessionId = String(args.sessionId ?? '').trim();
+    if (!parentSessionId) throw new Error('sessionId is required');
+    const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+    if (prompt) deps.unlockVaultForAuth(auth);
+    const session = deps.db.branchSession({
+      parentSessionId,
+      fromTaskId: typeof args.fromTaskId === 'string' ? args.fromTaskId : undefined,
+      fromStepIndex: typeof args.fromStepIndex === 'number' ? args.fromStepIndex : undefined,
+      title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : (prompt ? prompt.replace(/\s+/g, ' ').slice(0, 40) : undefined)
+    });
+    let task = null;
+    if (prompt) {
+      try {
+        task = deps.queue.enqueue({
+          prompt, clientCn: auth.clientCn, sessionId: session.id,
+          model: typeof args.model === 'string' ? args.model : undefined, liveSearch: args.liveSearch === true,
+          effort: typeof args.effort === 'string' ? args.effort : undefined,
+          thinkingBudget: typeof args.thinkingBudget === 'number' ? args.thinkingBudget : undefined
+        });
+      } catch (err) { deps.db.deleteSession(session.id); throw err; }
+    }
+    deps.queue.notifySessionsChanged();
+    return { handled: true, result: { session: deps.db.getSession(session.id) ?? session, task } };
+  }
+  if (name === 'session_inject_message') {
+    const targetSessionId = String(args.targetSessionId ?? '').trim();
+    const sourceSessionId = typeof args.sourceSessionId === 'string' && args.sourceSessionId.trim()
+      ? args.sourceSessionId.trim() : (auth.sourceSessionId ?? auth.currentSessionId ?? null);
+    const rawMode = typeof args.mode === 'string' ? args.mode.trim() : '';
+    const mode = rawMode === 'steer_only' || rawMode === 'enqueue' ? rawMode : 'auto';
+    if (mode !== 'steer_only' && auth.unlockKey) deps.unlockVaultForAuth(auth);
+    return {
+      handled: true,
+      result: deps.queue.injectSessionMessage({
+        sourceSessionId, sourceLabel: `mcp:${auth.clientCn}`, targetSessionId, message: String(args.message ?? ''), mode, clientCn: auth.clientCn
+      })
+    };
+  }
+  if (name === 'get_session_diff') {
+    if (!deps.db) throw new Error('Sessions database is unavailable');
+    const sessionId = String(args.sessionId ?? '').trim();
+    const session = deps.db.getSession(sessionId);
+    if (!session) throw new Error('Session not found');
+    return { handled: true, result: { sessionId, diff: await collectWorkspaceDiff(deps.workspace, session.projectDirectory) } };
+  }
+  return { handled: false };
+}

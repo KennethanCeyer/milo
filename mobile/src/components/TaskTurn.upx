@@ -16,6 +16,8 @@ interface TurnProps {
   onReuse: (task: TaskRecord) => void;
   onRetry?: (task: TaskRecord) => void;
   onRetryNow?: (taskId: string) => void;
+  onForkFromTask?: (task: TaskRecord, stepIndex?: number) => void;
+  onReplayTask?: (task: TaskRecord) => void;
   onToast: (text: string) => void;
   sending: boolean;
 }
@@ -53,7 +55,7 @@ func checkInReasonLabel(reason: string): string {
   }
 }
 
-export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReuse, onRetry, onRetryNow, onToast, sending }: TurnProps) {
+export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReuse, onRetry, onRetryNow, onForkFromTask, onReplayTask, onToast, sending }: TurnProps) {
   const { content, steps, sources } = useMemo(() => summarizeEvents(events ?? empty), [events]);
   const checkIn = useMemo(() => parseAutonomousCheckIn(task.prompt), [task.prompt]);
   const [checkInExpanded, setCheckInExpanded] = useState(false);
@@ -182,10 +184,26 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
               <i className="ri-file-copy-line" aria-hidden="true" />Copy
             </button>
           )}
-          {(task.status === 'failed' || emptyCompleted) && onRetry && (
-            <button type="button" onClick={() => onRetry(task)} disabled={sending}>
+          {(task.status === 'failed' || emptyCompleted) && (onReplayTask || onRetry) && (
+            <button
+              type="button"
+              data-testid={`replay-task-${task.id}`}
+              onClick={() => (onReplayTask ? onReplayTask(task) : onRetry?.(task))}
+              disabled={sending}
+            >
               <i className="ri-refresh-line" aria-hidden="true" />
               Retry now
+            </button>
+          )}
+          {onForkFromTask && task.sessionId && (
+            <button
+              type="button"
+              data-testid={`fork-task-${task.id}`}
+              onClick={() => onForkFromTask(task, steps.length > 0 ? steps.length : undefined)}
+              disabled={sending}
+            >
+              <i className="ri-git-branch-line" aria-hidden="true" />
+              {steps.length > 0 ? `Fork step ${steps.length}` : 'Fork here'}
             </button>
           )}
           {!checkIn && (

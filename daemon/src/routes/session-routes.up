@@ -1,0 +1,384 @@
+import type http from 'node:http';
+import type { DaemonDatabase } from '../db/database.js';
+import type { RuntimeKeyVault } from '../crypto/vault.js';
+import type { WorkspaceManager } from '../files/workspace.js';
+import type { QueueManager } from '../queue/manager.js';
+import type { ModelCatalog } from '../agent/catalog.js';
+import { collectWorkspaceDiff } from '../agent/live-diff.js';
+import { saveAttachments } from '../files/attachments.js';
+import { addWorkspaceRepo, autoSyncWorkspaceProjects } from '../mcp/projects.js';
+import type { AuthScope } from '../crypto/webauthn.js';
+import { readJsonBody, sendJson, type AuthContext } from '../http-utils.js';
+
+export interface SessionRouteDeps {
+  db: DaemonDatabase;
+  vault: RuntimeKeyVault;
+  workspace: WorkspaceManager;
+  queue: QueueManager;
+  catalog: ModelCatalog;
+  requireScope: (auth: AuthContext, required: AuthScope, res: http.ServerResponse) => boolean;
+  unlockVaultWithAuth: (auth: AuthContext, opts?: { passphrase?: string; prfKey?: string; unlockKey?: string }) => void;
+}
+
+async func handleSettingsRoutes(
+  deps: SessionRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (pathname === '/api/settings/concurrency') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (method === 'GET') { sendJson(res, 200, { concurrency: deps.queue.getConcurrencyConfig() }); return true; }
+    if (method === 'PATCH') {
+      if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+      const body = await readJsonBody(req, 8192);
+      const hasMax = body.maxConcurrentSessions !== undefined;
+      const hasCodex = body.allowConcurrentCodex !== undefined;
+      if (!hasMax && !hasCodex) { sendJson(res, 400, { error: 'Specify maxConcurrentSessions or allowConcurrentCodex' }); return true; }
+      if (hasMax && typeof body.maxConcurrentSessions !== 'number') { sendJson(res, 400, { error: 'maxConcurrentSessions must be an integer' }); return true; }
+      if (hasCodex && typeof body.allowConcurrentCodex !== 'boolean') { sendJson(res, 400, { error: 'allowConcurrentCodex must be a boolean' }); return true; }
+      const concurrency = deps.queue.updateConcurrencyConfig({
+        maxConcurrentSessions: hasMax ? (body.maxConcurrentSessions as number) : undefined,
+        allowConcurrentCodex: hasCodex ? (body.allowConcurrentCodex as boolean) : undefined
+      });
+      deps.db.logAudit(auth.fingerprint, auth.clientCn, 'settings_concurrency_update', `max=${concurrency.maxConcurrentSessions},codex=${String(concurrency.allowConcurrentCodex)}`);
+      sendJson(res, 200, { concurrency });
+      return true;
+    }
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return true;
+  }
+
+  if (pathname === '/api/settings/inter-session') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (method === 'GET') { sendJson(res, 200, { interSession: deps.queue.getInterSessionConfig() }); return true; }
+    if (method === 'PATCH') {
+      if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+      const body = await readJsonBody(req, 8192);
+      const patch: Record<string, unknown> = {};
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== 'boolean') { sendJson(res, 400, { error: 'enabled must be a boolean' }); return true; }
+        patch.enabled = body.enabled;
+      }
+      if (body.allowEnqueueIfIdle !== undefined) {
+        if (typeof body.allowEnqueueIfIdle !== 'boolean') { sendJson(res, 400, { error: 'allowEnqueueIfIdle must be a boolean' }); return true; }
+        patch.allowEnqueueIfIdle = body.allowEnqueueIfIdle;
+      }
+      for (const numKey of ['maxPayloadChars', 'maxHops', 'maxPerMinutePerSource', 'maxPerMinuteGlobal', 'pairCooldownMs', 'maxPendingPerTargetTask']) {
+        if (body[numKey] !== undefined) {
+          if (typeof body[numKey] !== 'number') { sendJson(res, 400, { error: `${numKey} must be a number` }); return true; }
+          patch[numKey] = body[numKey];
+        }
+      }
+      if (Object.keys(patch).length === 0) { sendJson(res, 400, { error: 'Specify at least one inter-session setting to update' }); return true; }
+      const interSession = deps.queue.updateInterSessionConfig(patch);
+      deps.db.logAudit(auth.fingerprint, auth.clientCn, 'settings_inter_session_update', `enabled=${String(interSession.enabled)},hops=${interSession.maxHops},chars=${interSession.maxPayloadChars}`);
+      sendJson(res, 200, { interSession });
+      return true;
+    }
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return true;
+  }
+
+  if (pathname === '/api/settings/recovery') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (method === 'GET') {
+      sendJson(res, 200, { policy: deps.queue.getCrashRecoveryPolicy() });
+      return true;
+    }
+    if (method === 'PATCH') {
+      if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+      const body = await readJsonBody(req, 4096);
+      const raw = String(body.policy ?? '').trim().toLowerCase();
+      if (raw !== 'auto_resume' && raw !== 'mark_failed') {
+        sendJson(res, 400, { error: "policy must be 'auto_resume' or 'mark_failed'" });
+        return true;
+      }
+      const updated = deps.queue.setCrashRecoveryPolicy(raw);
+      deps.db.logAudit(auth.fingerprint, auth.clientCn, 'settings_recovery_update', updated.policy);
+      sendJson(res, 200, updated);
+      return true;
+    }
+    sendJson(res, 405, { error: 'Method not allowed' });
+    return true;
+  }
+
+  return false;
+}
+
+async func handleProjectRoutes(
+  deps: SessionRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (pathname === '/api/projects' && method === 'GET') {
+    sendJson(res, 200, { projects: deps.db.listProjects() });
+    return true;
+  }
+  if (pathname === '/api/projects' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const dirRel = String(body.directory ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (body.createIfMissing) {
+      deps.workspace.makeDirectory(dirRel);
+    } else if (deps.workspace.statFile(dirRel).kind !== 'directory') {
+      sendJson(res, 400, { error: 'Project path must be a directory' });
+      return true;
+    }
+    const project = deps.db.createProject({ name: String(body.name ?? ''), directory: dirRel });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'project_create', `${project.id}:${project.directory}`);
+    deps.queue.notifySessionsChanged();
+    sendJson(res, 201, { project });
+    return true;
+  }
+  if (pathname === '/api/projects/auto-sync' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const result = autoSyncWorkspaceProjects(
+      { db: deps.db, workspace: deps.workspace, queue: deps.queue },
+      { scanDir: typeof body.scanDir === 'string' ? body.scanDir : undefined, maxDepth: typeof body.maxDepth === 'number' ? body.maxDepth : undefined, includeNonGit: body.includeNonGit === true }
+    );
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'project_auto_sync', `added=${result.added.length}`);
+    sendJson(res, 200, result);
+    return true;
+  }
+  if (pathname === '/api/repos/add' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const result = addWorkspaceRepo(
+      { db: deps.db, workspace: deps.workspace, queue: deps.queue },
+      {
+        url: String(body.url ?? ''), targetDir: typeof body.targetDir === 'string' ? body.targetDir : undefined,
+        branch: typeof body.branch === 'string' ? body.branch : undefined, depth: typeof body.depth === 'number' ? body.depth : undefined,
+        projectName: typeof body.projectName === 'string' ? body.projectName : undefined,
+        autoAddProject: typeof body.autoAddProject === 'boolean' ? body.autoAddProject : true,
+        pullIfExists: typeof body.pullIfExists === 'boolean' ? body.pullIfExists : true
+      }
+    );
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'repo_add', `${result.action}:${result.directory}`);
+    sendJson(res, 201, result);
+    return true;
+  }
+  const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
+  if (projectMatch && method === 'DELETE') {
+    const projectId = decodeURIComponent(projectMatch[1]);
+    if (!deps.db.deleteProject(projectId)) { sendJson(res, 404, { error: 'Project not found' }); return true; }
+    deps.queue.notifySessionsChanged();
+    sendJson(res, 200, { deleted: projectId });
+    return true;
+  }
+  return false;
+}
+
+async func handleSessionBranch(
+  deps: SessionRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  parentSessionId: string,
+  auth: AuthContext
+): Promise<void> {
+  if (!deps.requireScope(auth, 'queue:manage', res)) return;
+  const body = await readJsonBody(req, 15 * 1024 * 1024);
+  const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
+  const effectivePrompt = rawPrompt || (hasAttachments ? 'Please inspect the attached files.' : '');
+  const willEnqueue = Boolean(effectivePrompt);
+
+  if (willEnqueue && typeof body.model === 'string') {
+    deps.catalog.validate(body.model.trim(), body.effort);
+  }
+  const locked = willEnqueue && !deps.vault.isUnlocked();
+  if (locked) {
+    if (!auth.unlockKey) { sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required to decrypt API key' }); return; }
+    if (auth.principalType === 'device_token' && !deps.requireScope(auth, 'vault:unlock', res)) return;
+    deps.unlockVaultWithAuth(auth);
+  }
+
+  let createdSessionId: string | null = null;
+  let batch: ReturnType<typeof saveAttachments> | undefined;
+  try {
+    const title = typeof body.title === 'string' && body.title.trim()
+      ? body.title.trim()
+      : (effectivePrompt ? effectivePrompt.replace(/\s+/g, ' ').slice(0, 40) : undefined);
+    const fromStepIndex = typeof body.fromStepIndex === 'number' && Number.isFinite(body.fromStepIndex)
+      ? body.fromStepIndex
+      : undefined;
+    const branched = deps.db.branchSession({
+      parentSessionId,
+      fromTaskId: typeof body.fromTaskId === 'string' ? body.fromTaskId : undefined,
+      fromStepIndex,
+      title
+    });
+    createdSessionId = branched.id;
+
+    let task = null;
+    if (willEnqueue) {
+      if (hasAttachments) batch = saveAttachments(deps.workspace, branched.projectDirectory, body.attachments);
+      task = deps.queue.enqueue({
+        prompt: effectivePrompt, clientCn: auth.clientCn, sessionId: branched.id, notifyFingerprint: auth.fingerprint,
+        liveSearch: body.liveSearch === true, attachments: batch?.attachments,
+        model: typeof body.model === 'string' ? body.model : undefined,
+        effort: typeof body.effort === 'string' ? body.effort : undefined,
+        thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined
+      });
+    } else {
+      deps.queue.notifySessionsChanged();
+    }
+
+    const latestSession = deps.db.getSession(branched.id) ?? branched;
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'session_branch', `${parentSessionId}->${branched.id}${task ? `:${task.id}` : ''}`);
+    sendJson(res, 201, { session: latestSession, task });
+  } catch (err) {
+    if (createdSessionId) deps.db.deleteSession(createdSessionId);
+    if (locked) deps.vault.lock();
+    batch?.discard();
+    throw err;
+  }
+}
+
+async func handleSessionDiffComment(
+  deps: SessionRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  sessionId: string,
+  auth: AuthContext
+): Promise<void> {
+  if (!deps.requireScope(auth, 'queue:manage', res)) return;
+  const session = deps.db.getSession(sessionId);
+  if (!session) { sendJson(res, 404, { error: 'Session not found' }); return; }
+  const body = await readJsonBody(req, 32_768);
+  const filePath = typeof body.filePath === 'string' ? body.filePath.trim() : '';
+  const verdict = String(body.verdict ?? 'comment').trim().toLowerCase();
+  const comment = String(body.comment ?? '').trim();
+  const formatted = verdict === 'approve'
+    ? `[Diff Review Approved${filePath ? ` for ${filePath}` : ''}]${comment ? ` ${comment}` : ' Changes look good; proceed to finish and verify.'}`
+    : `[Diff Review Comment${filePath ? ` on ${filePath}` : ''}]: ${comment || 'Please review this change.'}`;
+
+  const active = deps.db.getSessionActiveTask(sessionId) ?? deps.db.getSessionNextQueuedTask(sessionId);
+  if (active) {
+    const steering = deps.queue.steer(active.id, formatted);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'session_diff_steer', `${sessionId}:${active.id}`);
+    sendJson(res, 201, { delivered: true, mode: 'steer', taskId: active.id, steering });
+    return;
+  }
+  if (!deps.vault.isUnlocked()) {
+    if (auth.unlockKey) deps.unlockVaultWithAuth(auth);
+  }
+  const task = deps.queue.enqueue({
+    prompt: formatted,
+    clientCn: auth.clientCn,
+    sessionId,
+    notifyFingerprint: auth.fingerprint,
+    model: deps.db.getLatestSessionModel(sessionId) ?? undefined
+  });
+  deps.db.logAudit(auth.fingerprint, auth.clientCn, 'session_diff_enqueue', `${sessionId}:${task.id}`);
+  sendJson(res, 201, { delivered: true, mode: 'enqueue', taskId: task.id, task });
+}
+
+export async func handleSessionAndProjectRoutes(
+  deps: SessionRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (await handleSettingsRoutes(deps, req, res, pathname, method, auth)) return true;
+  if (await handleProjectRoutes(deps, req, res, pathname, method, auth)) return true;
+
+  if (pathname === '/api/sessions' && method === 'GET') {
+    sendJson(res, 200, { projects: deps.db.listProjects(), sessions: deps.db.listSessions() });
+    return true;
+  }
+  if (pathname === '/api/sessions' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const rawProjectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+    const session = deps.db.createSession({
+      projectId: rawProjectId || null,
+      title: typeof body.title === 'string' ? body.title : undefined,
+      executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
+      hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+      hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+      peerId: typeof body.peerId === 'string' ? body.peerId : undefined
+    });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'session_create', `${session.id}:${rawProjectId || 'general'}`);
+    deps.queue.notifySessionsChanged();
+    sendJson(res, 201, { session });
+    return true;
+  }
+
+  const branchMatch = /^\/api\/sessions\/([^/]+)\/branch$/.exec(pathname);
+  if (branchMatch && method === 'POST') {
+    await handleSessionBranch(deps, req, res, decodeURIComponent(branchMatch[1]), auth);
+    return true;
+  }
+  const branchesMatch = /^\/api\/sessions\/([^/]+)\/branches$/.exec(pathname);
+  if (branchesMatch && method === 'GET') {
+    const parentSessionId = decodeURIComponent(branchesMatch[1]);
+    if (!deps.db.getSession(parentSessionId)) { sendJson(res, 404, { error: 'Session not found' }); return true; }
+    sendJson(res, 200, { parentSessionId, branches: deps.db.listChildBranches(parentSessionId) });
+    return true;
+  }
+  const diffMatch = /^\/api\/sessions\/([^/]+)\/diff$/.exec(pathname);
+  if (diffMatch && method === 'GET') {
+    const sessionId = decodeURIComponent(diffMatch[1]);
+    const session = deps.db.getSession(sessionId);
+    if (!session) { sendJson(res, 404, { error: 'Session not found' }); return true; }
+    const diff = await collectWorkspaceDiff(deps.workspace, session.projectDirectory);
+    sendJson(res, 200, { sessionId, diff });
+    return true;
+  }
+  const diffCommentMatch = /^\/api\/sessions\/([^/]+)\/diff\/comment$/.exec(pathname);
+  if (diffCommentMatch && method === 'POST') {
+    await handleSessionDiffComment(deps, req, res, decodeURIComponent(diffCommentMatch[1]), auth);
+    return true;
+  }
+  const injectMatch = /^\/api\/sessions\/([^/]+)\/inject$/.exec(pathname);
+  if (injectMatch && method === 'POST') {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const targetSessionId = decodeURIComponent(injectMatch[1]);
+    const body = await readJsonBody(req, 32_768);
+    const rawMode = typeof body.mode === 'string' ? body.mode.trim() : '';
+    const mode = rawMode === 'steer_only' || rawMode === 'enqueue' ? rawMode : 'auto';
+    const sourceSessionId = typeof body.sourceSessionId === 'string' && body.sourceSessionId.trim()
+      ? body.sourceSessionId.trim() : (auth.sourceSessionId ?? null);
+    if (mode !== 'steer_only' && !deps.vault.isUnlocked() && auth.unlockKey) {
+      if (auth.principalType !== 'device_token' || auth.scopes.includes('vault:unlock')) deps.unlockVaultWithAuth(auth);
+    }
+    const result = deps.queue.injectSessionMessage({
+      sourceSessionId, sourceTaskId: typeof body.sourceTaskId === 'string' ? body.sourceTaskId : null,
+      sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : auth.clientCn,
+      targetSessionId, message: String(body.message ?? ''), mode, clientCn: auth.clientCn
+    });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'session_inject', `${sourceSessionId ?? 'direct'}->${targetSessionId}:${result.delivered ? (result.deliveryMode ?? 'ok') : (result.blockedBy ?? 'failed')}`);
+    const status = result.delivered ? 201
+      : result.blockedBy === 'target_not_found' ? 404
+      : result.blockedBy === 'rate_limit_source' || result.blockedBy === 'rate_limit_global' || result.blockedBy === 'ping_pong_cooldown' ? 429
+      : result.blockedBy === 'disabled' || result.blockedBy === 'vault_locked' ? 403
+      : result.blockedBy === 'target_idle' || result.blockedBy === 'target_backlog_full' || result.blockedBy === 'hop_limit' ? 409 : 400;
+    sendJson(res, status, result);
+    return true;
+  }
+
+  const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
+  if (sessionMatch) {
+    const sessionId = decodeURIComponent(sessionMatch[1]);
+    if (method === 'PATCH') {
+      const body = await readJsonBody(req);
+      const updated = deps.db.renameSession(sessionId, String(body.title ?? ''));
+      if (!updated) { sendJson(res, 404, { error: 'Session not found' }); return true; }
+      deps.queue.notifySessionsChanged();
+      sendJson(res, 200, { session: updated });
+      return true;
+    }
+    if (method === 'DELETE') {
+      if (!deps.db.deleteSession(sessionId)) { sendJson(res, 404, { error: 'Session not found' }); return true; }
+      deps.queue.notifySessionsChanged();
+      sendJson(res, 200, { deleted: sessionId });
+      return true;
+    }
+  }
+  return false;
+}

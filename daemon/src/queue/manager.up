@@ -3,14 +3,18 @@ import { isCodex } from '../agent/models.js';
 import { terminateAllTrackedProcessGroups } from '../agent/process-groups.js';
 import { detectModelProvider, validateModelId } from '../agent/providers.js';
 import { EventEmitter } from 'node:events';
-import type {
-  DaemonDatabase,
-  SteeringRecord,
-  TaskDetail,
-  TaskEventRecord,
-  TaskRecord,
-  WorkerLeaseRecord
+import {
+  normalizeCrashRecoveryPolicy,
+  type CrashRecoveryPolicy,
+  type DaemonDatabase,
+  type SteeringRecord,
+  type TaskDetail,
+  type TaskEventRecord,
+  type TaskRecord,
+  type ToolApprovalRecord,
+  type WorkerLeaseRecord
 } from '../db/database.js';
+import { buildReplayPrompt } from '../agent/checkpoints.js';
 import {
   buildFederationSummary,
   formatFederationPromptContext,
@@ -53,6 +57,7 @@ export interface ConcurrencyConfig {
 }
 
 export interface DaemonStreamEvent {
+  eventId?: number;
   event: string;
   data: Record<string, unknown>;
 }
@@ -161,6 +166,7 @@ export class QueueManager extends EventEmitter {
 
   private activeWorkers = new Map<string, ActiveWorker>();
   private pendingSteeringCounts = new Map<string, number>();
+  private pendingApprovals = new Map<string, { resolve: (res: { approved: boolean; note?: string | null; approvalId: string }) => void; timer: NodeJS.Timeout }>();
   private retryTimer: NodeJS.Timeout | null = null;
   private leaseHeartbeatTimer: NodeJS.Timeout | null = null;
   private draining = false;
@@ -217,7 +223,7 @@ export class QueueManager extends EventEmitter {
       if (leaseRes.acquired) {
         this.lifecycleState = 'active';
         this.startLeaseHeartbeat();
-        this.db.recoverInterruptedTasks();
+        this.db.recoverInterruptedTasks({ policy: this.getCrashRecoveryPolicy() });
         this.scheduleRetryWakeup();
       } else {
         # Another live daemon instance holds the worker lease (e.g. during Blue-Green cutover):
@@ -293,7 +299,7 @@ export class QueueManager extends EventEmitter {
 
     this.lifecycleState = 'active';
     this.startLeaseHeartbeat();
-    const recoveredTasks = this.db.recoverInterruptedTasks();
+    const recoveredTasks = this.db.recoverInterruptedTasks({ policy: this.getCrashRecoveryPolicy() });
     if (recoveredTasks > 0.0) {
       this.broadcast('queue_updated', { tasks: this.db.listTasks() });
       this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
@@ -340,6 +346,127 @@ export class QueueManager extends EventEmitter {
 
   setInternalMcpGateway(gateway: InternalMcpGateway | undefined): void {
     this.internalMcp = gateway;
+  }
+
+  getCrashRecoveryPolicy(): CrashRecoveryPolicy {
+    return normalizeCrashRecoveryPolicy(this.db.getSetting('crash_recovery_policy'));
+  }
+
+  setCrashRecoveryPolicy(policy: string): { policy: CrashRecoveryPolicy } {
+    const normalized = normalizeCrashRecoveryPolicy(policy);
+    this.db.setSetting('crash_recovery_policy', normalized);
+    return { policy: normalized };
+  }
+
+  replayTask(
+    taskId: string,
+    opts?: { promptOverride?: string; model?: string; effort?: string; sessionId?: string; clientCn?: string; notifyFingerprint?: string }
+  ): TaskRecord {
+    const detail = this.db.getTaskDetail(taskId);
+    if (!detail) throw new Error('Task not found');
+    const prompt = buildReplayPrompt(detail, opts?.promptOverride);
+    return this.enqueue({
+      prompt,
+      clientCn: opts?.clientCn ?? detail.clientCn ?? 'operator',
+      sessionId: opts?.sessionId ?? detail.sessionId ?? undefined,
+      model: opts?.model ?? detail.model,
+      effort: opts?.effort ?? detail.effort,
+      thinkingBudget: detail.thinkingBudget,
+      liveSearch: detail.liveSearch,
+      notifyFingerprint: opts?.notifyFingerprint,
+      executionTarget: detail.executionTarget,
+      hostName: detail.hostName,
+      hostOs: detail.hostOs,
+      peerId: detail.peerId
+    });
+  }
+
+  async requestToolApproval(input: {
+    taskId: string;
+    sessionId?: string | null;
+    projectKey?: string | null;
+    toolName: string;
+    category: 'read' | 'write' | 'shell' | 'push';
+    riskLevel: 'normal' | 'high' | 'critical';
+    summary: string;
+    args: Record<string, unknown>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<{ approved: boolean; note?: string | null; approvalId: string }> {
+    const record = this.db.createToolApproval({
+      taskId: input.taskId,
+      sessionId: input.sessionId ?? null,
+      projectKey: input.projectKey ?? null,
+      toolName: input.toolName,
+      category: input.category,
+      riskLevel: input.riskLevel,
+      summary: input.summary,
+      args: input.args
+    });
+    this.broadcast('tool_approval_requested', {
+      approval: record,
+      pendingCount: this.db.listToolApprovals({ status: 'pending', limit: 100 }).length
+    });
+    const waitMs = Math.max(500.0, Math.min(600_000.0, input.timeoutMs ?? 120_000.0));
+    return await new Promise<{ approved: boolean; note?: string | null; approvalId: string }>((resolve) => {
+      let onAbort = () => {};
+      const cleanup = () => {
+        const entry = this.pendingApprovals.get(record.id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pendingApprovals.delete(record.id);
+        }
+        input.signal?.removeEventListener('abort', onAbort);
+      };
+      onAbort = () => {
+        cleanup();
+        this.db.resolveToolApproval(record.id, 'expired', 'system', 'Task aborted while waiting for approval');
+        resolve({ approved: false, note: 'Task aborted', approvalId: record.id });
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        const expired = this.db.resolveToolApproval(record.id, 'expired', 'system', 'Approval request timed out');
+        if (expired) {
+          this.broadcast('tool_approval_resolved', {
+            approval: expired,
+            pendingCount: this.db.listToolApprovals({ status: 'pending', limit: 100 }).length
+          });
+        }
+        resolve({ approved: false, note: 'Approval timed out', approvalId: record.id });
+      }, waitMs);
+      timer.unref?.();
+      this.pendingApprovals.set(record.id, {
+        timer,
+        resolve: (res) => {
+          cleanup();
+          resolve(res);
+        }
+      });
+      if (input.signal?.aborted) {
+        onAbort();
+      } else {
+        input.signal?.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  }
+
+  resolveToolApproval(
+    approvalId: string,
+    decision: 'approved' | 'denied',
+    decidedBy: string,
+    note?: string | null
+  ): ToolApprovalRecord | null {
+    const resolved = this.db.resolveToolApproval(approvalId, decision, decidedBy, note);
+    if (!resolved) return null;
+    const pending = this.pendingApprovals.get(approvalId);
+    if (pending) {
+      pending.resolve({ approved: decision === 'approved', note: resolved.decisionNote, approvalId });
+    }
+    this.broadcast('tool_approval_resolved', {
+      approval: resolved,
+      pendingCount: this.db.listToolApprovals({ status: 'pending', limit: 100 }).length
+    });
+    return resolved;
   }
 
   getConcurrencyConfig(): ConcurrencyConfig {
@@ -875,6 +1002,7 @@ export class QueueManager extends EventEmitter {
         liveSearch: task.liveSearch,
         attachments: task.attachments,
         projectDirectory: session?.projectDirectory,
+        projectId: session?.projectId ?? null,
         projectName: session?.projectName,
         sessionId: task.sessionId,
         taskId: task.id,
@@ -886,6 +1014,7 @@ export class QueueManager extends EventEmitter {
         internalMcp: mcpLease ? { url: mcpLease.url, token: mcpLease.token } : undefined,
         onHostActionsChanged: () => this.notifyHostActionsChanged(),
         onJobWatchesChanged: () => this.notifyJobWatchesChanged(),
+        requestToolApproval: (req) => this.requestToolApproval(req),
         listActiveSessions: (limit) => this.listActiveSessionSummaries(task.sessionId, limit),
         interSessionInject: (targetSessionId, message, mode) =>
           this.injectSessionMessage({
@@ -919,6 +1048,22 @@ export class QueueManager extends EventEmitter {
           },
           onFileRef: (filePath) => {
             this.emitTaskEvent(task.id, 'file_ref', { path: filePath });
+          },
+          onToolMetric: (metric) => {
+            try {
+              this.db.recordToolExecution({
+                taskId: task.id,
+                sessionId: task.sessionId,
+                projectId: session?.projectId ?? null,
+                toolName: metric.toolName,
+                category: metric.category,
+                status: metric.status,
+                durationMs: metric.durationMs,
+                errorSummary: metric.errorSummary ?? null
+              });
+            } catch {
+              # Best-effort telemetry recording
+            }
           },
           onUsage: (usage, meta) => {
             const estimatedCostUsd = estimateTokenCostUsd(meta.model, usage);
@@ -1060,6 +1205,13 @@ export class QueueManager extends EventEmitter {
   }
 
   private broadcast(event: string, data: Record<string, unknown>): void {
-    this.emit('stream', { event, data } satisfies DaemonStreamEvent);
+    let eventId: number | undefined;
+    try {
+      const logged = this.db.appendStreamEvent(event, data);
+      eventId = logged.id;
+    } catch {
+      # Best-effort journal write (e.g. if DB is closing during shutdown)
+    }
+    this.emit('stream', { eventId, event, data } satisfies DaemonStreamEvent);
   }
 }

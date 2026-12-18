@@ -1,0 +1,331 @@
+import type http from 'node:http';
+import type { DaemonDatabase } from '../db/database.js';
+import type { RuntimeKeyVault } from '../crypto/vault.js';
+import type { WorkspaceManager } from '../files/workspace.js';
+import type { QueueManager } from '../queue/manager.js';
+import type { ModelCatalog } from '../agent/catalog.js';
+import type { PushNotifier } from '../push.js';
+import type { JsonRpcRequest, McpHandler } from '../mcp/handler.js';
+import { inspectProviders } from '../agent/providers.js';
+import { buildFailureDiagnostic } from '../agent/checkpoints.js';
+import { saveAttachments } from '../files/attachments.js';
+import type { AuthScope } from '../crypto/webauthn.js';
+import { MCP_READ_ONLY_TOOLS, readJsonBody, sendJson, type AuthContext } from '../http-utils.js';
+
+export interface QueueRouteDeps {
+  db: DaemonDatabase;
+  vault: RuntimeKeyVault;
+  workspace: WorkspaceManager;
+  queue: QueueManager;
+  catalog: ModelCatalog;
+  mcp: McpHandler;
+  push?: PushNotifier;
+  requireScope: (auth: AuthContext, required: AuthScope, res: http.ServerResponse) => boolean;
+  unlockVaultWithAuth: (auth: AuthContext, opts?: { passphrase?: string; prfKey?: string; unlockKey?: string }) => void;
+}
+
+async func handleQueueEnqueue(
+  deps: QueueRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  auth: AuthContext
+): Promise<void> {
+  if (!deps.requireScope(auth, 'queue:manage', res)) return;
+  const body = await readJsonBody(req, 15 * 1024 * 1024);
+  const headerIdemp = req.headers['x-idempotency-key'];
+  const clientRequestId = typeof body.clientRequestId === 'string' && body.clientRequestId.trim()
+    ? body.clientRequestId.trim()
+    : typeof headerIdemp === 'string' && headerIdemp.trim()
+      ? headerIdemp.trim()
+      : undefined;
+  if (clientRequestId) {
+    const existing = deps.db.getTaskByClientRequestId(clientRequestId);
+    if (existing) {
+      if (!deps.vault.isUnlocked() && auth.unlockKey) {
+        try { deps.unlockVaultWithAuth(auth); } catch { /* ignore */ }
+      }
+      deps.queue.triggerWorker();
+      sendJson(res, 200, { task: existing, deduplicated: true });
+      return;
+    }
+  }
+  if (typeof body.model === 'string') deps.catalog.validate(body.model.trim(), body.effort);
+  const locked = !deps.vault.isUnlocked();
+  if (locked) {
+    if (!auth.unlockKey) { sendJson(res, 403, { error: 'Vault locked: unlock key or passphrase required to decrypt API key' }); return; }
+    deps.unlockVaultWithAuth(auth);
+  }
+  let batch: ReturnType<typeof saveAttachments> | undefined;
+  let task;
+  try {
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined;
+    if (body.attachments !== undefined) {
+      const session = sessionId && deps.db.getSession(sessionId);
+      if (!session) throw new Error('Attachments require a session.');
+      batch = saveAttachments(deps.workspace, session.projectDirectory, body.attachments);
+    }
+    task = deps.queue.enqueue({
+      prompt: String(body.prompt ?? ''),
+      clientCn: auth.clientCn,
+      sessionId,
+      notifyFingerprint: auth.fingerprint,
+      liveSearch: body.liveSearch === true,
+      attachments: batch?.attachments,
+      model: typeof body.model === 'string' ? body.model : undefined,
+      effort: typeof body.effort === 'string' ? body.effort : undefined,
+      thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined,
+      clientRequestId,
+      executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
+      hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+      hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+      peerId: typeof body.peerId === 'string' ? body.peerId : undefined
+    });
+  } catch (error) {
+    if (locked) deps.vault.lock();
+    batch?.discard();
+    throw error;
+  }
+  deps.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_enqueue', task.id);
+  sendJson(res, 201, { task });
+}
+
+async func handlePlatformAndFederationRoutes(
+  deps: QueueRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (pathname === '/mcp' && method === 'POST') {
+    const body = (await readJsonBody(req)) as unknown as JsonRpcRequest;
+    const toolName = body.method === 'tools/call' ? String((body.params as Record<string, unknown> | undefined)?.name ?? '') : '';
+    const isReadOnlyMcp =
+      body.method === 'initialize' || body.method === 'ping' || body.method === 'notifications/initialized' ||
+      body.method === 'tools/list' || (body.method === 'tools/call' && MCP_READ_ONLY_TOOLS.has(toolName));
+    if (!deps.requireScope(auth, isReadOnlyMcp ? 'mcp:read' : 'mcp:write', res)) return true;
+    const response = await deps.mcp.handle(body, auth);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'mcp', body.method);
+    if (response === null) { res.writeHead(202); res.end(); return true; }
+    sendJson(res, 200, response);
+    return true;
+  }
+  if (pathname === '/api/push') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.push) { sendJson(res, 503, { error: 'Push is unavailable on this server.' }); return true; }
+    if (method === 'PUT') {
+      const body = await readJsonBody(req, 8192);
+      deps.push.subscribe(auth.fingerprint, body.subscription);
+    } else if (method === 'DELETE') {
+      deps.push.unsubscribe(auth.fingerprint);
+    } else if (method !== 'GET') {
+      sendJson(res, 405, { error: 'Method not allowed' });
+      return true;
+    }
+    sendJson(res, 200, deps.push.info(auth.fingerprint));
+    return true;
+  }
+  if (pathname === '/api/providers' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const vaultStatus = deps.vault.getStatus();
+    sendJson(res, 200, {
+      providers: inspectProviders({ apiKeyConfigured: vaultStatus.geminiConfigured, codexConfigured: vaultStatus.codexConfigured, providerKeyNames: vaultStatus.providerKeyNames })
+    });
+    return true;
+  }
+  if (pathname === '/api/models' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    sendJson(res, 200, await deps.catalog.read(deps.vault, deps.queue, auth.fingerprint, auth.unlockKey, url.searchParams.get('refresh') === '1'));
+    return true;
+  }
+  if (pathname === '/api/federation' && method === 'GET') {
+    sendJson(res, 200, { federation: deps.queue.getFederationSummary() });
+    return true;
+  }
+  if (pathname === '/api/federation/peers/heartbeat' && method === 'POST') {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const body = await readJsonBody(req);
+    const peer = deps.db.upsertFederationPeer({
+      peerId: String(body.peerId ?? ''),
+      hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+      hostOs: typeof body.hostOs === 'string' ? body.hostOs : undefined,
+      status: body.status === 'idle' || body.status === 'offline' || body.status === 'online' ? body.status : 'online',
+      arch: typeof body.arch === 'string' ? body.arch : null,
+      agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined
+    });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'federation_peer_heartbeat', `${peer.peerId}:${peer.hostOs}:${peer.status}`);
+    deps.queue.notifyFederationChanged();
+    sendJson(res, 200, { peer, federation: deps.queue.getFederationSummary() });
+    return true;
+  }
+  const fedPeerMatch = /^\/api\/federation\/peers\/([^/]+)$/.exec(pathname);
+  if (fedPeerMatch && method === 'DELETE') {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const peerId = decodeURIComponent(fedPeerMatch[1]);
+    if (!deps.db.deleteFederationPeer(peerId)) { sendJson(res, 404, { error: 'Federation peer not found' }); return true; }
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'federation_peer_delete', peerId);
+    deps.queue.notifyFederationChanged();
+    sendJson(res, 200, { deleted: peerId, federation: deps.queue.getFederationSummary() });
+    return true;
+  }
+  return false;
+}
+
+async func handleTaskItemRoutes(
+  deps: QueueRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  const taskStepsMatch = /^\/api\/queue\/([^/]+)\/steps$/.exec(pathname);
+  if (taskStepsMatch && method === 'GET') {
+    const taskId = decodeURIComponent(taskStepsMatch[1]);
+    const task = deps.db.getTask(taskId);
+    if (!task) { sendJson(res, 404, { error: 'Task not found' }); return true; }
+    sendJson(res, 200, { taskId, steps: deps.db.listTaskStepSnapshots(taskId) });
+    return true;
+  }
+
+  const taskReplayMatch = /^\/api\/queue\/([^/]+)\/replay$/.exec(pathname);
+  if (taskReplayMatch && method === 'POST') {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const taskId = decodeURIComponent(taskReplayMatch[1]);
+    const body = await readJsonBody(req, 32_768);
+    if (!deps.vault.isUnlocked()) {
+      if (!auth.unlockKey) { sendJson(res, 403, { error: 'Vault locked: unlock key required' }); return true; }
+      deps.unlockVaultWithAuth(auth);
+    }
+    const replayed = deps.queue.replayTask(taskId, {
+      promptOverride: typeof body.promptOverride === 'string' ? body.promptOverride : undefined,
+      model: typeof body.model === 'string' ? body.model : undefined,
+      effort: typeof body.effort === 'string' ? body.effort : undefined,
+      sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+      clientCn: auth.clientCn,
+      notifyFingerprint: auth.fingerprint
+    });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_replay', `${taskId}->${replayed.id}`);
+    sendJson(res, 201, { task: replayed, replayedFromTaskId: taskId });
+    return true;
+  }
+
+  const taskMatch = /^\/api\/queue\/([^/]+)$/.exec(pathname);
+  if (taskMatch) {
+    const taskId = decodeURIComponent(taskMatch[1]);
+    if (method === 'GET') {
+      const detail = deps.queue.getTaskDetail(taskId);
+      if (!detail) { sendJson(res, 404, { error: 'Task not found' }); return true; }
+      const steps = deps.db.listTaskStepSnapshots(taskId);
+      const diagnostic = detail.status === 'failed' || detail.error ? buildFailureDiagnostic(detail.error, detail.events) : null;
+      sendJson(res, 200, { task: { ...detail, steps, diagnostic } });
+      return true;
+    }
+    if (method === 'DELETE') {
+      if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+      if (url.searchParams.has('cancelOnly') && deps.db.getTask(taskId)?.status !== 'running') {
+        sendJson(res, 409, { error: 'Task is no longer running' });
+        return true;
+      }
+      const result = deps.queue.deleteOrCancel(taskId);
+      deps.db.logAudit(auth.fingerprint, auth.clientCn, `queue_${result.action}`, taskId);
+      sendJson(res, 200, result);
+      return true;
+    }
+  }
+
+  const taskHostMatch = /^\/api\/queue\/([^/]+)\/host$/.exec(pathname);
+  if (taskHostMatch && method === 'PATCH') {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const taskId = decodeURIComponent(taskHostMatch[1]);
+    const body = await readJsonBody(req);
+    const task = deps.queue.setTaskExecutionHost(taskId, {
+      executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
+      hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
+      hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
+      peerId: typeof body.peerId === 'string' ? body.peerId : null
+    });
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_host_update', `${task.id}:${task.executionTarget}:${task.hostName}`);
+    sendJson(res, 200, { task, federation: deps.queue.getFederationSummary() });
+    return true;
+  }
+
+  const steerMatch = /^\/api\/queue\/([^/]+)\/steer$/.exec(pathname);
+  if (steerMatch && method === 'POST') {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const taskId = decodeURIComponent(steerMatch[1]);
+    const body = await readJsonBody(req);
+    const headerIdemp = req.headers['x-idempotency-key'];
+    const clientRequestId = typeof body.clientRequestId === 'string' && body.clientRequestId.trim()
+      ? body.clientRequestId.trim()
+      : typeof headerIdemp === 'string' && headerIdemp.trim()
+        ? headerIdemp.trim()
+        : undefined;
+    const steering = deps.queue.steer(taskId, String(body.message ?? ''), clientRequestId);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_steer', taskId);
+    sendJson(res, 201, { steering });
+    return true;
+  }
+
+  const retryNowMatch = /^\/api\/queue\/([^/]+)\/retry-now$/.exec(pathname);
+  if (retryNowMatch && method === 'POST') {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const taskId = decodeURIComponent(retryNowMatch[1]);
+    if (!deps.vault.isUnlocked()) {
+      if (!auth.unlockKey) { sendJson(res, 403, { error: 'Vault locked: unlock key required' }); return true; }
+      deps.unlockVaultWithAuth(auth);
+    }
+    const task = deps.queue.retryNow(taskId);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_retry_now', taskId);
+    sendJson(res, 200, { task });
+    return true;
+  }
+
+  return false;
+}
+
+export async func handleQueueAndPlatformRoutes(
+  deps: QueueRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (await handlePlatformAndFederationRoutes(deps, req, res, url, pathname, method, auth)) return true;
+
+  if (pathname === '/api/queue' && method === 'GET') {
+    const limit = Number(url.searchParams.get('limit') ?? '100');
+    const sessionId = url.searchParams.get('sessionId') ?? undefined;
+    const recentCompletedRaw = Number(url.searchParams.get('includeRecentCompleted') ?? '0');
+    const includeRecentCompleted = Number.isFinite(recentCompletedRaw) && recentCompletedRaw > 0.0 ? recentCompletedRaw : 0.0;
+    sendJson(res, 200, {
+      tasks: deps.queue.listTasks(Number.isFinite(limit) ? limit : 100.0, sessionId, includeRecentCompleted),
+      activeTaskId: deps.queue.getActiveTaskId(),
+      activeTaskIds: deps.queue.getActiveTaskIds(),
+      concurrency: deps.queue.getConcurrencyConfig(),
+      federation: deps.queue.getFederationSummary(),
+      vault: deps.vault.getStatus()
+    });
+    return true;
+  }
+  if (pathname === '/api/queue' && method === 'POST') {
+    await handleQueueEnqueue(deps, req, res, auth);
+    return true;
+  }
+  if ((pathname === '/api/queue/reorder' && method === 'PATCH') || (pathname === '/api/tasks/reorder' && method === 'POST')) {
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const body = await readJsonBody(req);
+    const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds.map(String) : [];
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    const tasks = deps.queue.reorder(orderedIds, sessionId);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_reorder', orderedIds.join(','));
+    sendJson(res, 200, { tasks });
+    return true;
+  }
+
+  return await handleTaskItemRoutes(deps, req, res, url, pathname, method, auth);
+}

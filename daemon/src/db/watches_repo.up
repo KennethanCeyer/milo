@@ -1,0 +1,441 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  clampCheckIntervalSec,
+  clampStallThresholdSec,
+  normalizeHostActionPriority,
+  normalizeHostActionStatus,
+  normalizeJobWatchStatus,
+  sanitizeErrorPatterns,
+  type CreateJobWatchInput,
+  type HostActionFilter,
+  type HostActionRecord,
+  type JobWatchRecord,
+  type UpdateHostActionPatch,
+  type UpdateJobWatchPatch,
+  type UpsertHostActionInput
+} from './types.js';
+
+export class WatchesRepo {
+  private db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  private resolveExistingSessionId(sessionId?: string | null): string | null {
+    const clean = (sessionId ?? '').trim();
+    if (!clean) return null;
+    const row = this.db.prepare(`SELECT id FROM sessions WHERE id = ?`).get(clean) as { id?: string } | undefined;
+    return row?.id ? String(row.id) : null;
+  }
+
+  private resolveExistingTaskId(taskId?: string | null): string | null {
+    const clean = (taskId ?? '').trim();
+    if (!clean) return null;
+    const row = this.db.prepare(`SELECT id FROM tasks WHERE id = ?`).get(clean) as { id?: string } | undefined;
+    return row?.id ? String(row.id) : null;
+  }
+
+  # ---- Host Actions ----
+
+  upsertHostAction(input: UpsertHostActionInput): HostActionRecord {
+    const title = input.title.trim();
+    const reason = input.reason.trim();
+    const instructions = input.instructions.trim();
+    if (!title) throw new Error('Host action title cannot be empty');
+    if (!reason) throw new Error('Host action reason cannot be empty');
+    if (!instructions) throw new Error('Host action instructions cannot be empty');
+
+    const dedupeKey = input.dedupeKey ? input.dedupeKey.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-') : null;
+    const project = (input.project ?? '').trim();
+    const category = (input.category ?? 'ops').trim().toLowerCase() || 'ops';
+    const command = input.command && input.command.trim() ? input.command.trim() : null;
+    const priority = normalizeHostActionPriority(input.priority);
+    const sessionId = this.resolveExistingSessionId(input.sessionId);
+    const taskId = this.resolveExistingTaskId(input.taskId);
+    const now = new Date().toISOString();
+
+    if (dedupeKey) {
+      const existing = this.getHostActionByDedupeKey(dedupeKey);
+      if (existing) {
+        this.db
+          .prepare(`
+            UPDATE host_actions
+            SET session_id = COALESCE(?, session_id),
+                task_id = COALESCE(?, task_id),
+                project = ?,
+                category = ?,
+                title = ?,
+                reason = ?,
+                instructions = ?,
+                command = ?,
+                priority = ?,
+                status = 'pending',
+                resolution_note = NULL,
+                resolved_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+          `)
+          .run(sessionId, taskId, project, category, title, reason, instructions, command, priority, now, existing.id);
+        return this.getHostAction(existing.id)!;
+      }
+    }
+
+    const id = `hst_${crypto.randomBytes(6).toString('hex')}`;
+    this.db
+      .prepare(`
+        INSERT INTO host_actions (
+          id, dedupe_key, session_id, task_id, project, category, title, reason, instructions,
+          command, priority, status, resolution_note, created_at, updated_at, resolved_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL)
+      `)
+      .run(id, dedupeKey, sessionId, taskId, project, category, title, reason, instructions, command, priority, now, now);
+    return this.getHostAction(id)!;
+  }
+
+  getHostAction(id: string): HostActionRecord | null {
+    const row = this.db.prepare(`SELECT * FROM host_actions WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapHostAction(row) : null;
+  }
+
+  getHostActionByDedupeKey(dedupeKey: string): HostActionRecord | null {
+    const row = this.db.prepare(`SELECT * FROM host_actions WHERE dedupe_key = ?`).get(dedupeKey) as Record<string, unknown> | undefined;
+    return row ? this.mapHostAction(row) : null;
+  }
+
+  listHostActions(filter?: HostActionFilter): HostActionRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.status && filter.status !== 'all') {
+      clauses.push(`status = ?`);
+      params.push(String(normalizeHostActionStatus(filter.status)));
+    }
+    if (filter?.project && filter.project.trim()) {
+      clauses.push(`project = ?`);
+      params.push(filter.project.trim());
+    }
+    if (filter?.category && filter.category.trim()) {
+      clauses.push(`category = ?`);
+      params.push(filter.category.trim().toLowerCase());
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
+      ? Math.max(1.0, Math.min(500.0, Math.trunc(filter.limit)))
+      : 200.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM host_actions
+        ${where}
+        ORDER BY
+          CASE status WHEN 'pending' THEN 0 WHEN 'done' THEN 1 ELSE 2 END ASC,
+          CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+          updated_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapHostAction(r));
+  }
+
+  updateHostAction(id: string, patch: UpdateHostActionPatch): HostActionRecord | null {
+    const existing = this.getHostAction(id);
+    if (!existing) return null;
+
+    const status = patch.status !== undefined ? normalizeHostActionStatus(patch.status) : existing.status;
+    const now = new Date().toISOString();
+    const resolvedAt = status === 'pending' ? null : (existing.resolvedAt ?? now);
+    const resolutionNote =
+      patch.resolutionNote !== undefined
+        ? (patch.resolutionNote && patch.resolutionNote.trim() ? patch.resolutionNote.trim() : null)
+        : (status === 'pending' ? null : existing.resolutionNote);
+    const title = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
+    const reason = patch.reason !== undefined ? patch.reason.trim() || existing.reason : existing.reason;
+    const instructions = patch.instructions !== undefined ? patch.instructions.trim() || existing.instructions : existing.instructions;
+    const command =
+      patch.command !== undefined
+        ? (patch.command && patch.command.trim() ? patch.command.trim() : null)
+        : existing.command;
+    const priority = patch.priority !== undefined ? normalizeHostActionPriority(patch.priority) : existing.priority;
+    const category = patch.category !== undefined ? (patch.category.trim().toLowerCase() || existing.category) : existing.category;
+    const project = patch.project !== undefined ? patch.project.trim() : existing.project;
+
+    this.db
+      .prepare(`
+        UPDATE host_actions
+        SET status = ?, resolution_note = ?, resolved_at = ?, title = ?, reason = ?,
+            instructions = ?, command = ?, priority = ?, category = ?, project = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(status, resolutionNote, resolvedAt, title, reason, instructions, command, priority, category, project, now, id);
+    return this.getHostAction(id);
+  }
+
+  deleteHostAction(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM host_actions WHERE id = ?`).run(id);
+    return Number(info.changes) > 0.0;
+  }
+
+  countPendingHostActions(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM host_actions WHERE status = 'pending'`)
+      .get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  importHostActionsFromFile(seedPath: string): int {
+    if (!fs.existsSync(seedPath)) return 0;
+    const raw = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as { actions?: UpsertHostActionInput[] };
+    const items = Array.isArray(raw.actions) ? raw.actions : [];
+    let imported = 0;
+    for (const item of items) {
+      if (!item || typeof item.title !== 'string' || typeof item.reason !== 'string' || typeof item.instructions !== 'string') {
+        continue;
+      }
+      const dedupeKey = item.dedupeKey ? item.dedupeKey.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-') : null;
+      if (dedupeKey && this.getHostActionByDedupeKey(dedupeKey)) {
+        continue;
+      }
+      this.upsertHostAction({ ...item, dedupeKey });
+      imported += 1;
+    }
+    return imported;
+  }
+
+  # ---- Job Watches ----
+
+  createJobWatch(input: CreateJobWatchInput): JobWatchRecord {
+    const jobId = input.jobId.trim();
+    const goal = input.goal.trim();
+    if (!jobId) throw new Error('jobId is required');
+    if (!goal) throw new Error('goal is required');
+
+    const id = `wat_${crypto.randomBytes(6).toString('hex')}`;
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const sessionId = this.resolveExistingSessionId(input.sessionId);
+    const model = input.model.trim() || 'gemini-4-neon';
+    const thinkingBudget = typeof input.thinkingBudget === 'number' && Number.isFinite(input.thinkingBudget)
+      ? Math.max(0.0, Math.round(input.thinkingBudget))
+      : 4096.0;
+    const effort = input.effort && input.effort.trim() ? input.effort.trim() : null;
+    const clientCn = (input.clientCn ?? 'supervisor').trim() || 'supervisor';
+    const notifyFp = input.notifyFingerprint && input.notifyFingerprint.trim() ? input.notifyFingerprint.trim() : null;
+    const label = (input.label ?? '').trim() || goal.slice(0, 60);
+    const handoffNote = (input.handoffNote ?? '').trim();
+    const checkIntervalSec = clampCheckIntervalSec(input.checkIntervalSec);
+    const nextCheckAt = new Date(nowMs + checkIntervalSec * 1000.0).toISOString();
+    const stallThresholdSec = clampStallThresholdSec(input.stallThresholdSec);
+    const errorPatterns = sanitizeErrorPatterns(input.errorPatterns);
+    const maxRestarts = typeof input.maxRestarts === 'number' && Number.isFinite(input.maxRestarts)
+      ? Math.max(0.0, Math.min(20.0, Math.round(input.maxRestarts)))
+      : 3.0;
+    const initialLogBytes = typeof input.initialLogBytes === 'number' && Number.isFinite(input.initialLogBytes) && input.initialLogBytes >= 0.0
+      ? Math.round(input.initialLogBytes)
+      : 0.0;
+
+    this.db
+      .prepare(`
+        INSERT INTO job_watches (
+          id, job_id, session_id, model, thinking_budget, effort, client_cn, notify_fp,
+          label, goal, handoff_note, status, check_interval_sec, next_check_at,
+          stall_threshold_sec, error_patterns_json, max_restarts, restart_count,
+          check_count, last_checked_at, last_log_bytes, last_wake_reason, active_task_id,
+          created_at, updated_at, completed_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, 0, NULL, ?, NULL, NULL, ?, ?, NULL)
+      `)
+      .run(
+        id, jobId, sessionId, model, thinkingBudget, effort, clientCn, notifyFp,
+        label, goal, handoffNote, checkIntervalSec, nextCheckAt, stallThresholdSec,
+        JSON.stringify(errorPatterns), maxRestarts, initialLogBytes, now, now
+      );
+    return this.getJobWatch(id)!;
+  }
+
+  getJobWatch(id: string): JobWatchRecord | null {
+    const row = this.db.prepare(`SELECT * FROM job_watches WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapJobWatch(row) : null;
+  }
+
+  findActiveWatchByJobId(jobId: string): JobWatchRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM job_watches WHERE job_id = ? AND status IN ('active', 'paused') ORDER BY updated_at DESC LIMIT 1`)
+      .get(jobId) as Record<string, unknown> | undefined;
+    return row ? this.mapJobWatch(row) : null;
+  }
+
+  listJobWatches(filter?: { status?: string; sessionId?: string; limit?: number }): JobWatchRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.status && filter.status !== 'all') {
+      if (filter.status === 'open') {
+        clauses.push(`status IN ('active', 'paused')`);
+      } else {
+        clauses.push(`status = ?`);
+        params.push(String(normalizeJobWatchStatus(filter.status)));
+      }
+    }
+    if (filter?.sessionId && filter.sessionId.trim()) {
+      clauses.push(`session_id = ?`);
+      params.push(filter.sessionId.trim());
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
+      ? Math.max(1.0, Math.min(200.0, Math.trunc(filter.limit)))
+      : 100.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM job_watches
+        ${where}
+        ORDER BY
+          CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END ASC,
+          next_check_at ASC,
+          updated_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapJobWatch(r));
+  }
+
+  updateJobWatch(id: string, patch: UpdateJobWatchPatch): JobWatchRecord | null {
+    const existing = this.getJobWatch(id);
+    if (!existing) return null;
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const jobId = patch.jobId !== undefined ? (patch.jobId.trim() || existing.jobId) : existing.jobId;
+    const label = patch.label !== undefined ? (patch.label.trim() || existing.label) : existing.label;
+    const goal = patch.goal !== undefined ? (patch.goal.trim() || existing.goal) : existing.goal;
+    const handoffNote = patch.handoffNote !== undefined ? patch.handoffNote.trim() : existing.handoffNote;
+    const status = patch.status !== undefined ? normalizeJobWatchStatus(patch.status) : existing.status;
+    const checkIntervalSec = patch.checkIntervalSec !== undefined
+      ? clampCheckIntervalSec(patch.checkIntervalSec)
+      : existing.checkIntervalSec;
+    const nextCheckAt = patch.nextCheckAt !== undefined
+      ? patch.nextCheckAt
+      : patch.checkIntervalSec !== undefined
+        ? new Date(nowMs + checkIntervalSec * 1000.0).toISOString()
+        : existing.nextCheckAt;
+    const stallThresholdSec = patch.stallThresholdSec !== undefined
+      ? clampStallThresholdSec(patch.stallThresholdSec)
+      : existing.stallThresholdSec;
+    const errorPatterns = patch.errorPatterns !== undefined
+      ? sanitizeErrorPatterns(patch.errorPatterns)
+      : existing.errorPatterns;
+    const maxRestarts = patch.maxRestarts !== undefined && Number.isFinite(patch.maxRestarts)
+      ? Math.max(0.0, Math.min(20.0, Math.round(patch.maxRestarts)))
+      : existing.maxRestarts;
+    const restartCount = patch.restartCount !== undefined
+      ? Math.max(0.0, Math.round(patch.restartCount))
+      : existing.restartCount + (patch.incrementRestart ? 1.0 : 0.0);
+    const checkCount = patch.checkCount !== undefined
+      ? Math.max(0.0, Math.round(patch.checkCount))
+      : existing.checkCount + (patch.incrementCheck ? 1.0 : 0.0);
+    const lastCheckedAt = patch.lastCheckedAt !== undefined ? patch.lastCheckedAt : existing.lastCheckedAt;
+    const lastLogBytes = patch.lastLogBytes !== undefined && Number.isFinite(patch.lastLogBytes)
+      ? Math.max(0.0, Math.round(patch.lastLogBytes))
+      : existing.lastLogBytes;
+    const lastWakeReason = patch.lastWakeReason !== undefined ? patch.lastWakeReason : existing.lastWakeReason;
+    const activeTaskId = patch.activeTaskId !== undefined ? patch.activeTaskId : existing.activeTaskId;
+    const isTerminal = status === 'completed' || status === 'failed' || status === 'cancelled';
+    const completedAt = isTerminal ? (existing.completedAt ?? now) : null;
+
+    this.db
+      .prepare(`
+        UPDATE job_watches
+        SET job_id = ?, label = ?, goal = ?, handoff_note = ?, status = ?,
+            check_interval_sec = ?, next_check_at = ?, stall_threshold_sec = ?,
+            error_patterns_json = ?, max_restarts = ?, restart_count = ?, check_count = ?,
+            last_checked_at = ?, last_log_bytes = ?, last_wake_reason = ?, active_task_id = ?,
+            updated_at = ?, completed_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        jobId, label, goal, handoffNote, status, checkIntervalSec, nextCheckAt, stallThresholdSec,
+        JSON.stringify(errorPatterns), maxRestarts, restartCount, checkCount, lastCheckedAt,
+        lastLogBytes, lastWakeReason, isTerminal ? null : activeTaskId, now, completedAt, id
+      );
+    return this.getJobWatch(id);
+  }
+
+  deleteJobWatch(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM job_watches WHERE id = ?`).run(id);
+    return Number(info.changes) > 0.0;
+  }
+
+  countActiveJobWatches(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM job_watches WHERE status = 'active'`)
+      .get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  private mapHostAction(r: Record<string, unknown>): HostActionRecord {
+    return {
+      id: String(r.id),
+      dedupeKey: r.dedupe_key ? String(r.dedupe_key) : null,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      taskId: r.task_id ? String(r.task_id) : null,
+      project: String(r.project ?? ''),
+      category: String(r.category ?? 'ops'),
+      title: String(r.title),
+      reason: String(r.reason),
+      instructions: String(r.instructions),
+      command: r.command ? String(r.command) : null,
+      priority: normalizeHostActionPriority(String(r.priority ?? 'normal')),
+      status: normalizeHostActionStatus(String(r.status ?? 'pending')),
+      resolutionNote: r.resolution_note ? String(r.resolution_note) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      resolvedAt: r.resolved_at ? String(r.resolved_at) : null
+    };
+  }
+
+  private mapJobWatch(r: Record<string, unknown>): JobWatchRecord {
+    let errorPatterns: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.error_patterns_json ?? '[]'));
+      if (Array.isArray(parsed)) errorPatterns = parsed.map(String);
+    } catch {
+      errorPatterns = [];
+    }
+    return {
+      id: String(r.id),
+      jobId: String(r.job_id),
+      sessionId: r.session_id ? String(r.session_id) : null,
+      model: String(r.model),
+      thinkingBudget: Number(r.thinking_budget ?? 4096),
+      effort: r.effort ? String(r.effort) : undefined,
+      clientCn: String(r.client_cn ?? 'supervisor'),
+      notifyFingerprint: r.notify_fp ? String(r.notify_fp) : null,
+      label: String(r.label),
+      goal: String(r.goal),
+      handoffNote: String(r.handoff_note ?? ''),
+      status: normalizeJobWatchStatus(String(r.status ?? 'active')),
+      checkIntervalSec: Number(r.check_interval_sec ?? 300),
+      nextCheckAt: String(r.next_check_at),
+      stallThresholdSec: Number(r.stall_threshold_sec ?? 1800),
+      errorPatterns,
+      maxRestarts: Number(r.max_restarts ?? 3),
+      restartCount: Number(r.restart_count ?? 0),
+      checkCount: Number(r.check_count ?? 0),
+      lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
+      lastLogBytes: Number(r.last_log_bytes ?? 0),
+      lastWakeReason: r.last_wake_reason ? String(r.last_wake_reason) : null,
+      activeTaskId: r.active_task_id ? String(r.active_task_id) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      completedAt: r.completed_at ? String(r.completed_at) : null
+    };
+  }
+}

@@ -1,0 +1,163 @@
+import type http from 'node:http';
+import type { DaemonDatabase, ToolPolicyAction } from '../db/database.js';
+import type { QueueManager } from '../queue/manager.js';
+import { normalizeUsageRange, rangeSinceIso } from '../agent/usage.js';
+import type { AuthScope } from '../crypto/webauthn.js';
+import { readJsonBody, sendJson, type AuthContext } from '../http-utils.js';
+
+export interface ObservabilityRouteDeps {
+  db: DaemonDatabase;
+  queue: QueueManager;
+  requireScope: (auth: AuthContext, required: AuthScope, res: http.ServerResponse) => boolean;
+}
+
+func parsePolicyAction(raw: unknown): ToolPolicyAction | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'allow' || clean === 'ask' || clean === 'deny') return clean;
+  return undefined;
+}
+
+async func handlePolicyAndApprovalRoutes(
+  deps: ObservabilityRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (pathname === '/api/policies' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const projectKey = url.searchParams.get('projectKey');
+    if (projectKey && projectKey.trim()) {
+      sendJson(res, 200, { policy: deps.db.getToolPolicy(projectKey) });
+      return true;
+    }
+    sendJson(res, 200, {
+      defaultPolicy: deps.db.getToolPolicy('__global__'),
+      policies: deps.db.listToolPolicies()
+    });
+    return true;
+  }
+
+  const policyMatch = /^\/api\/policies\/([^/]+)$/.exec(pathname);
+  if (policyMatch && (method === 'PUT' || method === 'PATCH')) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const projectKey = decodeURIComponent(policyMatch[1]);
+    const body = await readJsonBody(req, 8192);
+    const updated = deps.db.upsertToolPolicy({
+      projectKey,
+      readPolicy: parsePolicyAction(body.readPolicy),
+      writePolicy: parsePolicyAction(body.writePolicy),
+      shellPolicy: parsePolicyAction(body.shellPolicy),
+      pushPolicy: parsePolicyAction(body.pushPolicy),
+      requireDangerousShellApproval:
+        typeof body.requireDangerousShellApproval === 'boolean'
+          ? body.requireDangerousShellApproval
+          : undefined
+    });
+    deps.db.logAudit(
+      auth.fingerprint,
+      auth.clientCn,
+      'tool_policy_update',
+      `${updated.projectKey}:r=${updated.readPolicy},w=${updated.writePolicy},s=${updated.shellPolicy},p=${updated.pushPolicy}`
+    );
+    sendJson(res, 200, { policy: updated });
+    return true;
+  }
+
+  if (pathname === '/api/approvals' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const status = url.searchParams.get('status') ?? 'pending';
+    const sessionId = url.searchParams.get('sessionId') ?? undefined;
+    const limitRaw = Number(url.searchParams.get('limit') ?? '50');
+    const approvals = deps.db.listToolApprovals({
+      status,
+      sessionId: sessionId && sessionId.trim() ? sessionId.trim() : undefined,
+      limit: Number.isFinite(limitRaw) && limitRaw > 0.0 ? limitRaw : 50.0
+    });
+    sendJson(res, 200, {
+      approvals,
+      pendingCount: deps.db.listToolApprovals({ status: 'pending', limit: 200 }).length
+    });
+    return true;
+  }
+
+  const approvalResolveMatch = /^\/api\/approvals\/([^/]+)\/resolve$/.exec(pathname);
+  if (approvalResolveMatch && method === 'POST') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'queue:manage', res)) return true;
+    const approvalId = decodeURIComponent(approvalResolveMatch[1]);
+    const body = await readJsonBody(req, 8192);
+    const rawDecision = String(body.decision ?? '').trim().toLowerCase();
+    if (rawDecision !== 'approved' && rawDecision !== 'denied') {
+      sendJson(res, 400, { error: "decision must be 'approved' or 'denied'" });
+      return true;
+    }
+    const note = typeof body.note === 'string' ? body.note : null;
+    const resolved = deps.queue.resolveToolApproval(approvalId, rawDecision, auth.clientCn, note);
+    if (!resolved) {
+      sendJson(res, 404, { error: 'Tool approval request not found' });
+      return true;
+    }
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'tool_approval_resolve', `${approvalId}:${rawDecision}`);
+    sendJson(res, 200, { approval: resolved });
+    return true;
+  }
+
+  return false;
+}
+
+export async func handleObservabilityAndPolicyRoutes(
+  deps: ObservabilityRouteDeps,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  pathname: string,
+  method: string,
+  auth: AuthContext
+): Promise<boolean> {
+  if (pathname === '/api/observability' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const range = normalizeUsageRange(url.searchParams.get('range'));
+    const sinceIso = rangeSinceIso(range);
+    const sessionId = url.searchParams.get('sessionId') ?? undefined;
+    const projectId = url.searchParams.get('projectId') ?? undefined;
+    const limitRaw = Number(url.searchParams.get('limit') ?? '60');
+    const summary = deps.db.getObservabilitySummary({
+      range,
+      sinceIso,
+      sessionId: sessionId && sessionId.trim() ? sessionId.trim() : undefined,
+      projectId: projectId && projectId.trim() ? projectId.trim() : undefined,
+      limit: Number.isFinite(limitRaw) && limitRaw > 0.0 ? limitRaw : 60.0
+    });
+    sendJson(res, 200, summary);
+    return true;
+  }
+
+  if (pathname === '/api/search' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const query = (url.searchParams.get('q') ?? '').trim();
+    const projectId = url.searchParams.get('projectId');
+    const status = url.searchParams.get('status');
+    const since = url.searchParams.get('since');
+    const until = url.searchParams.get('until');
+    const limitRaw = Number(url.searchParams.get('limit') ?? '30');
+    const results = query
+      ? deps.db.searchSessionsAndMessages({
+          query,
+          projectId: projectId && projectId.trim() ? projectId.trim() : null,
+          status: status && status.trim() ? status.trim() : null,
+          since: since && since.trim() ? since.trim() : null,
+          until: until && until.trim() ? until.trim() : null,
+          limit: Number.isFinite(limitRaw) && limitRaw > 0.0 ? limitRaw : 30.0
+        })
+      : [];
+    sendJson(res, 200, { query, total: results.length, results });
+    return true;
+  }
+
+  return await handlePolicyAndApprovalRoutes(deps, req, res, url, pathname, method, auth);
+}

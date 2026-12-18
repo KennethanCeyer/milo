@@ -1,0 +1,349 @@
+import os from 'node:os';
+import path from 'node:path';
+import type { WorkspaceManager } from '../files/workspace.js';
+import { getEnvFirst } from './providers.js';
+import { BackgroundJobManager } from './jobs.js';
+import { sleepAbortable } from './errors.js';
+import { buildSafeEnv, runShellCommand } from './shell.js';
+import { classifyToolCategory, evaluateToolPolicy } from './guardrails.js';
+import {
+  tryExecuteOrchestrationOrFederationTool,
+  type ToolExecutionContext
+} from './orchestration-tools.js';
+
+export {
+  MAX_AGENT_ENQUEUES_PER_TASK,
+  type SessionQueueOrchestrator,
+  type ToolExecutionContext
+} from './orchestration-tools.js';
+
+func defaultJobsManager(workspace: WorkspaceManager): BackgroundJobManager {
+  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+  const base = dataDir
+    ? path.join(dataDir, 'jobs')
+    : path.join(os.tmpdir(), 'milo-jobs', path.basename(workspace.rootDir));
+  return new BackgroundJobManager(base);
+}
+
+async func execFileOrShellTool(
+  workspace: WorkspaceManager,
+  name: string,
+  args: Record<string, unknown>,
+  onFileRef?: (p: string) => void,
+  ctx?: ToolExecutionContext
+): Promise<Record<string, unknown> | null> {
+  if (name === 'list_files') {
+    const rel = typeof args.path === 'string' ? args.path : '';
+    return { ok: true, path: rel, entries: workspace.listDirectory(rel) };
+  }
+  if (name === 'read_file') {
+    const { entry, content } = workspace.readTextFile(String(args.path ?? ''));
+    onFileRef?.(entry.path);
+    return { ok: true, path: entry.path, content };
+  }
+  if (name === 'write_file') {
+    const entry = workspace.writeTextFile(String(args.path ?? ''), String(args.content ?? ''));
+    onFileRef?.(entry.path);
+    return { ok: true, entry };
+  }
+  if (name === 'edit_file') {
+    const entry = workspace.editTextFile(String(args.path ?? ''), String(args.target ?? ''), String(args.replacement ?? ''));
+    onFileRef?.(entry.path);
+    return { ok: true, entry };
+  }
+  if (name === 'delete_file') {
+    const rel = String(args.path ?? '');
+    workspace.deletePath(rel);
+    return { ok: true, deleted: rel };
+  }
+  if (name === 'search_files') {
+    return { ok: true, entries: workspace.searchFiles(String(args.query ?? '')) };
+  }
+  if (name === 'run_command') {
+    const command = String(args.command ?? '').trim();
+    if (!command) return { ok: false, error: 'Empty command' };
+    const runCwd = typeof args.cwd === 'string' && args.cwd.trim() ? workspace.resolveSafe(args.cwd.trim()) : workspace.rootDir;
+    const requestedSec = typeof args.timeoutSeconds === 'number' && Number.isFinite(args.timeoutSeconds)
+      ? Math.max(5.0, Math.min(600.0, args.timeoutSeconds))
+      : 120.0;
+    const res = await runShellCommand({
+      command, cwd: runCwd, env: buildSafeEnv(workspace.rootDir), timeoutMs: requestedSec * 1000.0, signal: ctx?.signal
+    });
+    return { ...res };
+  }
+  if (name === 'git_pull') {
+    const repoPath = String(args.repoPath ?? '').trim();
+    if (!repoPath) return { ok: false, error: 'repoPath is required' };
+    const res = await runShellCommand({
+      command: 'git fetch --all --prune && git pull --ff-only',
+      cwd: workspace.resolveSafe(repoPath),
+      env: buildSafeEnv(workspace.rootDir),
+      timeoutMs: 60_000.0,
+      signal: ctx?.signal
+    });
+    return { ...res, repoPath, stdout: res.stdout.slice(-8000), stderr: res.stderr.slice(-4000) };
+  }
+  if (name === 'git_create_pr') {
+    const repoPath = String(args.repoPath ?? '').trim();
+    const branch = String(args.branch ?? '').trim().replace(/[^a-zA-Z0-9._/-]/g, '');
+    const title = String(args.title ?? '').trim();
+    const body = String(args.body ?? '').trim();
+    const commitMsg = String(args.commitMessage ?? title).trim();
+    const base = typeof args.base === 'string' && args.base.trim() ? args.base.trim().replace(/[^a-zA-Z0-9._/-]/g, '') : '';
+    if (!repoPath || !branch || !title) return { ok: false, error: 'repoPath, branch, and title are required' };
+    const esc = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    const baseFlag = base ? ` --base ${esc(base)}` : '';
+    const cmd = [
+      `git checkout -B ${esc(branch)}`,
+      `git add -A`,
+      `(git diff --cached --quiet || git commit -m ${esc(commitMsg)})`,
+      `git push -u origin ${esc(branch)}`,
+      `gh pr create --title ${esc(title)} --body ${esc(body || title)}${baseFlag}`
+    ].join(' && ');
+    const res = await runShellCommand({
+      command: cmd, cwd: workspace.resolveSafe(repoPath), env: buildSafeEnv(workspace.rootDir), timeoutMs: 90_000.0, signal: ctx?.signal
+    });
+    if (!res.ok) return { ...res, repoPath, branch };
+    const lines = res.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+    const prUrl = lines.find((l) => l.startsWith('https://')) ?? lines[lines.length - 1] ?? '';
+    return { ok: true, repoPath, branch, prUrl, stdout: res.stdout.slice(-4000), stderr: res.stderr.slice(-4000) };
+  }
+  return null;
+}
+
+async func execJobsAndWatchesTool(
+  workspace: WorkspaceManager,
+  name: string,
+  args: Record<string, unknown>,
+  ctx?: ToolExecutionContext
+): Promise<Record<string, unknown> | null> {
+  if (name === 'start_background_job') {
+    const command = String(args.command ?? '').trim();
+    if (!command) return { ok: false, error: 'Empty command' };
+    const runCwd = typeof args.cwd === 'string' && args.cwd.trim() ? workspace.resolveSafe(args.cwd.trim()) : workspace.rootDir;
+    const jobs = ctx?.jobs ?? defaultJobsManager(workspace);
+    return { ok: true, job: jobs.startJob({ command, cwd: runCwd, env: buildSafeEnv(workspace.rootDir), label: typeof args.label === 'string' ? args.label : undefined }) };
+  }
+  if (name === 'check_background_job') {
+    const jobId = String(args.jobId ?? '').trim();
+    if (!jobId) return { ok: false, error: 'jobId is required' };
+    const tailLines = typeof args.tailLines === 'number' && Number.isFinite(args.tailLines) ? int(args.tailLines) : 80;
+    const info = (ctx?.jobs ?? defaultJobsManager(workspace)).inspectJob(jobId, tailLines);
+    return info ? { ok: true, job: info } : { ok: false, error: `Background job not found: ${jobId}` };
+  }
+  if (name === 'stop_background_job') {
+    const jobId = String(args.jobId ?? '').trim();
+    if (!jobId) return { ok: false, error: 'jobId is required' };
+    const info = await (ctx?.jobs ?? defaultJobsManager(workspace)).stopJob(jobId);
+    return info ? { ok: true, job: info } : { ok: false, error: `Background job not found: ${jobId}` };
+  }
+  if (name === 'list_background_jobs') {
+    return { ok: true, jobs: (ctx?.jobs ?? defaultJobsManager(workspace)).listJobs() };
+  }
+  if (name === 'wait_seconds') {
+    const raw = Number(args.seconds ?? 10);
+    const seconds = Number.isFinite(raw) ? Math.max(0.05, Math.min(300.0, raw)) : 10.0;
+    const signal = ctx?.signal ?? new AbortController().signal;
+    const started = Date.now();
+    const outcome = await sleepAbortable(seconds * 1000.0, signal, ctx?.hasPendingSteerings);
+    const waitedSec = Number(((Date.now() - started) / 1000.0).toFixed(2));
+    return { ok: outcome !== 'aborted', outcome, waitedSec, reason: typeof args.reason === 'string' ? args.reason : undefined };
+  }
+  if (name === 'schedule_job_watch') {
+    if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+    const jobId = String(args.jobId ?? '').trim();
+    const goal = String(args.goal ?? '').trim();
+    if (!jobId || !goal) return { ok: false, error: 'jobId and goal are required' };
+    const info = (ctx?.jobs ?? defaultJobsManager(workspace)).inspectJob(jobId, 20);
+    if (!info) return { ok: false, error: `Background job not found: ${jobId}` };
+    const nextCheckSec = typeof args.nextCheckSeconds === 'number' && Number.isFinite(args.nextCheckSeconds) ? args.nextCheckSeconds : 300.0;
+    const errorPatterns = Array.isArray(args.errorPatterns) ? args.errorPatterns.map((p) => String(p)) : undefined;
+    const existing = ctx.db.findActiveWatchByJobId(jobId);
+    const watch = existing
+      ? ctx.db.updateJobWatch(existing.id, {
+          goal, label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : info.label,
+          handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : undefined,
+          checkIntervalSec: nextCheckSec,
+          stallThresholdSec: typeof args.stallThresholdSeconds === 'number' ? args.stallThresholdSeconds : undefined,
+          errorPatterns, maxRestarts: typeof args.maxRestarts === 'number' ? args.maxRestarts : undefined,
+          status: 'active', lastLogBytes: info.logBytes
+        })!
+      : ctx.db.createJobWatch({
+          jobId, sessionId: ctx.sessionId ?? null, model: ctx.model ?? 'gemini-4-neon',
+          thinkingBudget: ctx.thinkingBudget ?? 4096.0, effort: ctx.effort, clientCn: ctx.clientCn ?? 'supervisor',
+          notifyFingerprint: ctx.notifyFingerprint ?? null,
+          label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : info.label,
+          goal, handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : '',
+          checkIntervalSec: nextCheckSec,
+          stallThresholdSec: typeof args.stallThresholdSeconds === 'number' ? args.stallThresholdSeconds : undefined,
+          errorPatterns, maxRestarts: typeof args.maxRestarts === 'number' ? args.maxRestarts : undefined,
+          initialLogBytes: info.logBytes
+        });
+    ctx.onJobWatchesChanged?.();
+    return { ok: true, watch, job: info };
+  }
+  if (name === 'update_job_watch') {
+    if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+    const watchId = String(args.watchId ?? '').trim();
+    if (!watchId) return { ok: false, error: 'watchId is required' };
+    const jobs = ctx?.jobs ?? defaultJobsManager(workspace);
+    let nextJobLogBytes: number | undefined;
+    let replacementJobId: string | undefined;
+    if (typeof args.jobId === 'string' && args.jobId.trim()) {
+      replacementJobId = args.jobId.trim();
+      const info = jobs.inspectJob(replacementJobId, 20);
+      if (!info) return { ok: false, error: `Background job not found: ${replacementJobId}` };
+      nextJobLogBytes = info.logBytes;
+    }
+    const updated = ctx.db.updateJobWatch(watchId, {
+      jobId: replacementJobId, label: typeof args.label === 'string' ? args.label : undefined,
+      handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : undefined,
+      checkIntervalSec: typeof args.nextCheckSeconds === 'number' ? args.nextCheckSeconds : undefined,
+      stallThresholdSec: typeof args.stallThresholdSeconds === 'number' ? args.stallThresholdSeconds : undefined,
+      errorPatterns: Array.isArray(args.errorPatterns) ? args.errorPatterns.map((p) => String(p)) : undefined,
+      status: typeof args.status === 'string' ? args.status : undefined,
+      incrementRestart: args.incrementRestart === true,
+      lastLogBytes: nextJobLogBytes, lastWakeReason: replacementJobId ? null : undefined
+    });
+    if (!updated) return { ok: false, error: `Job watch not found: ${watchId}` };
+    ctx.onJobWatchesChanged?.();
+    return { ok: true, watch: updated };
+  }
+  if (name === 'complete_job_watch') {
+    if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+    const watchId = String(args.watchId ?? '').trim();
+    if (!watchId) return { ok: false, error: 'watchId is required' };
+    const existing = ctx.db.getJobWatch(watchId);
+    if (!existing) return { ok: false, error: `Job watch not found: ${watchId}` };
+    const finalStatusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'completed';
+    if (finalStatusRaw !== 'completed' && finalStatusRaw !== 'failed' && finalStatusRaw !== 'cancelled') {
+      return { ok: false, error: 'status must be completed, failed, or cancelled' };
+    }
+    if (args.stopJob === true) await (ctx?.jobs ?? defaultJobsManager(workspace)).stopJob(existing.jobId);
+    const updated = ctx.db.updateJobWatch(watchId, {
+      status: finalStatusRaw, handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : undefined, activeTaskId: null
+    });
+    ctx.onJobWatchesChanged?.();
+    return { ok: true, watch: updated };
+  }
+  if (name === 'list_job_watches') {
+    if (!ctx?.db) return { ok: false, error: 'Job watches database is unavailable' };
+    const statusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'active';
+    const jobs = ctx?.jobs ?? defaultJobsManager(workspace);
+    const enriched = ctx.db.listJobWatches({ status: statusRaw, limit: 100 }).map((w) => {
+      let job = null;
+      try { job = jobs.inspectJob(w.jobId, 20); } catch { job = null; }
+      return { ...w, job };
+    });
+    return { ok: true, watches: enriched, activeCount: ctx.db.countActiveJobWatches() };
+  }
+  return null;
+}
+
+func execHostActionTool(name: string, args: Record<string, unknown>, ctx?: ToolExecutionContext): Record<string, unknown> | null {
+  if (name === 'record_host_action') {
+    if (!ctx?.db) return { ok: false, error: 'Host actions database is unavailable' };
+    const action = ctx.db.upsertHostAction({
+      title: String(args.title ?? ''), reason: String(args.reason ?? ''), instructions: String(args.instructions ?? ''),
+      command: typeof args.command === 'string' ? args.command : null,
+      project: typeof args.project === 'string' && args.project.trim() ? args.project.trim() : (ctx.projectName ?? ''),
+      category: typeof args.category === 'string' ? args.category : 'ops',
+      priority: typeof args.priority === 'string' ? args.priority : 'normal',
+      dedupeKey: typeof args.dedupeKey === 'string' ? args.dedupeKey : null,
+      sessionId: ctx.sessionId ?? null, taskId: ctx.taskId ?? null
+    });
+    ctx.onHostActionsChanged?.();
+    return { ok: true, action, pendingCount: ctx.db.countPendingHostActions() };
+  }
+  if (name === 'list_host_actions') {
+    if (!ctx?.db) return { ok: false, error: 'Host actions database is unavailable' };
+    const actions = ctx.db.listHostActions({
+      status: typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'pending',
+      project: typeof args.project === 'string' ? args.project : undefined,
+      category: typeof args.category === 'string' ? args.category : undefined,
+      limit: typeof args.limit === 'number' ? args.limit : 100
+    });
+    return { ok: true, actions, pendingCount: ctx.db.countPendingHostActions() };
+  }
+  if (name === 'update_host_action') {
+    if (!ctx?.db) return { ok: false, error: 'Host actions database is unavailable' };
+    const id = String(args.id ?? '').trim();
+    if (!id) return { ok: false, error: 'id is required' };
+    const updated = ctx.db.updateHostAction(id, {
+      status: String(args.status ?? 'done'),
+      resolutionNote: typeof args.resolutionNote === 'string' ? args.resolutionNote : undefined
+    });
+    if (!updated) return { ok: false, error: `Host action not found: ${id}` };
+    ctx.onHostActionsChanged?.();
+    return { ok: true, action: updated, pendingCount: ctx.db.countPendingHostActions() };
+  }
+  return null;
+}
+
+export async func executeWorkspaceTool(
+  workspace: WorkspaceManager,
+  name: string,
+  args: Record<string, unknown>,
+  onFileRef?: (p: string) => void,
+  ctx?: ToolExecutionContext
+): Promise<Record<string, unknown>> {
+  const startedMs = Date.now();
+  const category = classifyToolCategory(name, args);
+
+  # Policy enforcement & dangerous command approval gate
+  if (ctx?.db) {
+    const policyKey = ctx.projectId ?? ctx.projectName ?? '__global__';
+    const policy = ctx.db.getToolPolicy(policyKey);
+    const evalRes = evaluateToolPolicy(policy, name, args);
+    if (evalRes.action === 'deny') {
+      ctx.onToolMetric?.({ toolName: name, category, status: 'denied', durationMs: Date.now() - startedMs, errorSummary: evalRes.reason });
+      return { ok: false, deniedByPolicy: true, error: evalRes.reason };
+    }
+    if (evalRes.action === 'ask') {
+      if (!ctx.requestToolApproval || !ctx.taskId) {
+        const msg = `Approval required (${evalRes.reason}), but interactive approval handler is unavailable`;
+        ctx.onToolMetric?.({ toolName: name, category, status: 'denied', durationMs: Date.now() - startedMs, errorSummary: msg });
+        return { ok: false, deniedByPolicy: true, approvalRequired: true, error: msg };
+      }
+      const approval = await ctx.requestToolApproval({
+        taskId: ctx.taskId,
+        sessionId: ctx.sessionId ?? null,
+        projectKey: policyKey,
+        toolName: name,
+        category,
+        riskLevel: evalRes.riskLevel,
+        summary: `${evalRes.reason} — ${evalRes.summary}`,
+        args,
+        signal: ctx.signal
+      });
+      if (!approval.approved) {
+        const msg = `Operator denied tool '${name}'${approval.note ? `: ${approval.note}` : ''}`;
+        ctx.onToolMetric?.({ toolName: name, category, status: 'denied', durationMs: Date.now() - startedMs, errorSummary: msg });
+        return { ok: false, deniedByPolicy: true, approvalId: approval.approvalId, error: msg };
+      }
+    }
+  }
+
+  let result: Record<string, unknown>;
+  try {
+    result =
+      (await execFileOrShellTool(workspace, name, args, onFileRef, ctx)) ??
+      (await execJobsAndWatchesTool(workspace, name, args, ctx)) ??
+      execHostActionTool(name, args, ctx) ??
+      (await tryExecuteOrchestrationOrFederationTool(name, args, ctx)) ??
+      { ok: false, error: `Unknown tool: ${name}` };
+  } catch (err) {
+    result = { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  const durationMs = Math.max(0.0, Date.now() - startedMs);
+  const failed = result.ok === false || typeof result.error === 'string';
+  ctx?.onToolMetric?.({
+    toolName: name,
+    category,
+    status: failed ? 'error' : 'ok',
+    durationMs,
+    errorSummary: typeof result.error === 'string' ? result.error : null
+  });
+  return result;
+}

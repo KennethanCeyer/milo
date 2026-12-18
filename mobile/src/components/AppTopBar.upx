@@ -23,6 +23,8 @@ interface AppTopBarProps {
   onBackToSession: () => void;
   onBackToParentFolder: () => void;
   onOpenNewSession: () => void;
+  onOpenSearch?: () => void;
+  onOpenDiff?: () => void;
   onOpenSessionFiles: (sessionId: string) => void;
   onOpenQueue: () => void;
   onOpenJobWatches: () => void;
@@ -51,6 +53,8 @@ export const AppTopBar = memo(function AppTopBar({
   onBackToSession,
   onBackToParentFolder,
   onOpenNewSession,
+  onOpenSearch,
+  onOpenDiff,
   onOpenSessionFiles,
   onOpenQueue,
   onOpenJobWatches,
@@ -156,18 +160,42 @@ export const AppTopBar = memo(function AppTopBar({
 
       <div className="top-bar-actions">
         {tab === 'sessions' && !inSessionView && !missingSessionRoute && (
-          <TapButton
-            type="button"
-            className="icon-btn"
-            aria-label="New session"
-            data-testid="top-new-session-btn"
-            onClick={onOpenNewSession}
-          >
-            <i className="ri-add-line" aria-hidden="true" />
-          </TapButton>
+          <>
+            {onOpenSearch && (
+              <TapButton
+                type="button"
+                className="icon-btn"
+                aria-label="Search sessions and messages"
+                data-testid="top-search-btn"
+                onClick={onOpenSearch}
+              >
+                <i className="ri-search-line" aria-hidden="true" />
+              </TapButton>
+            )}
+            <TapButton
+              type="button"
+              className="icon-btn"
+              aria-label="New session"
+              data-testid="top-new-session-btn"
+              onClick={onOpenNewSession}
+            >
+              <i className="ri-add-line" aria-hidden="true" />
+            </TapButton>
+          </>
         )}
         {inSessionView && activeSession && (
           <>
+            {onOpenDiff && (
+              <TapButton
+                type="button"
+                className="icon-btn"
+                aria-label="Live code diff"
+                data-testid="session-diff-btn"
+                onClick={onOpenDiff}
+              >
+                <i className="ri-git-branch-line" aria-hidden="true" />
+              </TapButton>
+            )}
             <TapButton
               type="button"
               className="icon-btn"

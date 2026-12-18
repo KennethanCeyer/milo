@@ -15,14 +15,18 @@ import type {
   TwoFactorStatus,
   VaultStatus
 } from '../api/client';
+import { CommandSearchModal } from './CommandSearchModal';
 import { HostActionsSheet } from './HostActionsSheet';
 import { InlineQueueSheet } from './InlineQueueSheet';
 import { JobWatchesSheet } from './JobWatchesSheet';
+import { LiveDiffSheet } from './LiveDiffSheet';
 import { NewSessionSheet } from './NewSessionSheet';
 import { SettingsSheet, type ThemePreference } from './SettingsSheet';
 import { UsageSheet } from './UsageSheet';
 import { VaultUnlockModal } from './VaultUnlockModal';
 import type { useModels } from '../useModels';
+
+const noop = () => {};
 
 interface AppModalsProps {
   api: DaemonApiClient;
@@ -45,6 +49,12 @@ interface AppModalsProps {
   usageOpen: boolean;
   hostActionsOpen: boolean;
   jobWatchesOpen: boolean;
+  searchOpen?: boolean;
+  diffOpen?: boolean;
+  activeSessionId?: string | null;
+  onCloseSearch?: () => void;
+  onCloseDiff?: () => void;
+  onSelectSessionFromSearch?: (sessionId: string) => void;
   onCloseNewSession: () => void;
   onCreateProject: (name: string, directory: string) => Promise<ProjectRecord>;
   onCreateSession: (projectId: string | null, title?: string) => Promise<void>;
@@ -101,6 +111,12 @@ export func AppModals({
   usageOpen,
   hostActionsOpen,
   jobWatchesOpen,
+  searchOpen = false,
+  diffOpen = false,
+  activeSessionId = null,
+  onCloseSearch,
+  onCloseDiff,
+  onSelectSessionFromSearch,
   onCloseNewSession,
   onCreateProject,
   onCreateSession,
@@ -183,9 +199,26 @@ export func AppModals({
         onInterSessionChange={onInterSessionChange}
         onOpenUsage={onOpenUsageFromSettings}
         onToast={onToast}
+        projects={projects}
       />
 
       <UsageSheet open={usageOpen} onClose={onCloseUsage} api={api} />
+
+      <CommandSearchModal
+        open={searchOpen}
+        onClose={onCloseSearch ?? noop}
+        client={api}
+        projects={projects}
+        onSelectSession={onSelectSessionFromSearch ?? onOpenSessionFromWatch}
+      />
+
+      <LiveDiffSheet
+        open={diffOpen}
+        onClose={onCloseDiff ?? noop}
+        sessionId={activeSessionId}
+        client={api}
+        onFeedback={onToast}
+      />
 
       <HostActionsSheet
         open={hostActionsOpen}

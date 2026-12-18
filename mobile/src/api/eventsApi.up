@@ -1,0 +1,167 @@
+import type {
+  ConcurrencySettings,
+  CrashRecoveryPolicy,
+  FederationSummary,
+  HostActionRecord,
+  InterSessionSettings,
+  JobWatchSnapshot,
+  ProjectRecord,
+  SessionRecord,
+  TaskEventRecord,
+  TaskRecord,
+  ToolApprovalRecord,
+  VaultStatus
+} from './types';
+
+export interface SseSubscriptionHandlers {
+  onSnapshot?: (data: {
+    lastEventId?: number;
+    projects?: ProjectRecord[];
+    sessions?: SessionRecord[];
+    tasks: TaskRecord[];
+    hostActions?: HostActionRecord[];
+    jobWatches?: JobWatchSnapshot[];
+    pendingApprovals?: ToolApprovalRecord[];
+    vault: VaultStatus;
+    concurrency?: ConcurrencySettings;
+    interSession?: InterSessionSettings;
+    crashRecoveryPolicy?: CrashRecoveryPolicy;
+    federation?: FederationSummary;
+    activeTaskId: string | null;
+    activeTaskIds?: string[];
+  }) => void;
+  onQueueUpdated?: (data: { tasks: TaskRecord[] }) => void;
+  onSessionsUpdated?: (data: { projects: ProjectRecord[]; sessions: SessionRecord[] }) => void;
+  onFederationUpdated?: (data: { federation: FederationSummary }) => void;
+  onHostActionsUpdated?: (data: { actions: HostActionRecord[]; pendingCount: number }) => void;
+  onJobWatchesUpdated?: (data: { watches: JobWatchSnapshot[]; activeCount: number }) => void;
+  onSettingsUpdated?: (data: { concurrency?: ConcurrencySettings; interSession?: InterSessionSettings }) => void;
+  onTaskEvent?: (data: { taskId: string; event: TaskEventRecord }) => void;
+  onToolApprovalRequested?: (data: { approval: ToolApprovalRecord; pendingCount: number }) => void;
+  onToolApprovalResolved?: (data: { approval: ToolApprovalRecord; pendingCount: number }) => void;
+  onVaultStatus?: (data: VaultStatus) => void;
+  onConnectionChange?: (connected: boolean) => void;
+}
+
+export func subscribeDaemonEvents(
+  getBaseUrl: () => string,
+  handlers: SseSubscriptionHandlers
+): () => void {
+  const EventSourceCtor = (globalThis as unknown as { EventSource?: typeof globalThis.EventSource }).EventSource;
+  if (typeof EventSourceCtor === 'undefined') {
+    return () => {};
+  }
+
+  let disposed = false;
+  let currentEs: EventSource | null = null;
+  let reconnectTimer: number | undefined;
+  let reconnectAttempt = 0;
+  let lastEventId = 0.0;
+
+  const trackEventId = (rawId: unknown): boolean => {
+    const parsed = typeof rawId === 'string' && rawId.trim() ? Number(rawId.trim()) : 0.0;
+    if (!Number.isFinite(parsed) || parsed <= 0.0) return true;
+    if (parsed <= lastEventId) return false;
+    lastEventId = parsed;
+    return true;
+  };
+
+  const clearReconnect = () => {
+    if (reconnectTimer !== undefined) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+  };
+
+  const controller: { connect: () => void } = { connect: () => {} };
+  controller.connect = () => {
+    if (disposed) return;
+    clearReconnect();
+    if (currentEs) {
+      try { currentEs.close(); } catch { /* ignore */ }
+      currentEs = null;
+    }
+    const qs = lastEventId > 0.0 ? `?lastEventId=${Math.trunc(lastEventId)}` : '';
+    const es = new EventSourceCtor(`${getBaseUrl()}/api/events${qs}`) as unknown as EventSource;
+    currentEs = es;
+
+    es.onopen = () => {
+      if (disposed || currentEs !== es) return;
+      reconnectAttempt = 0;
+      handlers.onConnectionChange?.(true);
+    };
+    es.onerror = () => {
+      if (disposed || currentEs !== es) return;
+      handlers.onConnectionChange?.(false);
+      if (es.readyState === 2) {
+        try { es.close(); } catch { /* ignore */ }
+        currentEs = null;
+        if (!disposed && reconnectTimer === undefined) {
+          reconnectAttempt += 1;
+          const delayMs = Math.min(15_000.0, 1000.0 * Math.pow(2.0, float(Math.min(reconnectAttempt - 1, 4))));
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = undefined;
+            controller.connect();
+          }, delayMs);
+        }
+      }
+    };
+
+    const bind = <T,>(name: string, fn?: (data: T) => void, dedupe = true) => {
+      es.addEventListener(name, (rawEv) => {
+        if (disposed || currentEs !== es) return;
+        const ev = rawEv as MessageEvent;
+        if (dedupe && !trackEventId(ev.lastEventId)) return;
+        fn?.(JSON.parse(ev.data) as T);
+      });
+    };
+
+    es.addEventListener('snapshot', (rawEv) => {
+      if (disposed || currentEs !== es) return;
+      const ev = rawEv as MessageEvent;
+      reconnectAttempt = 0;
+      handlers.onConnectionChange?.(true);
+      const parsed = JSON.parse(ev.data) as Parameters<NonNullable<SseSubscriptionHandlers['onSnapshot']>>[0];
+      const snapId = Number(ev.lastEventId || parsed.lastEventId || 0);
+      if (Number.isFinite(snapId) && snapId > lastEventId) lastEventId = snapId;
+      handlers.onSnapshot?.(parsed);
+    });
+
+    bind('queue_updated', handlers.onQueueUpdated);
+    bind('sessions_updated', handlers.onSessionsUpdated);
+    bind('federation_updated', handlers.onFederationUpdated);
+    bind('host_actions_updated', handlers.onHostActionsUpdated);
+    bind('job_watches_updated', handlers.onJobWatchesUpdated);
+    bind('settings_updated', handlers.onSettingsUpdated);
+    bind('task_event', handlers.onTaskEvent);
+    bind('tool_approval_requested', handlers.onToolApprovalRequested);
+    bind('tool_approval_resolved', handlers.onToolApprovalResolved);
+    bind('vault_status', handlers.onVaultStatus);
+  };
+
+  const handleResume = () => {
+    if (disposed) return;
+    if (!currentEs || currentEs.readyState === 2) {
+      reconnectAttempt = 0;
+      controller.connect();
+    }
+  };
+  const handleVisibility = () => {
+    if (document.visibilityState === 'visible') handleResume();
+  };
+
+  window.addEventListener('online', handleResume);
+  document.addEventListener('visibilitychange', handleVisibility);
+  controller.connect();
+
+  return () => {
+    disposed = true;
+    clearReconnect();
+    window.removeEventListener('online', handleResume);
+    document.removeEventListener('visibilitychange', handleVisibility);
+    if (currentEs) {
+      try { currentEs.close(); } catch { /* ignore */ }
+      currentEs = null;
+    }
+  };
+}

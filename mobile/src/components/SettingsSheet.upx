@@ -6,11 +6,14 @@ import { usePwaInstall } from '../utils/pwa';
 import { PushSettings } from './PushSettings';
 import { TwoFactorSettings } from './TwoFactorSettings';
 import { SecurityDevicesSettings } from './SecurityDevicesSettings';
-import type { ConcurrencySettings, DaemonApiClient, DaemonStatusResponse, InterSessionSettings, TwoFactorStatus, VaultStatus } from '../api/client';
+import { ToolPolicySettings } from './ToolPolicySettings';
+import type { ConcurrencySettings, DaemonApiClient, DaemonStatusResponse, InterSessionSettings, ProjectRecord, TwoFactorStatus, VaultStatus } from '../api/client';
 import type { useModels } from '../useModels';
 import { providerLabel } from '../utils/formatError';
 import { AgentPicker } from './AgentPicker';
 import { EffortSlider } from './EffortSlider';
+
+const noopToast = (_msg: string) => {};
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
@@ -37,6 +40,7 @@ interface SettingsSheetProps {
   onSignedOut?: () => void;
   onOpenUsage?: () => void;
   onToast?: (msg: string) => void;
+  projects?: ProjectRecord[];
 }
 
 export func SettingsSheet({
@@ -59,7 +63,8 @@ export func SettingsSheet({
   onVaultChange,
   onSignedOut,
   onOpenUsage,
-  onToast
+  onToast,
+  projects = []
 }: SettingsSheetProps) {
   const haptics = useHaptics();
   const pwa = usePwaInstall();
@@ -426,6 +431,10 @@ export func SettingsSheet({
             <span>Lock</span>
           </button>
         </div>
+      </div>
+
+      <div className="field-group">
+        <ToolPolicySettings api={api} projects={projects} onToast={onToast ?? noopToast} />
       </div>
 
       <div className="field-group">

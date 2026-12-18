@@ -1,73 +1,76 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  formatPeerDisplayName,
-  normalizeExecutionHost,
-  normalizeHostOs,
-  normalizePeerStatus,
-  resolveDefaultLocalHost,
-  type ExecutionHostMeta,
-  type ExecutionTarget,
-  type FederationPeerRecord,
-  type FederationPeerStatus,
-  type HostOs
+import type {
+  ExecutionTarget,
+  FederationPeerRecord,
+  FederationPeerStatus,
+  HostOs
 } from '../federation.js';
 import { AuthStore } from './auth-store.js';
+import { CheckpointsRepo } from './checkpoints_repo.js';
+import { EventsRepo } from './events_repo.js';
 import {
   DEFAULT_WORKER_LEASE_KEY,
   DEFAULT_WORKER_LEASE_TTL_MS,
   WorkerLeaseStore
 } from './lease-store.js';
+import { MetricsRepo } from './metrics_repo.js';
+import { PoliciesRepo } from './policies_repo.js';
 import {
   DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
   initializeDatabaseSchema,
   verifyDatabaseSchema
 } from './schema.js';
-import {
-  asTaskEventType,
-  asTaskStatus,
-  clampCheckIntervalSec,
-  clampStallThresholdSec,
-  normalizeHostActionPriority,
-  normalizeHostActionStatus,
-  normalizeJobWatchStatus,
-  sanitizeErrorPatterns,
-  type AcquireWorkerLeaseResult,
-  type AuthChallengeRecord,
-  type AuthInviteRecord,
-  type AuthSessionRecord,
-  type ConversationTurn,
-  type CreateJobWatchInput,
-  type DeviceTokenRecord,
-  type HostActionFilter,
-  type HostActionPriority,
-  type HostActionRecord,
-  type HostActionStatus,
-  type JobWatchRecord,
-  type JobWatchStatus,
-  type ProjectRecord,
-  type RecordTokenUsageInput,
-  type RecoveryCodeRecord,
-  type SessionRecord,
-  type SteeringRecord,
-  type TaskCheckpoint,
-  type TaskDetail,
-  type TaskEventRecord,
-  type TaskEventType,
-  type TaskRecord,
-  type TaskStatus,
-  type TokenUsageRecord,
-  type TwoFactorAttemptRecord,
-  type TwoFactorConfigRecord,
-  type TwoFactorSessionRecord,
-  type UpdateHostActionPatch,
-  type UpdateJobWatchPatch,
-  type UpsertHostActionInput,
-  type WebAuthnCredentialRecord,
-  type WorkerLeaseRecord
+import { SearchRepo } from './search_repo.js';
+import { SessionsRepo } from './sessions_repo.js';
+import { TasksRepo } from './tasks_repo.js';
+import { TwoFactorRepo } from './two_factor_repo.js';
+import type {
+  AcquireWorkerLeaseResult,
+  AuthChallengeRecord,
+  AuthInviteRecord,
+  AuthSessionRecord,
+  ConversationTurn,
+  CrashRecoveryPolicy,
+  CreateJobWatchInput,
+  DeviceTokenRecord,
+  HostActionFilter,
+  HostActionRecord,
+  JobWatchRecord,
+  ObservabilitySummaryResponse,
+  ProjectRecord,
+  ProjectToolPolicyRecord,
+  RecordTokenUsageInput,
+  RecordToolExecutionInput,
+  RecoveryCodeRecord,
+  SearchFilter,
+  SearchResultItem,
+  SessionRecord,
+  SseEventLogRecord,
+  SteeringRecord,
+  TaskCheckpoint,
+  TaskDetail,
+  TaskEventRecord,
+  TaskEventType,
+  TaskRecord,
+  TaskStatus,
+  TaskStepSnapshotRecord,
+  TokenUsageRecord,
+  ToolApprovalRecord,
+  ToolCategory,
+  ToolExecutionRecord,
+  TwoFactorAttemptRecord,
+  TwoFactorConfigRecord,
+  TwoFactorSessionRecord,
+  UpdateHostActionPatch,
+  UpdateJobWatchPatch,
+  UpsertHostActionInput,
+  UpsertProjectToolPolicyInput,
+  WebAuthnCredentialRecord,
+  WorkerLeaseRecord
 } from './types.js';
+import { WatchesRepo } from './watches_repo.js';
 
 export * from './types.js';
 
@@ -79,6 +82,15 @@ export class DaemonDatabase {
   private db: DatabaseSync;
   private authStore: AuthStore;
   private leaseStore: WorkerLeaseStore;
+  private eventsRepo: EventsRepo;
+  private checkpointsRepo: CheckpointsRepo;
+  private searchRepo: SearchRepo;
+  private sessionsRepo: SessionsRepo;
+  private tasksRepo: TasksRepo;
+  private watchesRepo: WatchesRepo;
+  private metricsRepo: MetricsRepo;
+  private policiesRepo: PoliciesRepo;
+  private twoFactorRepo: TwoFactorRepo;
 
   constructor(dbPath: string, opts?: DaemonDatabaseOptions) {
     if (dbPath !== ':memory:') {
@@ -91,7 +103,19 @@ export class DaemonDatabase {
     initializeDatabaseSchema(this.db, busyTimeoutMs);
     this.authStore = new AuthStore(this.db);
     this.leaseStore = new WorkerLeaseStore(this.db);
+    this.eventsRepo = new EventsRepo(this.db);
+    this.checkpointsRepo = new CheckpointsRepo(this.db, this.eventsRepo);
+    this.searchRepo = new SearchRepo(this.db);
+    this.sessionsRepo = new SessionsRepo(this.db, this.eventsRepo, this.searchRepo);
+    this.tasksRepo = new TasksRepo(this.db, this.sessionsRepo, this.eventsRepo, this.searchRepo, this.checkpointsRepo);
+    this.watchesRepo = new WatchesRepo(this.db);
+    this.metricsRepo = new MetricsRepo(this.db);
+    this.policiesRepo = new PoliciesRepo(this.db);
+    this.twoFactorRepo = new TwoFactorRepo(this.db);
+    this.searchRepo.backfillIfEmpty();
   }
+
+  # ---- Lifecycle & Leases ----
 
   getBusyTimeoutMs(): number {
     const row = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number } | undefined;
@@ -107,23 +131,13 @@ export class DaemonDatabase {
   }
 
   tryAcquireWorkerLease(input: {
-    ownerId: string;
-    pid: number;
-    slotPort?: number;
-    ttlMs?: number;
-    allowIdleTakeover?: boolean;
-    leaseKey?: string;
-    nowMs?: number;
+    ownerId: string; pid: number; slotPort?: number; ttlMs?: number;
+    allowIdleTakeover?: boolean; leaseKey?: string; nowMs?: number;
   }): AcquireWorkerLeaseResult {
     return this.leaseStore.tryAcquire(input);
   }
 
-  renewWorkerLease(
-    ownerId: string,
-    ttlMs = DEFAULT_WORKER_LEASE_TTL_MS,
-    leaseKey = DEFAULT_WORKER_LEASE_KEY,
-    nowMs = Date.now()
-  ): boolean {
+  renewWorkerLease(ownerId: string, ttlMs = DEFAULT_WORKER_LEASE_TTL_MS, leaseKey = DEFAULT_WORKER_LEASE_KEY, nowMs = Date.now()): boolean {
     return this.leaseStore.renew(ownerId, ttlMs, leaseKey, nowMs);
   }
 
@@ -132,2268 +146,281 @@ export class DaemonDatabase {
   }
 
   checkpointWal(): void {
-    try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    } catch {
-      # Ignore if database is in-memory or read-only
-    }
+    try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
   }
 
-  close(): void {
-    this.checkpointWal();
-    this.db.close();
-  }
+  close(): void { this.checkpointWal(); this.db.close(); }
 
   ping(): boolean {
     try {
       const row = this.db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
       return row?.ok === 1;
-    } catch {
-      return false;
-    }
+    } catch { return false; }
   }
 
-  verifySchema(): { ok: boolean; missing: string[] } {
-    return verifyDatabaseSchema(this.db);
-  }
+  verifySchema(): { ok: boolean; missing: string[] } { return verifyDatabaseSchema(this.db); }
 
-  notificationTarget(id: string) {
-    return this.db.prepare('SELECT notify_fp AS fingerprint, session_id AS sessionId FROM tasks WHERE id = ? AND notify_fp IS NOT NULL')
-      .get(id) as { fingerprint: string; sessionId: string | null } | undefined;
-  }
+  # ---- Settings, Projects, Sessions & Federation ----
 
-  getTaskNotifyFingerprint(id: string): string | null {
-    const row = this.db.prepare('SELECT notify_fp FROM tasks WHERE id = ?').get(id) as { notify_fp?: string | null } | undefined;
-    return row?.notify_fp ? String(row.notify_fp) : null;
-  }
-
-  pushSubscription(fp: string): import('web-push').PushSubscription | undefined {
-    const row = this.db.prepare('SELECT subscription FROM push_subscriptions WHERE fingerprint = ?').get(fp);
-    return row ? JSON.parse(String(row.subscription)) : undefined;
-  }
-
-  listPushSubscriptions(): Array<{ fingerprint: string; subscription: import('web-push').PushSubscription }> {
-    const rows = this.db.prepare('SELECT fingerprint, subscription FROM push_subscriptions').all() as Array<{
-      fingerprint?: string;
-      subscription?: string;
-    }>;
-    const out: Array<{ fingerprint: string; subscription: import('web-push').PushSubscription }> = [];
-    for (const row of rows) {
-      if (typeof row.fingerprint !== 'string' || typeof row.subscription !== 'string') continue;
-      try {
-        out.push({ fingerprint: row.fingerprint, subscription: JSON.parse(row.subscription) });
-      } catch {
-        # skip corrupted subscription row
-      }
-    }
-    return out;
-  }
-
-  savePush(fp: string, sub: import('web-push').PushSubscription | null) {
-    if (sub) { this.db.prepare('INSERT OR REPLACE INTO push_subscriptions VALUES (?, ?)').run(fp, JSON.stringify(sub)); }
-    else { this.db.prepare('DELETE FROM push_subscriptions WHERE fingerprint = ?').run(fp); }
-  }
-
-  # ---- Daemon Settings ----
-
-  getSetting(key: string): string | null {
-    const clean = key.trim();
-    if (!clean) return null;
-    const row = this.db
-      .prepare(`SELECT value FROM daemon_settings WHERE key = ?`)
-      .get(clean) as { value?: string } | undefined;
-    return row && typeof row.value === 'string' ? row.value : null;
-  }
-
-  setSetting(key: string, value: string): void {
-    const clean = key.trim();
-    if (!clean) throw new Error('Setting key cannot be empty');
-    const now = new Date().toISOString();
-    this.db
-      .prepare(`
-        INSERT INTO daemon_settings (key, value, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET
-          value = excluded.value,
-          updated_at = excluded.updated_at
-      `)
-      .run(clean, value, now);
-  }
-
-  # ---- Projects ----
-
-  createProject(input: { name: string; directory: string }): ProjectRecord {
-    const name = input.name.trim();
-    if (!name) throw new Error('Project name cannot be empty');
-    const directory = input.directory.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const id = `prj_${crypto.randomBytes(6).toString('hex')}`;
-    const now = new Date().toISOString();
-    this.db
-      .prepare(`INSERT INTO projects (id, name, directory, created_at) VALUES (?, ?, ?, ?)`)
-      .run(id, name, directory, now);
-    return this.getProject(id)!;
-  }
-
-  getProject(id: string): ProjectRecord | null {
-    const row = this.db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapProject(row) : null;
-  }
-
-  findProjectByDirectory(directory: string): ProjectRecord | null {
-    const clean = directory.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const row = this.db.prepare(`SELECT * FROM projects WHERE directory = ? LIMIT 1`).get(clean) as Record<string, unknown> | undefined;
-    return row ? this.mapProject(row) : null;
-  }
-
-  listProjects(): ProjectRecord[] {
-    const rows = this.db.prepare(`SELECT * FROM projects ORDER BY created_at ASC`).all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapProject(r));
-  }
-
-  deleteProject(id: string): boolean {
-    const info = this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
-  }
-
-  # ---- Sessions ----
+  getSetting(key: string): string | null { return this.sessionsRepo.getSetting(key); }
+  setSetting(key: string, value: string): void { this.sessionsRepo.setSetting(key, value); }
+  createProject(input: { name: string; directory: string }): ProjectRecord { return this.sessionsRepo.createProject(input); }
+  getProject(id: string): ProjectRecord | null { return this.sessionsRepo.getProject(id); }
+  findProjectByDirectory(directory: string): ProjectRecord | null { return this.sessionsRepo.findProjectByDirectory(directory); }
+  listProjects(): ProjectRecord[] { return this.sessionsRepo.listProjects(); }
+  deleteProject(id: string): boolean { return this.sessionsRepo.deleteProject(id); }
 
   createSession(input: {
-    projectId?: string | null;
-    title?: string;
-    executionTarget?: ExecutionTarget;
-    hostName?: string;
-    hostOs?: HostOs;
-    peerId?: string | null;
-  }): SessionRecord {
-    const rawProjectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
-    let resolvedProjectId: string | null = null;
-    if (rawProjectId) {
-      const project = this.getProject(rawProjectId);
-      if (!project) {
-        throw new Error('Project not found: select a valid project or omit projectId for a general session');
-      }
-      resolvedProjectId = project.id;
-    }
-    const id = `ses_${crypto.randomBytes(6).toString('hex')}`;
-    const now = new Date().toISOString();
-    const title = (input.title ?? '').trim() || 'New session';
-    const host = normalizeExecutionHost({
-      executionTarget: input.executionTarget,
-      hostName: input.hostName,
-      hostOs: input.hostOs,
-      peerId: input.peerId
-    });
-    this.db
-      .prepare(`
-        INSERT INTO sessions (id, project_id, title, execution_target, host_name, host_os, peer_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(id, resolvedProjectId, title, host.executionTarget, host.hostName, host.hostOs, host.peerId, now, now);
-    return this.getSession(id)!;
-  }
-
-  getSession(id: string): SessionRecord | null {
-    const row = this.db
-      .prepare(`
-        SELECT s.*, COALESCE(p.name, 'General') AS project_name, COALESCE(p.directory, '') AS project_directory,
-          COALESCE(parent.title, s.branch_parent_title) AS resolved_parent_title,
-          (SELECT COUNT(*) FROM sessions c WHERE c.parent_session_id = s.id) AS branch_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'running') AS running_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status IN ('running', 'queued') AND t.execution_target = 'federated') AS federated_active_count,
-          (SELECT t.execution_target FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_execution_target,
-          (SELECT t.host_name FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_name,
-          (SELECT t.host_os FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_os,
-          (SELECT t.peer_id FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_peer_id
-        FROM sessions s
-        LEFT JOIN projects p ON p.id = s.project_id
-        LEFT JOIN sessions parent ON parent.id = s.parent_session_id
-        WHERE s.id = ?
-      `)
-      .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapSession(row) : null;
-  }
-
-  listSessions(): SessionRecord[] {
-    const rows = this.db
-      .prepare(`
-        SELECT s.*, COALESCE(p.name, 'General') AS project_name, COALESCE(p.directory, '') AS project_directory,
-          COALESCE(parent.title, s.branch_parent_title) AS resolved_parent_title,
-          (SELECT COUNT(*) FROM sessions c WHERE c.parent_session_id = s.id) AS branch_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'running') AS running_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status IN ('running', 'queued') AND t.execution_target = 'federated') AS federated_active_count,
-          (SELECT t.execution_target FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_execution_target,
-          (SELECT t.host_name FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_name,
-          (SELECT t.host_os FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_os,
-          (SELECT t.peer_id FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_peer_id
-        FROM sessions s
-        LEFT JOIN projects p ON p.id = s.project_id
-        LEFT JOIN sessions parent ON parent.id = s.parent_session_id
-        ORDER BY s.updated_at DESC
-      `)
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapSession(r));
-  }
-
-  listChildBranches(parentSessionId: string): SessionRecord[] {
-    const rows = this.db
-      .prepare(`
-        SELECT s.*, COALESCE(p.name, 'General') AS project_name, COALESCE(p.directory, '') AS project_directory,
-          COALESCE(parent.title, s.branch_parent_title) AS resolved_parent_title,
-          (SELECT COUNT(*) FROM sessions c WHERE c.parent_session_id = s.id) AS branch_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'running') AS running_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'queued') AS queued_count,
-          (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status IN ('running', 'queued') AND t.execution_target = 'federated') AS federated_active_count,
-          (SELECT t.execution_target FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_execution_target,
-          (SELECT t.host_name FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_name,
-          (SELECT t.host_os FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_host_os,
-          (SELECT t.peer_id FROM tasks t WHERE t.session_id = s.id ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END ASC, CASE WHEN t.status = 'queued' THEN t.position ELSE 0 END ASC, t.created_at DESC LIMIT 1) AS live_peer_id
-        FROM sessions s
-        LEFT JOIN projects p ON p.id = s.project_id
-        LEFT JOIN sessions parent ON parent.id = s.parent_session_id
-        WHERE s.parent_session_id = ?
-        ORDER BY s.created_at DESC
-      `)
-      .all(parentSessionId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapSession(r));
-  }
-
-  getInheritedBranchTurns(sessionId: string): ConversationTurn[] {
-    const row = this.db
-      .prepare(`SELECT branch_context_json FROM sessions WHERE id = ?`)
-      .get(sessionId) as { branch_context_json?: string | null } | undefined;
-    if (!row || !row.branch_context_json) return [];
-    try {
-      const parsed = JSON.parse(String(row.branch_context_json)) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((item): item is ConversationTurn =>
-          Boolean(item && typeof item === 'object' && typeof (item as ConversationTurn).prompt === 'string')
-        )
-        .map((item) => ({
-          prompt: String(item.prompt),
-          answer: typeof item.answer === 'string' ? item.answer : ''
-        }));
-    } catch {
-      return [];
-    }
-  }
-
+    projectId?: string | null; title?: string; executionTarget?: ExecutionTarget;
+    hostName?: string; hostOs?: HostOs; peerId?: string | null;
+  }): SessionRecord { return this.sessionsRepo.createSession(input); }
+  getSession(id: string): SessionRecord | null { return this.sessionsRepo.getSession(id); }
+  listSessions(): SessionRecord[] { return this.sessionsRepo.listSessions(); }
+  listChildBranches(parentSessionId: string): SessionRecord[] { return this.sessionsRepo.listChildBranches(parentSessionId); }
+  getInheritedBranchTurns(sessionId: string): ConversationTurn[] { return this.sessionsRepo.getInheritedBranchTurns(sessionId); }
   branchSession(input: {
-    parentSessionId: string;
-    fromTaskId?: string | null;
-    title?: string;
-    contextLimit?: number;
-  }): SessionRecord {
-    const parent = this.getSession(input.parentSessionId);
-    if (!parent) {
-      throw new Error('Parent session not found');
-    }
-
-    const limit = typeof input.contextLimit === 'number' && Number.isFinite(input.contextLimit)
-      ? Math.max(1.0, Math.min(20.0, Math.trunc(input.contextLimit)))
-      : 8.0;
-
-    let resolvedFromTaskId: string | null = null;
-    let cutoffCreatedAt: string | null = null;
-    if (input.fromTaskId && input.fromTaskId.trim()) {
-      const targetTask = this.getTask(input.fromTaskId.trim());
-      if (!targetTask || targetTask.sessionId !== parent.id) {
-        throw new Error('Branch source task not found in parent session');
-      }
-      resolvedFromTaskId = targetTask.id;
-      cutoffCreatedAt = targetTask.createdAt;
-    } else {
-      const latestCompleted = this.db
-        .prepare(`
-          SELECT id, created_at FROM tasks
-          WHERE session_id = ? AND status = 'completed'
-          ORDER BY created_at DESC, rowid DESC
-          LIMIT 1
-        `)
-        .get(parent.id) as { id?: string; created_at?: string } | undefined;
-      if (latestCompleted?.id) {
-        resolvedFromTaskId = String(latestCompleted.id);
-        cutoffCreatedAt = latestCompleted.created_at ? String(latestCompleted.created_at) : null;
-      }
-    }
-
-    const inherited = this.getSessionPriorTurnsUpTo(parent.id, cutoffCreatedAt, resolvedFromTaskId, limit);
-    const id = `ses_${crypto.randomBytes(6).toString('hex')}`;
-    const now = new Date().toISOString();
-    const rawTitle = (input.title ?? '').trim();
-    const title = rawTitle || `Branch: ${parent.title.slice(0, 32)}`;
-    const branchContextJson = inherited.length > 0 ? JSON.stringify(inherited) : null;
-
-    this.db
-      .prepare(`
-        INSERT INTO sessions (
-          id, project_id, title, execution_target, host_name, host_os, peer_id,
-          parent_session_id, branched_from_task_id, branched_at, branch_parent_title, branch_context_json,
-          created_at, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        id,
-        parent.projectId,
-        title,
-        parent.executionTarget,
-        parent.hostName,
-        parent.hostOs,
-        parent.peerId,
-        parent.id,
-        resolvedFromTaskId,
-        now,
-        parent.title,
-        branchContextJson,
-        now,
-        now
-      );
-    return this.getSession(id)!;
-  }
-
-  renameSession(id: string, title: string): SessionRecord | null {
-    const clean = title.trim();
-    if (!clean) throw new Error('Session title cannot be empty');
-    this.db.prepare(`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`).run(clean, new Date().toISOString(), id);
-    return this.getSession(id);
-  }
-
-  touchSession(id: string): void {
-    this.db.prepare(`UPDATE sessions SET updated_at = ? WHERE id = ?`).run(new Date().toISOString(), id);
-  }
-
-  deleteSession(id: string): boolean {
-    const info = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
-  }
-
-  private getSessionPriorTurnsUpTo(
-    sessionId: string,
-    cutoffCreatedAt: string | null,
-    cutoffTaskId: string | null,
-    limit = 8
-  ): ConversationTurn[] {
-    const inherited = this.getInheritedBranchTurns(sessionId);
-    const rows = cutoffCreatedAt
-      ? (this.db
-          .prepare(`
-            SELECT id, prompt FROM tasks
-            WHERE session_id = ? AND status = 'completed'
-              AND (created_at < ? OR (created_at = ? AND id <= ?))
-            ORDER BY created_at ASC, rowid ASC
-          `)
-          .all(sessionId, cutoffCreatedAt, cutoffCreatedAt, cutoffTaskId ?? '') as Array<{ id: string; prompt: string }>)
-      : (this.db
-          .prepare(`
-            SELECT id, prompt FROM tasks
-            WHERE session_id = ? AND status = 'completed'
-            ORDER BY created_at ASC, rowid ASC
-          `)
-          .all(sessionId) as Array<{ id: string; prompt: string }>);
-
-    const ownTurns = rows.map((row) => {
-      const events = this.getTaskEvents(row.id);
-      const answer = events
-        .filter((e) => e.type === 'content_delta' && typeof e.payload.text === 'string')
-        .map((e) => String(e.payload.text))
-        .join('');
-      return { prompt: row.prompt, answer };
-    });
-
-    const combined = [...inherited, ...ownTurns];
-    return combined.length > limit ? combined.slice(combined.length - limit) : combined;
-  }
-
+    parentSessionId: string; fromTaskId?: string | null; fromStepIndex?: number | null;
+    title?: string; contextLimit?: number;
+  }): SessionRecord { return this.sessionsRepo.branchSession(input); }
+  renameSession(id: string, title: string): SessionRecord | null { return this.sessionsRepo.renameSession(id, title); }
+  touchSession(id: string): void { this.sessionsRepo.touchSession(id); }
+  deleteSession(id: string): boolean { return this.sessionsRepo.deleteSession(id); }
   getSessionPriorTurns(sessionId: string, excludeTaskId: string, limit = 8): ConversationTurn[] {
-    const inherited = this.getInheritedBranchTurns(sessionId);
-    const rows = this.db
-      .prepare(`
-        SELECT id, prompt FROM tasks
-        WHERE session_id = ? AND id != ? AND status = 'completed'
-        ORDER BY created_at DESC, rowid DESC
-        LIMIT ?
-      `)
-      .all(sessionId, excludeTaskId, limit) as Array<{ id: string; prompt: string }>;
-
-    const ownTurns = rows.reverse().map((row) => {
-      const events = this.getTaskEvents(row.id);
-      const answer = events
-        .filter((e) => e.type === 'content_delta' && typeof e.payload.text === 'string')
-        .map((e) => String(e.payload.text))
-        .join('');
-      return { prompt: row.prompt, answer };
-    });
-
-    const combined = [...inherited, ...ownTurns];
-    return combined.length > limit ? combined.slice(combined.length - limit) : combined;
+    return this.sessionsRepo.getSessionPriorTurns(sessionId, excludeTaskId, limit);
   }
 
-  # ---- Tasks & Queue ----
+  upsertFederationPeer(input: {
+    peerId: string; hostName?: string; hostOs?: string; status?: FederationPeerStatus;
+    arch?: string | null; agents?: string[]; lastSeenAt?: string;
+  }): FederationPeerRecord { return this.sessionsRepo.upsertFederationPeer(input); }
+  listFederationPeers(): FederationPeerRecord[] { return this.sessionsRepo.listFederationPeers(); }
+  deleteFederationPeer(peerId: string): boolean { return this.sessionsRepo.deleteFederationPeer(peerId); }
 
-  recoverInterruptedTasks(opts?: { onlyOwnerId?: string }): number {
-    if (opts?.onlyOwnerId) {
-      const info = this.db
-        .prepare(`
-          UPDATE tasks
-          SET status = 'queued', started_at = NULL, next_retry_at = NULL, owner_id = NULL
-          WHERE status = 'running' AND owner_id = ?
-        `)
-        .run(opts.onlyOwnerId);
-      return Number(info.changes);
-    }
-    const stmt = this.db.prepare(`
-      UPDATE tasks
-      SET status = 'queued', started_at = NULL, next_retry_at = NULL, owner_id = NULL
-      WHERE status = 'running'
-    `);
-    const info = stmt.run();
-    return Number(info.changes);
+  # ---- Tasks, Queue, Steering & Checkpoints ----
+
+  notificationTarget(id: string) { return this.tasksRepo.notificationTarget(id); }
+  getTaskNotifyFingerprint(id: string): string | null { return this.tasksRepo.getTaskNotifyFingerprint(id); }
+  recoverInterruptedTasks(opts?: { onlyOwnerId?: string; policy?: CrashRecoveryPolicy }): number {
+    return this.tasksRepo.recoverInterruptedTasks(opts);
   }
-
-  claimTaskForExecution(id: string, ownerId: string): boolean {
-    const now = new Date().toISOString();
-    const info = this.db
-      .prepare(`
-        UPDATE tasks
-        SET status = 'running',
-            started_at = COALESCE(started_at, ?),
-            next_retry_at = NULL,
-            error = NULL,
-            owner_id = ?
-        WHERE id = ? AND status = 'queued'
-      `)
-      .run(now, ownerId, id);
-    return Number(info.changes) > 0.0;
-  }
-
-  pauseTaskForRestart(id: string, ownerId?: string): TaskRecord | null {
-    if (ownerId) {
-      this.db
-        .prepare(`
-          UPDATE tasks
-          SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL
-          WHERE id = ? AND status = 'running' AND (owner_id = ? OR owner_id IS NULL)
-        `)
-        .run(id, ownerId);
-    } else {
-      this.db
-        .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL WHERE id = ? AND status = 'running'`)
-        .run(id);
-    }
-    return this.getTask(id);
-  }
-
-  pauseTasksOwnedBy(ownerId: string, taskIds: string[] = []): string[] {
-    const cleanIds = taskIds.filter((id) => typeof id === 'string' && id.trim().length > 0);
-    const paused: string[] = [];
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const candidates = new Set<string>();
-      const ownedRows = this.db
-        .prepare(`SELECT id FROM tasks WHERE status = 'running' AND owner_id = ?`)
-        .all(ownerId) as Array<{ id: string }>;
-      for (const r of ownedRows) {
-        candidates.add(String(r.id));
-      }
-      if (cleanIds.length > 0) {
-        const placeholders = cleanIds.map(() => '?').join(', ');
-        const idRows = this.db
-          .prepare(`SELECT id FROM tasks WHERE status = 'running' AND id IN (${placeholders}) AND (owner_id = ? OR owner_id IS NULL)`)
-          .all(...cleanIds, ownerId) as Array<{ id: string }>;
-        for (const r of idRows) {
-          candidates.add(String(r.id));
-        }
-      }
-      const updateStmt = this.db.prepare(`
-        UPDATE tasks
-        SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL
-        WHERE id = ? AND status = 'running' AND (owner_id = ? OR owner_id IS NULL)
-      `);
-      for (const id of candidates) {
-        const info = updateStmt.run(id, ownerId);
-        if (Number(info.changes) > 0.0) {
-          paused.push(id);
-        }
-      }
-      this.db.exec('COMMIT');
-      return paused;
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        # ignore rollback error
-      }
-      throw err;
-    }
-  }
-
+  claimTaskForExecution(id: string, ownerId: string): boolean { return this.tasksRepo.claimTaskForExecution(id, ownerId); }
+  pauseTaskForRestart(id: string, ownerId?: string): TaskRecord | null { return this.tasksRepo.pauseTaskForRestart(id, ownerId); }
+  pauseTasksOwnedBy(ownerId: string, taskIds: string[] = []): string[] { return this.tasksRepo.pauseTasksOwnedBy(ownerId, taskIds); }
   scheduleTaskRetry(id: string, nextRetryAt: string, lastError: string): TaskRecord | null {
-    this.db
-      .prepare(`
-        UPDATE tasks
-        SET status = 'queued',
-            started_at = NULL,
-            retry_count = retry_count + 1,
-            next_retry_at = ?,
-            last_error = ?,
-            error = NULL,
-            owner_id = NULL
-        WHERE id = ?
-      `)
-      .run(nextRetryAt, lastError, id);
-    return this.getTask(id);
+    return this.tasksRepo.scheduleTaskRetry(id, nextRetryAt, lastError);
   }
-
-  clearTaskRetryBackoff(id: string): TaskRecord | null {
-    this.db
-      .prepare(`UPDATE tasks SET next_retry_at = NULL WHERE id = ? AND status = 'queued'`)
-      .run(id);
-    return this.getTask(id);
-  }
-
+  clearTaskRetryBackoff(id: string): TaskRecord | null { return this.tasksRepo.clearTaskRetryBackoff(id); }
   updateTaskModel(id: string, model: string, effort?: string): TaskRecord | null {
-    if (effort !== undefined) {
-      this.db
-        .prepare(`UPDATE tasks SET model = ?, effort = ? WHERE id = ?`)
-        .run(model, effort, id);
-    } else {
-      this.db
-        .prepare(`UPDATE tasks SET model = ? WHERE id = ?`)
-        .run(model, id);
-    }
-    return this.getTask(id);
+    return this.tasksRepo.updateTaskModel(id, model, effort);
   }
-
-  getSoonestRetryAt(): string | null {
-    const row = this.db
-      .prepare(`SELECT MIN(next_retry_at) AS soonest FROM tasks WHERE status = 'queued' AND next_retry_at IS NOT NULL`)
-      .get() as { soonest?: string | null } | undefined;
-    return row?.soonest ? String(row.soonest) : null;
-  }
-
-  getTaskByClientRequestId(clientRequestId: string): TaskRecord | null {
-    const clean = clientRequestId.trim();
-    if (!clean) return null;
-    const row = this.db
-      .prepare(`SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1`)
-      .get(clean) as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
-  }
-
-  saveTaskCheckpoint(taskId: string, checkpoint: TaskCheckpoint): void {
-    const now = checkpoint.updatedAt || new Date().toISOString();
-    this.db
-      .prepare(`
-        INSERT OR REPLACE INTO task_checkpoints (task_id, checkpoint_json, updated_at)
-        VALUES (?, ?, ?)
-      `)
-      .run(taskId, JSON.stringify({ ...checkpoint, updatedAt: now }), now);
-  }
-
-  getTaskCheckpoint(taskId: string): TaskCheckpoint | null {
-    const row = this.db
-      .prepare(`SELECT checkpoint_json FROM task_checkpoints WHERE task_id = ?`)
-      .get(taskId) as { checkpoint_json?: string } | undefined;
-    if (!row?.checkpoint_json) return null;
-    try {
-      const parsed = JSON.parse(String(row.checkpoint_json)) as TaskCheckpoint;
-      if (!parsed || parsed.version !== 1) return null;
-      return parsed;
-    } catch {
-      return null;
-    }
-  }
-
-  deleteTaskCheckpoint(taskId: string): void {
-    this.db.prepare(`DELETE FROM task_checkpoints WHERE task_id = ?`).run(taskId);
-  }
-
+  getSoonestRetryAt(): string | null { return this.tasksRepo.getSoonestRetryAt(); }
+  getTaskByClientRequestId(clientRequestId: string): TaskRecord | null { return this.tasksRepo.getTaskByClientRequestId(clientRequestId); }
+  saveTaskCheckpoint(taskId: string, checkpoint: TaskCheckpoint): void { this.checkpointsRepo.saveTaskCheckpoint(taskId, checkpoint); }
+  getTaskCheckpoint(taskId: string): TaskCheckpoint | null { return this.checkpointsRepo.getTaskCheckpoint(taskId); }
+  deleteTaskCheckpoint(taskId: string): void { this.checkpointsRepo.deleteTaskCheckpoint(taskId); }
+  saveTaskStepSnapshot(input: {
+    taskId: string; stepIndex: number; turn: number; toolName?: string | null;
+    summary: string; assistantText: string; historyJson?: string | null;
+  }): TaskStepSnapshotRecord { return this.checkpointsRepo.saveTaskStepSnapshot(input); }
+  listTaskStepSnapshots(taskId: string): TaskStepSnapshotRecord[] { return this.checkpointsRepo.listTaskStepSnapshots(taskId); }
   buildFallbackResumeSummary(taskId: string, maxChars = 6000): string | null {
-    const events = this.getTaskEvents(taskId);
-    if (events.length === 0) return null;
-
-    const toolLines: string[] = [];
-    let partialOutput = '';
-    for (const ev of events) {
-      if (ev.type === 'tool_call' && typeof ev.payload.name === 'string') {
-        const args = ev.payload.args as Record<string, unknown> | undefined;
-        const hint =
-          typeof args?.command === 'string'
-            ? args.command.replace(/\s+/g, ' ').slice(0, 120)
-            : typeof args?.path === 'string'
-              ? args.path
-              : typeof args?.jobId === 'string'
-                ? args.jobId
-                : '';
-        toolLines.push(`- tool_call ${ev.payload.name}${hint ? `: ${hint}` : ''}`);
-      } else if (ev.type === 'tool_result' && typeof ev.payload.name === 'string') {
-        const res = ev.payload.result as Record<string, unknown> | undefined;
-        const ok = res?.ok === false || res?.error ? 'failed' : 'ok';
-        toolLines.push(`  -> tool_result ${ev.payload.name}: ${ok}`);
-      } else if (ev.type === 'content_delta' && typeof ev.payload.text === 'string') {
-        partialOutput += ev.payload.text;
-      }
-    }
-
-    if (toolLines.length === 0 && !partialOutput.trim()) return null;
-
-    const parts: string[] = [];
-    if (toolLines.length > 0) {
-      const recentTools = toolLines.slice(-40).join('\n');
-      parts.push(`Recorded tool activity (${toolLines.length} events, showing latest):\n${recentTools}`);
-    }
-    if (partialOutput.trim()) {
-      const tail = partialOutput.trim().slice(-1500);
-      parts.push(`Partial assistant output already streamed:\n${tail}`);
-    }
-    const combined = parts.join('\n\n');
-    return combined.length > maxChars ? combined.slice(-maxChars) : combined;
+    return this.checkpointsRepo.buildFallbackResumeSummary(taskId, maxChars);
   }
-
   createTask(input: {
-    prompt: string;
-    model: string;
-    thinkingBudget: number;
-    effort?: string;
-    notifyFingerprint?: string;
-    liveSearch?: boolean;
-    attachments?: TaskRecord['attachments'];
-    clientCn: string;
-    sessionId?: string | null;
-    clientRequestId?: string | null;
-    maxRetries?: number;
-    executionTarget?: ExecutionTarget;
-    hostName?: string;
-    hostOs?: HostOs;
-    peerId?: string | null;
-    injectionDepth?: number;
-    injectionSourceSessionId?: string | null;
-  }): TaskRecord {
-    const clientRequestId = input.clientRequestId && input.clientRequestId.trim()
-      ? input.clientRequestId.trim().slice(0, 128)
-      : null;
-    if (clientRequestId) {
-      const existing = this.getTaskByClientRequestId(clientRequestId);
-      if (existing) return existing!;
-    }
-    const id = `tsk_${crypto.randomBytes(6).toString('hex')}`;
-    const now = new Date().toISOString();
-    const maxRow = this.db
-      .prepare(`SELECT COALESCE(MAX(position), 0) AS max_pos FROM tasks WHERE status = 'queued'`)
-      .get() as { max_pos: number };
-    const position = Number(maxRow.max_pos) + 1.0;
-    const sessionId = input.sessionId ?? null;
-    const maxRetries = typeof input.maxRetries === 'number' && Number.isFinite(input.maxRetries)
-      ? Math.max(0.0, Math.min(100.0, Math.trunc(input.maxRetries)))
-      : 20.0;
-    const existingSession = sessionId ? this.getSession(sessionId) : null;
-    const hasExplicitHost =
-      input.executionTarget !== undefined ||
-      input.hostName !== undefined ||
-      input.hostOs !== undefined ||
-      input.peerId !== undefined;
-    const host = hasExplicitHost
-      ? normalizeExecutionHost({
-          executionTarget: input.executionTarget,
-          hostName: input.hostName,
-          hostOs: input.hostOs,
-          peerId: input.peerId
-        })
-      : (existingSession && existingSession.executionTarget === 'federated'
-          ? {
-              executionTarget: existingSession.executionTarget,
-              hostName: existingSession.hostName,
-              hostOs: existingSession.hostOs,
-              peerId: existingSession.peerId
-            }
-          : normalizeExecutionHost(undefined));
-
-    const injectionDepth =
-      typeof input.injectionDepth === 'number' && Number.isFinite(input.injectionDepth) && input.injectionDepth > 0.0
-        ? Math.trunc(input.injectionDepth)
-        : 0.0;
-    const injectionSourceSessionId = input.injectionSourceSessionId ?? null;
-
-    this.db
-      .prepare(`
-        INSERT INTO tasks (id, session_id, prompt, status, position, model, thinking_budget, effort, attachments, client_cn, client_request_id, execution_target, host_name, host_os, peer_id, injection_depth, injection_source_session_id, retry_count, max_retries, next_retry_at, last_error, created_at, notify_fp, live_search)
-        VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?)
-      `)
-      .run(
-        id,
-        sessionId,
-        input.prompt,
-        position,
-        input.model,
-        input.thinkingBudget,
-        input.effort ?? null,
-        input.attachments ? JSON.stringify(input.attachments) : null,
-        input.clientCn,
-        clientRequestId,
-        host.executionTarget,
-        host.hostName,
-        host.hostOs,
-        host.peerId,
-        injectionDepth,
-        injectionSourceSessionId,
-        maxRetries,
-        now,
-        input.notifyFingerprint ?? null,
-        input.liveSearch ? 1 : 0
-      );
-
-    if (sessionId) {
-      this.db
-        .prepare(`UPDATE sessions SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ?, updated_at = ? WHERE id = ?`)
-        .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, now, sessionId);
-      const ses = existingSession ?? this.getSession(sessionId);
-      if (ses && ses.title === 'New session') {
-        const autoTitle = input.prompt.replace(/\s+/g, ' ').trim().slice(0, 40);
-        this.renameSession(sessionId, autoTitle);
-      }
-    }
-
-    return this.getTask(id)!;
-  }
-
-  getSessionActiveTask(sessionId: string): TaskRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM tasks WHERE session_id = ? AND status = 'running' LIMIT 1`)
-      .get(sessionId) as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
-  }
-
-  getSessionNextQueuedTask(sessionId: string): TaskRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM tasks WHERE session_id = ? AND status = 'queued' ORDER BY position ASC, created_at ASC LIMIT 1`)
-      .get(sessionId) as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
-  }
-
-  getLatestSessionModel(sessionId: string): string | null {
-    const row = this.db
-      .prepare(`SELECT model FROM tasks WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`)
-      .get(sessionId) as { model?: string } | undefined;
-    return row?.model ? String(row.model) : null;
-  }
-
+    prompt: string; model: string; thinkingBudget: number; effort?: string;
+    notifyFingerprint?: string; liveSearch?: boolean; attachments?: TaskRecord['attachments'];
+    clientCn: string; sessionId?: string | null; clientRequestId?: string | null; maxRetries?: number;
+    executionTarget?: ExecutionTarget; hostName?: string; hostOs?: HostOs; peerId?: string | null;
+    injectionDepth?: number; injectionSourceSessionId?: string | null;
+  }): TaskRecord { return this.tasksRepo.createTask(input); }
+  getSessionActiveTask(sessionId: string): TaskRecord | null { return this.tasksRepo.getSessionActiveTask(sessionId); }
+  getSessionNextQueuedTask(sessionId: string): TaskRecord | null { return this.tasksRepo.getSessionNextQueuedTask(sessionId); }
+  getLatestSessionModel(sessionId: string): string | null { return this.tasksRepo.getLatestSessionModel(sessionId); }
   updateTaskExecutionHost(
     taskId: string,
     input: { executionTarget?: ExecutionTarget; hostName?: string; hostOs?: HostOs; peerId?: string | null }
-  ): TaskRecord | null {
-    const existing = this.getTask(taskId);
-    if (!existing) return null;
-    const host = normalizeExecutionHost(input);
-    this.db
-      .prepare(`UPDATE tasks SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ? WHERE id = ?`)
-      .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, taskId);
-    if (existing.sessionId) {
-      this.db
-        .prepare(`UPDATE sessions SET execution_target = ?, host_name = ?, host_os = ?, peer_id = ?, updated_at = ? WHERE id = ?`)
-        .run(host.executionTarget, host.hostName, host.hostOs, host.peerId, new Date().toISOString(), existing.sessionId);
-    }
-    return this.getTask(taskId);
-  }
-
-  # ---- Federation Peers ----
-
-  upsertFederationPeer(input: {
-    peerId: string;
-    hostName?: string;
-    hostOs?: string;
-    status?: FederationPeerStatus;
-    arch?: string | null;
-    agents?: string[];
-    lastSeenAt?: string;
-  }): FederationPeerRecord {
-    const peerId = String(input.peerId ?? '').trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64);
-    if (!peerId) throw new Error('peerId is required');
-    const now = new Date().toISOString();
-    const lastSeenAt = input.lastSeenAt && input.lastSeenAt.trim() ? input.lastSeenAt.trim() : now;
-    const hostName = (input.hostName ?? '').trim().slice(0, 64) || formatPeerDisplayName(peerId);
-    const hostOs = normalizeHostOs(input.hostOs, 'federated', `${hostName} ${peerId}`);
-    const status = normalizePeerStatus(input.status);
-    const arch = typeof input.arch === 'string' && input.arch.trim() ? input.arch.trim().slice(0, 32) : null;
-    const agents = Array.isArray(input.agents)
-      ? input.agents.map((a) => String(a).trim()).filter(Boolean).slice(0, 16)
-      : [];
-
-    this.db
-      .prepare(`
-        INSERT INTO federation_peers (peer_id, host_name, host_os, status, arch, agents_json, last_seen_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(peer_id) DO UPDATE SET
-          host_name = excluded.host_name,
-          host_os = excluded.host_os,
-          status = excluded.status,
-          arch = COALESCE(excluded.arch, federation_peers.arch),
-          agents_json = CASE WHEN excluded.agents_json != '[]' THEN excluded.agents_json ELSE federation_peers.agents_json END,
-          last_seen_at = excluded.last_seen_at
-      `)
-      .run(peerId, hostName, hostOs, status, arch, JSON.stringify(agents), lastSeenAt, now);
-
-    const row = this.db.prepare(`SELECT * FROM federation_peers WHERE peer_id = ?`).get(peerId) as Record<string, unknown>;
-    return this.mapFederationPeer(row);
-  }
-
-  listFederationPeers(): FederationPeerRecord[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM federation_peers ORDER BY last_seen_at DESC`)
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapFederationPeer(r));
-  }
-
-  deleteFederationPeer(peerId: string): boolean {
-    const info = this.db.prepare(`DELETE FROM federation_peers WHERE peer_id = ?`).run(peerId);
-    return Number(info.changes) > 0.0;
-  }
-
-  getTask(id: string): TaskRecord | null {
-    const row = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
-  }
-
-  listTasks(limit = 100, sessionId?: string): TaskRecord[] {
-    if (sessionId) {
-      const rows = this.db
-        .prepare(`
-          SELECT * FROM tasks
-          WHERE session_id = ?
-          ORDER BY
-            CASE status
-              WHEN 'running' THEN 0
-              WHEN 'queued' THEN 1
-              ELSE 2
-            END ASC,
-            CASE WHEN status = 'queued' THEN position ELSE 0 END ASC,
-            COALESCE(completed_at, created_at) DESC,
-            created_at DESC
-          LIMIT ?
-        `)
-        .all(sessionId, limit) as Array<Record<string, unknown>>;
-      return rows.map((r) => this.mapTask(r));
-    }
-
-    const rows = this.db
-      .prepare(`
-        SELECT * FROM tasks
-        ORDER BY
-          CASE status
-            WHEN 'running' THEN 0
-            WHEN 'queued' THEN 1
-            ELSE 2
-          END ASC,
-          CASE WHEN status = 'queued' THEN position ELSE 0 END ASC,
-          COALESCE(completed_at, created_at) DESC,
-          created_at DESC
-        LIMIT ?
-      `)
-      .all(limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTask(r));
-  }
-
-  listRecentTerminalTasks(limit = 20): TaskRecord[] {
-    const safeLimit = Math.max(1.0, Math.min(100.0, Math.trunc(limit)));
-    const rows = this.db
-      .prepare(`
-        SELECT * FROM tasks
-        WHERE status IN ('completed', 'failed')
-        ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC
-        LIMIT ?
-      `)
-      .all(safeLimit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapTask(r));
-  }
-
+  ): TaskRecord | null { return this.tasksRepo.updateTaskExecutionHost(taskId, input); }
+  getTask(id: string): TaskRecord | null { return this.tasksRepo.getTask(id); }
+  listTasks(limit = 100, sessionId?: string): TaskRecord[] { return this.tasksRepo.listTasks(limit, sessionId); }
+  listRecentTerminalTasks(limit = 20): TaskRecord[] { return this.tasksRepo.listRecentTerminalTasks(limit); }
   getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false): TaskRecord | null {
-    const nowIso = new Date().toISOString();
-    const clauses: string[] = [`status = 'queued'`, `(next_retry_at IS NULL OR next_retry_at <= ?)`];
-    const params: string[] = [nowIso];
-    if (excludeSessionKeys.length > 0) {
-      const placeholders = excludeSessionKeys.map(() => '?').join(', ');
-      clauses.push(`COALESCE(session_id, '__global__') NOT IN (${placeholders})`);
-      for (const k of excludeSessionKeys) {
-        params.push(k);
-      }
-    }
-    if (excludeCodex) {
-      clauses.push(`model != 'codex' AND model NOT LIKE 'codex:%'`);
-    }
-    const row = this.db
-      .prepare(`SELECT * FROM tasks WHERE ${clauses.join(' AND ')} ORDER BY position ASC, created_at ASC LIMIT 1`)
-      .get(...params) as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
+    return this.tasksRepo.getNextQueuedTask(excludeSessionKeys, excludeCodex);
   }
-
-  getRunningTask(): TaskRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM tasks WHERE status = 'running' LIMIT 1`)
-      .get() as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
-  }
-
-  countActiveOrQueued(): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE status IN ('queued', 'running')`)
-      .get() as { cnt: number };
-    return Number(row.cnt);
-  }
-
+  getRunningTask(): TaskRecord | null { return this.tasksRepo.getRunningTask(); }
+  countActiveOrQueued(): number { return this.tasksRepo.countActiveOrQueued(); }
   updateTaskStatus(id: string, status: TaskStatus, error: string | null = null, ownerId?: string | null): TaskRecord | null {
-    const now = new Date().toISOString();
-    if (status === 'running') {
-      if (ownerId !== undefined) {
-        this.db
-          .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL, owner_id = ? WHERE id = ?`)
-          .run(status, now, ownerId, id);
-      } else {
-        this.db
-          .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL WHERE id = ?`)
-          .run(status, now, id);
-      }
-    } else if (status === 'completed') {
-      this.db
-        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, last_error = NULL, error = ?, owner_id = NULL WHERE id = ?`)
-        .run(status, now, error, id);
-    } else if (status === 'failed' || status === 'cancelled') {
-      this.db
-        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, error = ?, owner_id = NULL WHERE id = ?`)
-        .run(status, now, error, id);
-    } else {
-      this.db.prepare(`UPDATE tasks SET status = ?, error = ?, owner_id = NULL WHERE id = ?`).run(status, error, id);
-    }
-    return this.getTask(id);
+    return this.tasksRepo.updateTaskStatus(id, status, error, ownerId);
   }
-
   reorderQueuedTasks(orderedIds: string[], sessionId?: string): TaskRecord[] {
-    const scopeSession = typeof sessionId === 'string' && sessionId.trim().length > 0 ? sessionId.trim() : null;
-    const selectQueued = this.db.prepare(
-      `SELECT id, session_id FROM tasks WHERE status = 'queued' ORDER BY position ASC, created_at ASC`
-    );
-    const update = this.db.prepare(`UPDATE tasks SET position = ? WHERE id = ? AND status = 'queued'`);
-
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const queued = selectQueued.all() as Array<{ id: string; session_id: string | null }>;
-      const queuedMap = new Map<string, string | null>();
-      for (const q of queued) {
-        queuedMap.set(q.id, q.session_id ? String(q.session_id) : null);
-      }
-
-      const validOrdered: string[] = [];
-      const validSet = new Set<string>();
-      for (const id of orderedIds) {
-        if (!queuedMap.has(id) || validSet.has(id)) continue;
-        if (scopeSession !== null && queuedMap.get(id) !== scopeSession) continue;
-        validOrdered.push(id);
-        validSet.add(id);
-      }
-
-      # In-place slot permutation: only permute the global slots currently occupied
-      # by the valid reordered subset so other sessions' queued tasks keep their exact
-      # relative global positions and newly enqueued tasks are never displaced.
-      const finalOrder = queued.map((q) => q.id);
-      if (validOrdered.length > 0) {
-        const occupiedSlots: int[] = [];
-        for (let i: int = 0; i < queued.length; i += 1) {
-          if (validSet.has(queued[i].id)) {
-            occupiedSlots.push(i);
-          }
-        }
-        for (let k: int = 0; k < occupiedSlots.length; k += 1) {
-          finalOrder[occupiedSlots[k]] = validOrdered[k];
-        }
-      }
-
-      finalOrder.forEach((id, idx) => {
-        update.run(idx + 1, id);
-      });
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-
-    return this.listTasks();
+    return this.tasksRepo.reorderQueuedTasks(orderedIds, sessionId);
   }
-
-  deleteTask(id: string): boolean {
-    const info = this.db.prepare(`DELETE FROM tasks WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
-  }
-
-  appendEvent(taskId: string, type: TaskEventType, payload: Record<string, unknown>): TaskEventRecord {
-    const now = new Date().toISOString();
-    const seqRow = this.db
-      .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM task_events WHERE task_id = ?`)
-      .get(taskId) as { max_seq: number };
-    const seq = Number(seqRow.max_seq) + 1.0;
-    const info = this.db
-      .prepare(`INSERT INTO task_events (task_id, seq, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(taskId, seq, type, JSON.stringify(payload), now);
-    return {
-      id: Number(info.lastInsertRowid),
-      taskId,
-      seq,
-      type,
-      payload,
-      createdAt: now
-    };
-  }
-
-  getTaskEvents(taskId: string): TaskEventRecord[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM task_events WHERE task_id = ? ORDER BY seq ASC`)
-      .all(taskId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: Number(r.id),
-      taskId: String(r.task_id),
-      seq: Number(r.seq),
-      type: asTaskEventType(r.type),
-      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
-      createdAt: String(r.created_at)
-    }));
-  }
-
+  deleteTask(id: string): boolean { return this.tasksRepo.deleteTask(id); }
   addSteering(
     taskId: string,
     content: string,
-    clientRequestIdOrMeta?:
-      | string
-      | null
-      | { sourceSessionId?: string | null; sourceTaskId?: string | null; hopDepth?: number },
+    clientRequestIdOrMeta?: string | null | { sourceSessionId?: string | null; sourceTaskId?: string | null; hopDepth?: number },
     explicitMeta?: { sourceSessionId?: string | null; sourceTaskId?: string | null; hopDepth?: number }
-  ): SteeringRecord {
-    const clientRequestId = typeof clientRequestIdOrMeta === 'string' ? clientRequestIdOrMeta : null;
-    const meta =
-      explicitMeta ??
-      (clientRequestIdOrMeta && typeof clientRequestIdOrMeta === 'object' ? clientRequestIdOrMeta : undefined);
-    const cleanReqId = clientRequestId && clientRequestId.trim() ? clientRequestId.trim().slice(0, 128) : null;
-    if (cleanReqId) {
-      const existing = this.db
-        .prepare(`SELECT * FROM steering_messages WHERE task_id = ? AND client_request_id = ? LIMIT 1`)
-        .get(taskId, cleanReqId) as Record<string, unknown> | undefined;
-      if (existing) return this.mapSteering(existing);
-    }
-    const id = `str_${crypto.randomBytes(6).toString('hex')}`;
-    const now = new Date().toISOString();
-    const sourceSessionId = meta?.sourceSessionId ?? null;
-    const sourceTaskId = meta?.sourceTaskId ?? null;
-    const hopDepth =
-      typeof meta?.hopDepth === 'number' && Number.isFinite(meta.hopDepth) && meta.hopDepth > 0.0
-        ? Math.trunc(meta.hopDepth)
-        : 0.0;
-    this.db
-      .prepare(`
-        INSERT INTO steering_messages (id, task_id, content, source_session_id, source_task_id, hop_depth, applied, created_at, client_request_id)
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
-      `)
-      .run(id, taskId, content, sourceSessionId, sourceTaskId, hopDepth, now, cleanReqId);
-    if (hopDepth > 0.0) {
-      this.db
-        .prepare(`UPDATE tasks SET injection_depth = MAX(COALESCE(injection_depth, 0), ?) WHERE id = ?`)
-        .run(hopDepth, taskId);
-    }
-    return {
-      id,
-      taskId,
-      content,
-      sourceSessionId,
-      sourceTaskId,
-      hopDepth,
-      applied: false,
-      createdAt: now,
-      appliedAt: null
-    };
-  }
+  ): SteeringRecord { return this.checkpointsRepo.addSteering(taskId, content, clientRequestIdOrMeta, explicitMeta); }
+  countPendingSteerings(taskId: string): number { return this.checkpointsRepo.countPendingSteerings(taskId); }
+  getPendingSteerings(taskId: string): SteeringRecord[] { return this.checkpointsRepo.getPendingSteerings(taskId); }
+  getAllSteerings(taskId: string): SteeringRecord[] { return this.checkpointsRepo.getAllSteerings(taskId); }
+  markSteeringsApplied(ids: string[]): void { this.checkpointsRepo.markSteeringsApplied(ids); }
+  getTaskDetail(id: string): TaskDetail | null { return this.tasksRepo.getTaskDetail(id); }
 
-  countPendingSteerings(taskId: string): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM steering_messages WHERE task_id = ? AND applied = 0`)
-      .get(taskId) as { cnt?: number } | undefined;
-    return Number(row?.cnt ?? 0);
-  }
+  # ---- Events, SSE Journal, Push & Audit ----
 
-  getPendingSteerings(taskId: string): SteeringRecord[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM steering_messages WHERE task_id = ? AND applied = 0 ORDER BY created_at ASC`)
-      .all(taskId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapSteering(r));
+  appendEvent(taskId: string, type: TaskEventType, payload: Record<string, unknown>): TaskEventRecord {
+    return this.eventsRepo.appendEvent(taskId, type, payload);
   }
-
-  getAllSteerings(taskId: string): SteeringRecord[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM steering_messages WHERE task_id = ? ORDER BY created_at ASC`)
-      .all(taskId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapSteering(r));
+  getTaskEvents(taskId: string): TaskEventRecord[] { return this.eventsRepo.getTaskEvents(taskId); }
+  appendStreamEvent(
+    eventType: string,
+    payload: Record<string, unknown>,
+    meta?: { sessionId?: string | null; taskId?: string | null }
+  ): SseEventLogRecord { return this.eventsRepo.appendStreamEvent(eventType, payload, meta); }
+  getLatestStreamEventId(): number { return this.eventsRepo.getLatestStreamEventId(); }
+  listStreamEventsAfter(lastEventId: number, limit = 500): SseEventLogRecord[] {
+    return this.eventsRepo.listStreamEventsAfter(lastEventId, limit);
   }
-
-  markSteeringsApplied(ids: string[]): void {
-    if (ids.length === 0) return;
-    const now = new Date().toISOString();
-    const stmt = this.db.prepare(`UPDATE steering_messages SET applied = 1, applied_at = ? WHERE id = ?`);
-    for (const id of ids) {
-      stmt.run(now, id);
-    }
+  pushSubscription(fp: string): import('web-push').PushSubscription | undefined { return this.eventsRepo.pushSubscription(fp); }
+  listPushSubscriptions(): Array<{ fingerprint: string; subscription: import('web-push').PushSubscription }> {
+    return this.eventsRepo.listPushSubscriptions();
   }
-
-  getTaskDetail(id: string): TaskDetail | null {
-    const task = this.getTask(id);
-    if (!task) return null;
-    return {
-      ...task,
-      events: this.getTaskEvents(id),
-      steerings: this.getAllSteerings(id)
-    };
-  }
-
+  savePush(fp: string, sub: import('web-push').PushSubscription | null): void { this.eventsRepo.savePush(fp, sub); }
   logAudit(clientFingerprint: string, clientCn: string, action: string, detail: string): void {
-    this.db
-      .prepare(`INSERT INTO audit_log (client_fingerprint, client_cn, action, detail, created_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(clientFingerprint, clientCn, action, detail, new Date().toISOString());
+    this.eventsRepo.logAudit(clientFingerprint, clientCn, action, detail);
   }
+  getAuditLogs(limit = 50) { return this.eventsRepo.getAuditLogs(limit); }
 
-  getAuditLogs(limit = 50): Array<{ id: number; clientFingerprint: string; clientCn: string; action: string; detail: string; createdAt: string }> {
-    const rows = this.db
-      .prepare(`SELECT * FROM audit_log ORDER BY id DESC LIMIT ?`)
-      .all(limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: Number(r.id),
-      clientFingerprint: String(r.client_fingerprint),
-      clientCn: String(r.client_cn),
-      action: String(r.action),
-      detail: String(r.detail),
-      createdAt: String(r.created_at)
-    }));
-  }
+  # ---- Host Actions & Job Watches ----
 
-  # ---- Host Actions (external operator queue) ----
-
-  private resolveExistingSessionId(sessionId?: string | null): string | null {
-    const clean = (sessionId ?? '').trim();
-    if (!clean) return null;
-    const row = this.db.prepare(`SELECT id FROM sessions WHERE id = ?`).get(clean) as { id?: string } | undefined;
-    return row?.id ? String(row.id) : null;
-  }
-
-  private resolveExistingTaskId(taskId?: string | null): string | null {
-    const clean = (taskId ?? '').trim();
-    if (!clean) return null;
-    const row = this.db.prepare(`SELECT id FROM tasks WHERE id = ?`).get(clean) as { id?: string } | undefined;
-    return row?.id ? String(row.id) : null;
-  }
-
-  upsertHostAction(input: UpsertHostActionInput): HostActionRecord {
-    const title = input.title.trim();
-    const reason = input.reason.trim();
-    const instructions = input.instructions.trim();
-    if (!title) throw new Error('Host action title cannot be empty');
-    if (!reason) throw new Error('Host action reason cannot be empty');
-    if (!instructions) throw new Error('Host action instructions cannot be empty');
-
-    const dedupeKey = input.dedupeKey ? input.dedupeKey.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-') : null;
-    const project = (input.project ?? '').trim();
-    const category = (input.category ?? 'ops').trim().toLowerCase() || 'ops';
-    const command = input.command && input.command.trim() ? input.command.trim() : null;
-    const priority = normalizeHostActionPriority(input.priority);
-    const sessionId = this.resolveExistingSessionId(input.sessionId);
-    const taskId = this.resolveExistingTaskId(input.taskId);
-    const now = new Date().toISOString();
-
-    if (dedupeKey) {
-      const existing = this.getHostActionByDedupeKey(dedupeKey);
-      if (existing) {
-        this.db
-          .prepare(`
-            UPDATE host_actions
-            SET session_id = COALESCE(?, session_id),
-                task_id = COALESCE(?, task_id),
-                project = ?,
-                category = ?,
-                title = ?,
-                reason = ?,
-                instructions = ?,
-                command = ?,
-                priority = ?,
-                status = 'pending',
-                resolution_note = NULL,
-                resolved_at = NULL,
-                updated_at = ?
-            WHERE id = ?
-          `)
-          .run(sessionId, taskId, project, category, title, reason, instructions, command, priority, now, existing.id);
-        return this.getHostAction(existing.id)!;
-      }
-    }
-
-    const id = `hst_${crypto.randomBytes(6).toString('hex')}`;
-    this.db
-      .prepare(`
-        INSERT INTO host_actions (
-          id, dedupe_key, session_id, task_id, project, category, title, reason, instructions,
-          command, priority, status, resolution_note, created_at, updated_at, resolved_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, NULL)
-      `)
-      .run(id, dedupeKey, sessionId, taskId, project, category, title, reason, instructions, command, priority, now, now);
-    return this.getHostAction(id)!;
-  }
-
-  getHostAction(id: string): HostActionRecord | null {
-    const row = this.db.prepare(`SELECT * FROM host_actions WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapHostAction(row) : null;
-  }
-
-  getHostActionByDedupeKey(dedupeKey: string): HostActionRecord | null {
-    const row = this.db.prepare(`SELECT * FROM host_actions WHERE dedupe_key = ?`).get(dedupeKey) as Record<string, unknown> | undefined;
-    return row ? this.mapHostAction(row) : null;
-  }
-
-  listHostActions(filter?: HostActionFilter): HostActionRecord[] {
-    const clauses: string[] = [];
-    const params: Array<string | number> = [];
-
-    if (filter?.status && filter.status !== 'all') {
-      clauses.push(`status = ?`);
-      params.push(String(normalizeHostActionStatus(filter.status)));
-    }
-    if (filter?.project && filter.project.trim()) {
-      clauses.push(`project = ?`);
-      params.push(filter.project.trim());
-    }
-    if (filter?.category && filter.category.trim()) {
-      clauses.push(`category = ?`);
-      params.push(filter.category.trim().toLowerCase());
-    }
-
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
-      ? Math.max(1.0, Math.min(500.0, Math.trunc(filter.limit)))
-      : 200.0;
-    params.push(limit);
-
-    const rows = this.db
-      .prepare(`
-        SELECT * FROM host_actions
-        ${where}
-        ORDER BY
-          CASE status WHEN 'pending' THEN 0 WHEN 'done' THEN 1 ELSE 2 END ASC,
-          CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
-          updated_at DESC
-        LIMIT ?
-      `)
-      .all(...params) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapHostAction(r));
-  }
-
+  upsertHostAction(input: UpsertHostActionInput): HostActionRecord { return this.watchesRepo.upsertHostAction(input); }
+  getHostAction(id: string): HostActionRecord | null { return this.watchesRepo.getHostAction(id); }
+  getHostActionByDedupeKey(dedupeKey: string): HostActionRecord | null { return this.watchesRepo.getHostActionByDedupeKey(dedupeKey); }
+  listHostActions(filter?: HostActionFilter): HostActionRecord[] { return this.watchesRepo.listHostActions(filter); }
   updateHostAction(id: string, patch: UpdateHostActionPatch): HostActionRecord | null {
-    const existing = this.getHostAction(id);
-    if (!existing) return null;
-
-    const status = patch.status !== undefined ? normalizeHostActionStatus(patch.status) : existing.status;
-    const now = new Date().toISOString();
-    const resolvedAt = status === 'pending' ? null : (existing.resolvedAt ?? now);
-    const resolutionNote =
-      patch.resolutionNote !== undefined
-        ? (patch.resolutionNote && patch.resolutionNote.trim() ? patch.resolutionNote.trim() : null)
-        : (status === 'pending' ? null : existing.resolutionNote);
-    const title = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
-    const reason = patch.reason !== undefined ? patch.reason.trim() || existing.reason : existing.reason;
-    const instructions = patch.instructions !== undefined ? patch.instructions.trim() || existing.instructions : existing.instructions;
-    const command =
-      patch.command !== undefined
-        ? (patch.command && patch.command.trim() ? patch.command.trim() : null)
-        : existing.command;
-    const priority = patch.priority !== undefined ? normalizeHostActionPriority(patch.priority) : existing.priority;
-    const category = patch.category !== undefined ? (patch.category.trim().toLowerCase() || existing.category) : existing.category;
-    const project = patch.project !== undefined ? patch.project.trim() : existing.project;
-
-    this.db
-      .prepare(`
-        UPDATE host_actions
-        SET status = ?,
-            resolution_note = ?,
-            resolved_at = ?,
-            title = ?,
-            reason = ?,
-            instructions = ?,
-            command = ?,
-            priority = ?,
-            category = ?,
-            project = ?,
-            updated_at = ?
-        WHERE id = ?
-      `)
-      .run(status, resolutionNote, resolvedAt, title, reason, instructions, command, priority, category, project, now, id);
-    return this.getHostAction(id);
+    return this.watchesRepo.updateHostAction(id, patch);
   }
+  deleteHostAction(id: string): boolean { return this.watchesRepo.deleteHostAction(id); }
+  countPendingHostActions(): number { return this.watchesRepo.countPendingHostActions(); }
+  importHostActionsFromFile(seedPath: string): int { return this.watchesRepo.importHostActionsFromFile(seedPath); }
 
-  deleteHostAction(id: string): boolean {
-    const info = this.db.prepare(`DELETE FROM host_actions WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
-  }
-
-  countPendingHostActions(): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM host_actions WHERE status = 'pending'`)
-      .get() as { cnt: number };
-    return Number(row.cnt);
-  }
-
-  importHostActionsFromFile(seedPath: string): int {
-    if (!fs.existsSync(seedPath)) return 0;
-    const raw = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as { actions?: UpsertHostActionInput[] };
-    const items = Array.isArray(raw.actions) ? raw.actions : [];
-    let imported = 0;
-    for (const item of items) {
-      if (!item || typeof item.title !== 'string' || typeof item.reason !== 'string' || typeof item.instructions !== 'string') {
-        continue;
-      }
-      const dedupeKey = item.dedupeKey ? item.dedupeKey.trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-') : null;
-      if (dedupeKey && this.getHostActionByDedupeKey(dedupeKey)) {
-        continue;
-      }
-      this.upsertHostAction({ ...item, dedupeKey });
-      imported += 1;
-    }
-    return imported;
-  }
-
-  # ---- Job Watches (Sleep-and-Wake Long-Running Job Supervisor) ----
-
-  createJobWatch(input: CreateJobWatchInput): JobWatchRecord {
-    const jobId = input.jobId.trim();
-    const goal = input.goal.trim();
-    if (!jobId) throw new Error('jobId is required');
-    if (!goal) throw new Error('goal is required');
-
-    const id = `wat_${crypto.randomBytes(6).toString('hex')}`;
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const sessionId = this.resolveExistingSessionId(input.sessionId);
-    const model = input.model.trim() || 'gemini-4-neon';
-    const thinkingBudget = typeof input.thinkingBudget === 'number' && Number.isFinite(input.thinkingBudget)
-      ? Math.max(0.0, Math.round(input.thinkingBudget))
-      : 4096.0;
-    const effort = input.effort && input.effort.trim() ? input.effort.trim() : null;
-    const clientCn = (input.clientCn ?? 'supervisor').trim() || 'supervisor';
-    const notifyFp = input.notifyFingerprint && input.notifyFingerprint.trim() ? input.notifyFingerprint.trim() : null;
-    const label = (input.label ?? '').trim() || goal.slice(0, 60);
-    const handoffNote = (input.handoffNote ?? '').trim();
-    const checkIntervalSec = clampCheckIntervalSec(input.checkIntervalSec);
-    const nextCheckAt = new Date(nowMs + checkIntervalSec * 1000.0).toISOString();
-    const stallThresholdSec = clampStallThresholdSec(input.stallThresholdSec);
-    const errorPatterns = sanitizeErrorPatterns(input.errorPatterns);
-    const maxRestarts = typeof input.maxRestarts === 'number' && Number.isFinite(input.maxRestarts)
-      ? Math.max(0.0, Math.min(20.0, Math.round(input.maxRestarts)))
-      : 3.0;
-    const initialLogBytes = typeof input.initialLogBytes === 'number' && Number.isFinite(input.initialLogBytes) && input.initialLogBytes >= 0.0
-      ? Math.round(input.initialLogBytes)
-      : 0.0;
-
-    this.db
-      .prepare(`
-        INSERT INTO job_watches (
-          id, job_id, session_id, model, thinking_budget, effort, client_cn, notify_fp,
-          label, goal, handoff_note, status, check_interval_sec, next_check_at,
-          stall_threshold_sec, error_patterns_json, max_restarts, restart_count,
-          check_count, last_checked_at, last_log_bytes, last_wake_reason, active_task_id,
-          created_at, updated_at, completed_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, 0, NULL, ?, NULL, NULL, ?, ?, NULL)
-      `)
-      .run(
-        id,
-        jobId,
-        sessionId,
-        model,
-        thinkingBudget,
-        effort,
-        clientCn,
-        notifyFp,
-        label,
-        goal,
-        handoffNote,
-        checkIntervalSec,
-        nextCheckAt,
-        stallThresholdSec,
-        JSON.stringify(errorPatterns),
-        maxRestarts,
-        initialLogBytes,
-        now,
-        now
-      );
-    return this.getJobWatch(id)!;
-  }
-
-  getJobWatch(id: string): JobWatchRecord | null {
-    const row = this.db.prepare(`SELECT * FROM job_watches WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapJobWatch(row) : null;
-  }
-
-  findActiveWatchByJobId(jobId: string): JobWatchRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM job_watches WHERE job_id = ? AND status IN ('active', 'paused') ORDER BY updated_at DESC LIMIT 1`)
-      .get(jobId) as Record<string, unknown> | undefined;
-    return row ? this.mapJobWatch(row) : null;
-  }
-
+  createJobWatch(input: CreateJobWatchInput): JobWatchRecord { return this.watchesRepo.createJobWatch(input); }
+  getJobWatch(id: string): JobWatchRecord | null { return this.watchesRepo.getJobWatch(id); }
+  findActiveWatchByJobId(jobId: string): JobWatchRecord | null { return this.watchesRepo.findActiveWatchByJobId(jobId); }
   listJobWatches(filter?: { status?: string; sessionId?: string; limit?: number }): JobWatchRecord[] {
-    const clauses: string[] = [];
-    const params: Array<string | number> = [];
-
-    if (filter?.status && filter.status !== 'all') {
-      if (filter.status === 'open') {
-        clauses.push(`status IN ('active', 'paused')`);
-      } else {
-        clauses.push(`status = ?`);
-        params.push(String(normalizeJobWatchStatus(filter.status)));
-      }
-    }
-    if (filter?.sessionId && filter.sessionId.trim()) {
-      clauses.push(`session_id = ?`);
-      params.push(filter.sessionId.trim());
-    }
-
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
-      ? Math.max(1.0, Math.min(200.0, Math.trunc(filter.limit)))
-      : 100.0;
-    params.push(limit);
-
-    const rows = this.db
-      .prepare(`
-        SELECT * FROM job_watches
-        ${where}
-        ORDER BY
-          CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END ASC,
-          next_check_at ASC,
-          updated_at DESC
-        LIMIT ?
-      `)
-      .all(...params) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapJobWatch(r));
+    return this.watchesRepo.listJobWatches(filter);
   }
-
   updateJobWatch(id: string, patch: UpdateJobWatchPatch): JobWatchRecord | null {
-    const existing = this.getJobWatch(id);
-    if (!existing) return null;
-
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const jobId = patch.jobId !== undefined ? (patch.jobId.trim() || existing.jobId) : existing.jobId;
-    const label = patch.label !== undefined ? (patch.label.trim() || existing.label) : existing.label;
-    const goal = patch.goal !== undefined ? (patch.goal.trim() || existing.goal) : existing.goal;
-    const handoffNote = patch.handoffNote !== undefined ? patch.handoffNote.trim() : existing.handoffNote;
-    const status = patch.status !== undefined ? normalizeJobWatchStatus(patch.status) : existing.status;
-    const checkIntervalSec = patch.checkIntervalSec !== undefined
-      ? clampCheckIntervalSec(patch.checkIntervalSec)
-      : existing.checkIntervalSec;
-    const nextCheckAt = patch.nextCheckAt !== undefined
-      ? patch.nextCheckAt
-      : patch.checkIntervalSec !== undefined
-        ? new Date(nowMs + checkIntervalSec * 1000.0).toISOString()
-        : existing.nextCheckAt;
-    const stallThresholdSec = patch.stallThresholdSec !== undefined
-      ? clampStallThresholdSec(patch.stallThresholdSec)
-      : existing.stallThresholdSec;
-    const errorPatterns = patch.errorPatterns !== undefined
-      ? sanitizeErrorPatterns(patch.errorPatterns)
-      : existing.errorPatterns;
-    const maxRestarts = patch.maxRestarts !== undefined && Number.isFinite(patch.maxRestarts)
-      ? Math.max(0.0, Math.min(20.0, Math.round(patch.maxRestarts)))
-      : existing.maxRestarts;
-    const restartCount = patch.restartCount !== undefined
-      ? Math.max(0.0, Math.round(patch.restartCount))
-      : existing.restartCount + (patch.incrementRestart ? 1.0 : 0.0);
-    const checkCount = patch.checkCount !== undefined
-      ? Math.max(0.0, Math.round(patch.checkCount))
-      : existing.checkCount + (patch.incrementCheck ? 1.0 : 0.0);
-    const lastCheckedAt = patch.lastCheckedAt !== undefined ? patch.lastCheckedAt : existing.lastCheckedAt;
-    const lastLogBytes = patch.lastLogBytes !== undefined && Number.isFinite(patch.lastLogBytes)
-      ? Math.max(0.0, Math.round(patch.lastLogBytes))
-      : existing.lastLogBytes;
-    const lastWakeReason = patch.lastWakeReason !== undefined ? patch.lastWakeReason : existing.lastWakeReason;
-    const activeTaskId = patch.activeTaskId !== undefined ? patch.activeTaskId : existing.activeTaskId;
-    const isTerminal = status === 'completed' || status === 'failed' || status === 'cancelled';
-    const completedAt = isTerminal ? (existing.completedAt ?? now) : null;
-
-    this.db
-      .prepare(`
-        UPDATE job_watches
-        SET job_id = ?,
-            label = ?,
-            goal = ?,
-            handoff_note = ?,
-            status = ?,
-            check_interval_sec = ?,
-            next_check_at = ?,
-            stall_threshold_sec = ?,
-            error_patterns_json = ?,
-            max_restarts = ?,
-            restart_count = ?,
-            check_count = ?,
-            last_checked_at = ?,
-            last_log_bytes = ?,
-            last_wake_reason = ?,
-            active_task_id = ?,
-            updated_at = ?,
-            completed_at = ?
-        WHERE id = ?
-      `)
-      .run(
-        jobId,
-        label,
-        goal,
-        handoffNote,
-        status,
-        checkIntervalSec,
-        nextCheckAt,
-        stallThresholdSec,
-        JSON.stringify(errorPatterns),
-        maxRestarts,
-        restartCount,
-        checkCount,
-        lastCheckedAt,
-        lastLogBytes,
-        lastWakeReason,
-        isTerminal ? null : activeTaskId,
-        now,
-        completedAt,
-        id
-      );
-    return this.getJobWatch(id);
+    return this.watchesRepo.updateJobWatch(id, patch);
   }
+  deleteJobWatch(id: string): boolean { return this.watchesRepo.deleteJobWatch(id); }
+  countActiveJobWatches(): number { return this.watchesRepo.countActiveJobWatches(); }
 
-  deleteJobWatch(id: string): boolean {
-    const info = this.db.prepare(`DELETE FROM job_watches WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
-  }
+  # ---- Metrics, Observability & FTS5 Search ----
 
-  countActiveJobWatches(): number {
-    const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM job_watches WHERE status = 'active'`)
-      .get() as { cnt: number };
-    return Number(row.cnt);
-  }
-
-  private mapJobWatch(r: Record<string, unknown>): JobWatchRecord {
-    let errorPatterns: string[] = [];
-    try {
-      const parsed = JSON.parse(String(r.error_patterns_json ?? '[]'));
-      if (Array.isArray(parsed)) {
-        errorPatterns = parsed.map(String);
-      }
-    } catch {
-      errorPatterns = [];
-    }
-    return {
-      id: String(r.id),
-      jobId: String(r.job_id),
-      sessionId: r.session_id ? String(r.session_id) : null,
-      model: String(r.model),
-      thinkingBudget: Number(r.thinking_budget ?? 4096),
-      effort: r.effort ? String(r.effort) : undefined,
-      clientCn: String(r.client_cn ?? 'supervisor'),
-      notifyFingerprint: r.notify_fp ? String(r.notify_fp) : null,
-      label: String(r.label),
-      goal: String(r.goal),
-      handoffNote: String(r.handoff_note ?? ''),
-      status: normalizeJobWatchStatus(String(r.status ?? 'active')),
-      checkIntervalSec: Number(r.check_interval_sec ?? 300),
-      nextCheckAt: String(r.next_check_at),
-      stallThresholdSec: Number(r.stall_threshold_sec ?? 1800),
-      errorPatterns,
-      maxRestarts: Number(r.max_restarts ?? 3),
-      restartCount: Number(r.restart_count ?? 0),
-      checkCount: Number(r.check_count ?? 0),
-      lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
-      lastLogBytes: Number(r.last_log_bytes ?? 0),
-      lastWakeReason: r.last_wake_reason ? String(r.last_wake_reason) : null,
-      activeTaskId: r.active_task_id ? String(r.active_task_id) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-      completedAt: r.completed_at ? String(r.completed_at) : null
-    };
-  }
-
-  # ---- Two-Factor Authentication (Optional TOTP + Recovery Codes) ----
-
-  private ensureTwoFactorRow(): void {
-    const existing = this.db.prepare(`SELECT id FROM two_factor_config WHERE id = 1`).get();
-    if (!existing) {
-      const signingKey = crypto.randomBytes(32).toString('hex');
-      this.db
-        .prepare(`INSERT INTO two_factor_config (id, enabled, session_signing_key) VALUES (1, 0, ?)`)
-        .run(signingKey);
-    }
-  }
-
-  ensureTwoFactorSigningKey(signingKey: string): void {
-    this.ensureTwoFactorRow();
-    const row = this.db.prepare(`SELECT session_signing_key FROM two_factor_config WHERE id = 1`).get() as { session_signing_key?: string } | undefined;
-    if (!row?.session_signing_key) {
-      this.db.prepare(`UPDATE two_factor_config SET session_signing_key = ? WHERE id = 1`).run(signingKey);
-    }
-  }
-
-  getTwoFactorConfig(): TwoFactorConfigRecord | null {
-    const row = this.db.prepare(`SELECT * FROM two_factor_config WHERE id = 1`).get() as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      enabled: Number(row.enabled ?? 0) === 1.0,
-      secret: row.secret ? String(row.secret) : null,
-      label: String(row.label ?? 'Authenticator App'),
-      account: String(row.account ?? 'operator'),
-      issuer: String(row.issuer ?? 'Milo'),
-      lastUsedStep: Number(row.last_used_step ?? -1),
-      enforceOnMcp: Number(row.enforce_on_mcp ?? 1) === 1.0,
-      enabledAt: row.enabled_at ? String(row.enabled_at) : null,
-      pendingSecret: row.pending_secret ? String(row.pending_secret) : null,
-      pendingLabel: row.pending_label ? String(row.pending_label) : null,
-      pendingAccount: row.pending_account ? String(row.pending_account) : null,
-      pendingIssuer: row.pending_issuer ? String(row.pending_issuer) : null,
-      pendingExpiresAt: row.pending_expires_at ? String(row.pending_expires_at) : null,
-      sessionSigningKey: String(row.session_signing_key ?? '')
-    };
-  }
-
-  setPendingTwoFactorSetup(input: {
-    pendingSecret: string;
-    pendingLabel: string;
-    pendingAccount: string;
-    pendingIssuer: string;
-    pendingExpiresAt: string;
-  }): void {
-    this.ensureTwoFactorRow();
-    this.db
-      .prepare(`
-        UPDATE two_factor_config
-        SET pending_secret = ?,
-            pending_label = ?,
-            pending_account = ?,
-            pending_issuer = ?,
-            pending_expires_at = ?
-        WHERE id = 1
-      `)
-      .run(input.pendingSecret, input.pendingLabel, input.pendingAccount, input.pendingIssuer, input.pendingExpiresAt);
-  }
-
-  clearPendingTwoFactorSetup(): void {
-    this.db
-      .prepare(`
-        UPDATE two_factor_config
-        SET pending_secret = NULL,
-            pending_label = NULL,
-            pending_account = NULL,
-            pending_issuer = NULL,
-            pending_expires_at = NULL
-        WHERE id = 1
-      `)
-      .run();
-  }
-
-  activateTwoFactor(input: {
-    secret: string;
-    label: string;
-    account: string;
-    issuer: string;
-    lastUsedStep: number;
-    enforceOnMcp: boolean;
-    enabledAt: string;
-    recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>;
-  }): void {
-    this.ensureTwoFactorRow();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db
-        .prepare(`
-          UPDATE two_factor_config
-          SET enabled = 1,
-              secret = ?,
-              label = ?,
-              account = ?,
-              issuer = ?,
-              last_used_step = ?,
-              enforce_on_mcp = ?,
-              enabled_at = ?,
-              pending_secret = NULL,
-              pending_label = NULL,
-              pending_account = NULL,
-              pending_issuer = NULL,
-              pending_expires_at = NULL
-          WHERE id = 1
-        `)
-        .run(
-          input.secret,
-          input.label,
-          input.account,
-          input.issuer,
-          input.lastUsedStep,
-          input.enforceOnMcp ? 1 : 0,
-          input.enabledAt
-        );
-      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
-      const ins = this.db.prepare(
-        `INSERT INTO two_factor_recovery_codes (id, salt_hex, hash_hex, used_at) VALUES (?, ?, ?, NULL)`
-      );
-      for (const rc of input.recoveryCodes) {
-        ins.run(rc.id, rc.saltHex, rc.hashHex);
-      }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  replaceRecoveryCodes(recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>): void {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
-      const ins = this.db.prepare(
-        `INSERT INTO two_factor_recovery_codes (id, salt_hex, hash_hex, used_at) VALUES (?, ?, ?, NULL)`
-      );
-      for (const rc of recoveryCodes) {
-        ins.run(rc.id, rc.saltHex, rc.hashHex);
-      }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  updateTwoFactorLastStep(step: number): void {
-    this.db.prepare(`UPDATE two_factor_config SET last_used_step = ? WHERE id = 1`).run(step);
-  }
-
-  updateTwoFactorEnforceMcp(enforce: boolean): void {
-    this.ensureTwoFactorRow();
-    this.db.prepare(`UPDATE two_factor_config SET enforce_on_mcp = ? WHERE id = 1`).run(enforce ? 1 : 0);
-  }
-
-  disableTwoFactor(): void {
-    this.ensureTwoFactorRow();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db
-        .prepare(`
-          UPDATE two_factor_config
-          SET enabled = 0,
-              secret = NULL,
-              last_used_step = -1,
-              enabled_at = NULL,
-              pending_secret = NULL,
-              pending_label = NULL,
-              pending_account = NULL,
-              pending_issuer = NULL,
-              pending_expires_at = NULL
-          WHERE id = 1
-        `)
-        .run();
-      this.db.prepare(`DELETE FROM two_factor_recovery_codes`).run();
-      this.db.prepare(`UPDATE two_factor_sessions SET revoked_at = ? WHERE revoked_at IS NULL`).run(new Date().toISOString());
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  listUnusedRecoveryCodes(): RecoveryCodeRecord[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM two_factor_recovery_codes WHERE used_at IS NULL`)
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      saltHex: String(r.salt_hex),
-      hashHex: String(r.hash_hex),
-      usedAt: r.used_at ? String(r.used_at) : null
-    }));
-  }
-
-  countRecoveryCodes(): { remaining: number; total: number } {
-    const row = this.db
-      .prepare(`
-        SELECT
-          COUNT(*) AS total,
-          SUM(CASE WHEN used_at IS NULL THEN 1 ELSE 0 END) AS remaining
-        FROM two_factor_recovery_codes
-      `)
-      .get() as { total?: number; remaining?: number } | undefined;
-    return {
-      total: Number(row?.total ?? 0),
-      remaining: Number(row?.remaining ?? 0)
-    };
-  }
-
-  consumeRecoveryCode(id: string, usedAt: string): boolean {
-    const info = this.db
-      .prepare(`UPDATE two_factor_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL`)
-      .run(usedAt, id);
-    return Number(info.changes) > 0.0;
-  }
-
-  createTwoFactorSession(input: { id: string; fingerprint: string; tokenHash: string; expiresAt: string }): void {
-    this.db
-      .prepare(`
-        INSERT INTO two_factor_sessions (id, fingerprint, token_hash, created_at, expires_at, revoked_at)
-        VALUES (?, ?, ?, ?, ?, NULL)
-      `)
-      .run(input.id, input.fingerprint, input.tokenHash, new Date().toISOString(), input.expiresAt);
-  }
-
-  getTwoFactorSession(id: string): TwoFactorSessionRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM two_factor_sessions WHERE id = ?`)
-      .get(id) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      id: String(row.id),
-      fingerprint: String(row.fingerprint),
-      tokenHash: String(row.token_hash),
-      createdAt: String(row.created_at),
-      expiresAt: String(row.expires_at),
-      revokedAt: row.revoked_at ? String(row.revoked_at) : null
-    };
-  }
-
-  revokeAllTwoFactorSessions(): void {
-    this.db.prepare(`UPDATE two_factor_sessions SET revoked_at = ? WHERE revoked_at IS NULL`).run(new Date().toISOString());
-  }
-
-  getTwoFactorAttempt(fingerprint: string): TwoFactorAttemptRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM two_factor_attempts WHERE fingerprint = ?`)
-      .get(fingerprint) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      fingerprint: String(row.fingerprint),
-      failedAttempts: Number(row.failed_attempts ?? 0),
-      lockedUntil: row.locked_until ? String(row.locked_until) : null,
-      updatedAt: String(row.updated_at)
-    };
-  }
-
-  upsertTwoFactorAttempt(fingerprint: string, failedAttempts: number, lockedUntil: string | null): void {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(`
-        INSERT INTO two_factor_attempts (fingerprint, failed_attempts, locked_until, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(fingerprint) DO UPDATE SET
-          failed_attempts = excluded.failed_attempts,
-          locked_until = excluded.locked_until,
-          updated_at = excluded.updated_at
-      `)
-      .run(fingerprint, failedAttempts, lockedUntil, now);
-  }
-
-  clearTwoFactorAttempt(fingerprint: string): void {
-    this.db.prepare(`DELETE FROM two_factor_attempts WHERE fingerprint = ?`).run(fingerprint);
-  }
-
-  # ---- Token Usage & Cost Tracking ----
-
-  recordTokenUsage(input: RecordTokenUsageInput): TokenUsageRecord {
-    const now = input.createdAt ?? new Date().toISOString();
-    const taskId = this.resolveExistingTaskId(input.taskId);
-    const sessionId = this.resolveExistingSessionId(input.sessionId);
-    const rawProjectId = (input.projectId ?? '').trim();
-    const projectId = rawProjectId && this.getProject(rawProjectId) ? rawProjectId : null;
-    const projectName = (input.projectName ?? '').trim() || 'General';
-    const sessionTitle = (input.sessionTitle ?? '').trim() || 'General';
-    const authSource = input.authSource === 'oauth' ? 'oauth' : 'api_key';
-    const inputTokens = Math.max(0.0, Math.trunc(input.inputTokens));
-    const outputTokens = Math.max(0.0, Math.trunc(input.outputTokens));
-    const thoughtTokens = Math.max(0.0, Math.trunc(input.thoughtTokens ?? 0.0));
-    const cachedTokens = Math.max(0.0, Math.trunc(input.cachedTokens ?? 0.0));
-    const totalTokens = Math.max(inputTokens + outputTokens + thoughtTokens, Math.trunc(input.totalTokens));
-    const estimatedCostUsd = Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0.0 ? input.estimatedCostUsd : 0.0;
-
-    const info = this.db
-      .prepare(`
-        INSERT INTO token_usage (
-          task_id, session_id, project_id, project_name, session_title,
-          provider, auth_source, model,
-          input_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
-          estimated_cost_usd, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        taskId,
-        sessionId,
-        projectId,
-        projectName,
-        sessionTitle,
-        input.provider.trim() || 'gemini',
-        authSource,
-        input.model.trim() || 'unknown',
-        inputTokens,
-        outputTokens,
-        thoughtTokens,
-        cachedTokens,
-        totalTokens,
-        estimatedCostUsd,
-        now
-      );
-
-    return {
-      id: Number(info.lastInsertRowid),
-      taskId,
-      sessionId,
-      projectId,
-      projectName,
-      sessionTitle,
-      provider: input.provider.trim() || 'gemini',
-      authSource,
-      model: input.model.trim() || 'unknown',
-      inputTokens,
-      outputTokens,
-      thoughtTokens,
-      cachedTokens,
-      totalTokens,
-      estimatedCostUsd,
-      createdAt: now
-    };
-  }
-
+  recordTokenUsage(input: RecordTokenUsageInput): TokenUsageRecord { return this.metricsRepo.recordTokenUsage(input); }
   listTokenUsage(opts?: { sinceIso?: string; authSource?: 'api_key' | 'oauth'; limit?: number }): TokenUsageRecord[] {
-    const clauses: string[] = [];
-    const params: Array<string | number> = [];
-    if (opts?.sinceIso) {
-      clauses.push(`u.created_at >= ?`);
-      params.push(opts.sinceIso);
-    }
-    if (opts?.authSource) {
-      clauses.push(`u.auth_source = ?`);
-      params.push(opts.authSource);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
-      ? Math.max(1.0, Math.min(10_000.0, Math.trunc(opts.limit)))
-      : 5000.0;
-    params.push(limit);
+    return this.metricsRepo.listTokenUsage(opts);
+  }
+  recordToolExecution(input: RecordToolExecutionInput): ToolExecutionRecord { return this.metricsRepo.recordToolExecution(input); }
+  listToolExecutions(opts?: { sinceIso?: string; taskId?: string; sessionId?: string; limit?: number }): ToolExecutionRecord[] {
+    return this.metricsRepo.listToolExecutions(opts);
+  }
+  getObservabilitySummary(opts?: { range?: string; sinceIso?: string; sessionId?: string; projectId?: string; limit?: number }): ObservabilitySummaryResponse {
+    return this.metricsRepo.getObservabilitySummary(opts);
+  }
+  syncTaskSearchIndex(taskId: string, answerText?: string): void { this.searchRepo.syncTask(taskId, answerText); }
+  searchSessionsAndMessages(filter: SearchFilter): SearchResultItem[] { return this.searchRepo.search(filter); }
 
-    const rows = this.db
-      .prepare(`
-        SELECT
-          u.*,
-          COALESCE(p.name, u.project_name, 'General') AS resolved_project_name,
-          COALESCE(s.title, u.session_title, 'General') AS resolved_session_title
-        FROM token_usage u
-        LEFT JOIN projects p ON p.id = u.project_id
-        LEFT JOIN sessions s ON s.id = u.session_id
-        ${where}
-        ORDER BY u.created_at DESC, u.id DESC
-        LIMIT ?
-      `)
-      .all(...params) as Array<Record<string, unknown>>;
+  # ---- Tool Permission Policies & Approvals ----
 
-    return rows.map((r) => ({
-      id: Number(r.id),
-      taskId: r.task_id ? String(r.task_id) : null,
-      sessionId: r.session_id ? String(r.session_id) : null,
-      projectId: r.project_id ? String(r.project_id) : null,
-      projectName: String(r.resolved_project_name ?? r.project_name ?? 'General'),
-      sessionTitle: String(r.resolved_session_title ?? r.session_title ?? 'General'),
-      provider: String(r.provider ?? 'gemini'),
-      authSource: String(r.auth_source ?? 'api_key') === 'oauth' ? 'oauth' : 'api_key',
-      model: String(r.model ?? 'unknown'),
-      inputTokens: Number(r.input_tokens ?? 0),
-      outputTokens: Number(r.output_tokens ?? 0),
-      thoughtTokens: Number(r.thought_tokens ?? 0),
-      cachedTokens: Number(r.cached_tokens ?? 0),
-      totalTokens: Number(r.total_tokens ?? 0),
-      estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
-      createdAt: String(r.created_at)
-    }));
+  getToolPolicy(projectKey?: string | null): ProjectToolPolicyRecord { return this.policiesRepo.getToolPolicy(projectKey); }
+  listToolPolicies(): ProjectToolPolicyRecord[] { return this.policiesRepo.listToolPolicies(); }
+  upsertToolPolicy(input: UpsertProjectToolPolicyInput): ProjectToolPolicyRecord { return this.policiesRepo.upsertToolPolicy(input); }
+  createToolApproval(input: {
+    taskId: string; sessionId?: string | null; projectKey?: string | null; toolName: string;
+    category: ToolCategory; riskLevel?: 'normal' | 'high' | 'critical'; summary: string; args?: Record<string, unknown>;
+  }): ToolApprovalRecord { return this.policiesRepo.createToolApproval(input); }
+  getToolApproval(id: string): ToolApprovalRecord | null { return this.policiesRepo.getToolApproval(id); }
+  listToolApprovals(filter?: { status?: string; sessionId?: string; limit?: number }): ToolApprovalRecord[] {
+    return this.policiesRepo.listToolApprovals(filter);
+  }
+  resolveToolApproval(id: string, decision: 'approved' | 'denied' | 'expired', decidedBy: string, note?: string | null): ToolApprovalRecord | null {
+    return this.policiesRepo.resolveToolApproval(id, decision, decidedBy, note);
   }
 
-  private mapHostAction(r: Record<string, unknown>): HostActionRecord {
-    return {
-      id: String(r.id),
-      dedupeKey: r.dedupe_key ? String(r.dedupe_key) : null,
-      sessionId: r.session_id ? String(r.session_id) : null,
-      taskId: r.task_id ? String(r.task_id) : null,
-      project: String(r.project ?? ''),
-      category: String(r.category ?? 'ops'),
-      title: String(r.title),
-      reason: String(r.reason),
-      instructions: String(r.instructions),
-      command: r.command ? String(r.command) : null,
-      priority: normalizeHostActionPriority(String(r.priority ?? 'normal')),
-      status: normalizeHostActionStatus(String(r.status ?? 'pending')),
-      resolutionNote: r.resolution_note ? String(r.resolution_note) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-      resolvedAt: r.resolved_at ? String(r.resolved_at) : null
-    };
-  }
+  # ---- Two-Factor Auth ----
 
-  private mapProject(r: Record<string, unknown>): ProjectRecord {
-    return {
-      id: String(r.id),
-      name: String(r.name),
-      directory: String(r.directory),
-      createdAt: String(r.created_at)
-    };
+  ensureTwoFactorSigningKey(signingKey: string): void { this.twoFactorRepo.ensureTwoFactorSigningKey(signingKey); }
+  getTwoFactorConfig(): TwoFactorConfigRecord | null { return this.twoFactorRepo.getTwoFactorConfig(); }
+  setPendingTwoFactorSetup(input: {
+    pendingSecret: string; pendingLabel: string; pendingAccount: string; pendingIssuer: string; pendingExpiresAt: string;
+  }): void { this.twoFactorRepo.setPendingTwoFactorSetup(input); }
+  clearPendingTwoFactorSetup(): void { this.twoFactorRepo.clearPendingTwoFactorSetup(); }
+  activateTwoFactor(input: {
+    secret: string; label: string; account: string; issuer: string; lastUsedStep: number;
+    enforceOnMcp: boolean; enabledAt: string; recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>;
+  }): void { this.twoFactorRepo.activateTwoFactor(input); }
+  replaceRecoveryCodes(recoveryCodes: Array<{ id: string; saltHex: string; hashHex: string }>): void {
+    this.twoFactorRepo.replaceRecoveryCodes(recoveryCodes);
   }
-
-  private mapSession(r: Record<string, unknown>): SessionRecord {
-    const localDef = resolveDefaultLocalHost();
-    const rawTarget = r.live_execution_target ?? r.execution_target;
-    const rawHostName = r.live_host_name ?? r.host_name;
-    const rawHostOs = r.live_host_os ?? r.host_os;
-    const rawPeerId = r.live_peer_id ?? r.peer_id;
-    const host = normalizeExecutionHost(
-      {
-        executionTarget: rawTarget,
-        hostName: rawHostName,
-        hostOs: rawHostOs,
-        peerId: rawPeerId
-      },
-      localDef
-    );
-    return {
-      id: String(r.id),
-      projectId: r.project_id ? String(r.project_id) : null,
-      projectName: String(r.project_name ?? 'General'),
-      projectDirectory: String(r.project_directory ?? ''),
-      title: String(r.title),
-      parentSessionId: r.parent_session_id ? String(r.parent_session_id) : null,
-      parentSessionTitle: r.resolved_parent_title
-        ? String(r.resolved_parent_title)
-        : (r.branch_parent_title ? String(r.branch_parent_title) : null),
-      branchedFromTaskId: r.branched_from_task_id ? String(r.branched_from_task_id) : null,
-      branchedAt: r.branched_at ? String(r.branched_at) : null,
-      branchCount: Number(r.branch_count ?? 0),
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-      taskCount: Number(r.task_count ?? 0),
-      runningCount: Number(r.running_count ?? 0),
-      queuedCount: Number(r.queued_count ?? 0),
-      executionTarget: host.executionTarget,
-      hostName: host.hostName,
-      hostOs: host.hostOs,
-      peerId: host.peerId,
-      federatedActiveCount: Number(r.federated_active_count ?? 0)
-    };
+  updateTwoFactorLastStep(step: number): void { this.twoFactorRepo.updateTwoFactorLastStep(step); }
+  updateTwoFactorEnforceMcp(enforce: boolean): void { this.twoFactorRepo.updateTwoFactorEnforceMcp(enforce); }
+  disableTwoFactor(): void { this.twoFactorRepo.disableTwoFactor(); }
+  listUnusedRecoveryCodes(): RecoveryCodeRecord[] { return this.twoFactorRepo.listUnusedRecoveryCodes(); }
+  countRecoveryCodes(): { remaining: number; total: number } { return this.twoFactorRepo.countRecoveryCodes(); }
+  consumeRecoveryCode(id: string, usedAt: string): boolean { return this.twoFactorRepo.consumeRecoveryCode(id, usedAt); }
+  createTwoFactorSession(input: { id: string; fingerprint: string; tokenHash: string; expiresAt: string }): void {
+    this.twoFactorRepo.createTwoFactorSession(input);
   }
-
-  private mapFederationPeer(r: Record<string, unknown>): FederationPeerRecord {
-    let agents: string[] = [];
-    try {
-      const parsed = JSON.parse(String(r.agents_json ?? '[]'));
-      if (Array.isArray(parsed)) agents = parsed.map(String);
-    } catch {
-      agents = [];
-    }
-    const status = normalizePeerStatus(String(r.status ?? 'online'));
-    const peerId = String(r.peer_id);
-    const hostName = String(r.host_name ?? '') || formatPeerDisplayName(peerId);
-    return {
-      peerId,
-      hostName,
-      hostOs: normalizeHostOs(r.host_os, 'federated', `${hostName} ${peerId}`),
-      status,
-      arch: r.arch ? String(r.arch) : null,
-      agents,
-      lastSeenAt: String(r.last_seen_at),
-      createdAt: String(r.created_at)
-    };
+  getTwoFactorSession(id: string): TwoFactorSessionRecord | null { return this.twoFactorRepo.getTwoFactorSession(id); }
+  revokeAllTwoFactorSessions(): void { this.twoFactorRepo.revokeAllTwoFactorSessions(); }
+  getTwoFactorAttempt(fingerprint: string): TwoFactorAttemptRecord | null { return this.twoFactorRepo.getTwoFactorAttempt(fingerprint); }
+  upsertTwoFactorAttempt(fingerprint: string, failedAttempts: number, lockedUntil: string | null): void {
+    this.twoFactorRepo.upsertTwoFactorAttempt(fingerprint, failedAttempts, lockedUntil);
   }
+  clearTwoFactorAttempt(fingerprint: string): void { this.twoFactorRepo.clearTwoFactorAttempt(fingerprint); }
 
-  # --- Zero-.p12 Auth: Delegated to AuthStore ---
+  # ---- Zero-.p12 Auth (Delegated to AuthStore) ----
 
   createWebAuthnCredential(input: {
-    id: string;
-    label: string;
-    publicKeyPem: string;
-    algorithm: number;
-    signCount?: number;
-    transports?: string[];
-    prfSupported?: boolean;
-  }): WebAuthnCredentialRecord {
-    return this.authStore.createWebAuthnCredential(input);
-  }
-
-  getWebAuthnCredential(id: string): WebAuthnCredentialRecord | null {
-    return this.authStore.getWebAuthnCredential(id);
-  }
-
-  listWebAuthnCredentials(includeRevoked = false): WebAuthnCredentialRecord[] {
-    return this.authStore.listWebAuthnCredentials(includeRevoked);
-  }
-
+    id: string; label: string; publicKeyPem: string; algorithm: number;
+    signCount?: number; transports?: string[]; prfSupported?: boolean;
+  }): WebAuthnCredentialRecord { return this.authStore.createWebAuthnCredential(input); }
+  getWebAuthnCredential(id: string): WebAuthnCredentialRecord | null { return this.authStore.getWebAuthnCredential(id); }
+  listWebAuthnCredentials(includeRevoked = false): WebAuthnCredentialRecord[] { return this.authStore.listWebAuthnCredentials(includeRevoked); }
   updateWebAuthnCredentialSignCount(id: string, signCount: number, prfSupported?: boolean): void {
     this.authStore.updateWebAuthnCredentialSignCount(id, signCount, prfSupported);
   }
-
-  revokeWebAuthnCredential(id: string): boolean {
-    return this.authStore.revokeWebAuthnCredential(id);
-  }
-
+  revokeWebAuthnCredential(id: string): boolean { return this.authStore.revokeWebAuthnCredential(id); }
   createAuthChallenge(input: {
-    id: string;
-    purpose: string;
-    challenge: string;
-    rpId: string;
-    origin: string;
-    userHandle?: string | null;
-    metadata?: Record<string, unknown> | null;
-    ttlSeconds?: number;
-  }): AuthChallengeRecord {
-    return this.authStore.createAuthChallenge(input);
-  }
-
+    id: string; purpose: string; challenge: string; rpId: string; origin: string;
+    userHandle?: string | null; metadata?: Record<string, unknown> | null; ttlSeconds?: number;
+  }): AuthChallengeRecord { return this.authStore.createAuthChallenge(input); }
   consumeAuthChallenge(id: string, expectedPurpose: string): AuthChallengeRecord | null {
     return this.authStore.consumeAuthChallenge(id, expectedPurpose);
   }
-
   createAuthSession(input: {
-    idHash: string;
-    principalId: string;
-    principalLabel: string;
-    scopes: string[];
-    ttlSeconds?: number;
-  }): AuthSessionRecord {
-    return this.authStore.createAuthSession(input);
-  }
-
-  getAuthSessionByHash(idHash: string): AuthSessionRecord | null {
-    return this.authStore.getAuthSessionByHash(idHash);
-  }
-
-  touchAuthSession(idHash: string): void {
-    this.authStore.touchAuthSession(idHash);
-  }
-
-  listActiveAuthSessions(): AuthSessionRecord[] {
-    return this.authStore.listActiveAuthSessions();
-  }
-
-  revokeAuthSession(idHash: string): boolean {
-    return this.authStore.revokeAuthSession(idHash);
-  }
-
-  revokeAuthSessionsByPrincipal(principalId: string): number {
-    return this.authStore.revokeAuthSessionsByPrincipal(principalId);
-  }
-
+    idHash: string; principalId: string; principalLabel: string; scopes: string[]; ttlSeconds?: number;
+  }): AuthSessionRecord { return this.authStore.createAuthSession(input); }
+  getAuthSessionByHash(idHash: string): AuthSessionRecord | null { return this.authStore.getAuthSessionByHash(idHash); }
+  touchAuthSession(idHash: string): void { this.authStore.touchAuthSession(idHash); }
+  listActiveAuthSessions(): AuthSessionRecord[] { return this.authStore.listActiveAuthSessions(); }
+  revokeAuthSession(idHash: string): boolean { return this.authStore.revokeAuthSession(idHash); }
+  revokeAuthSessionsByPrincipal(principalId: string): number { return this.authStore.revokeAuthSessionsByPrincipal(principalId); }
   createDeviceToken(input: {
-    id?: string;
-    label: string;
-    tokenHash: string;
-    scopes: string[];
-    createdBy: string;
-    expiresAt?: string | null;
-  }): DeviceTokenRecord {
-    return this.authStore.createDeviceToken(input);
-  }
-
-  getDeviceToken(id: string): DeviceTokenRecord | null {
-    return this.authStore.getDeviceToken(id);
-  }
-
-  listDeviceTokens(includeRevoked = false): DeviceTokenRecord[] {
-    return this.authStore.listDeviceTokens(includeRevoked);
-  }
-
-  touchDeviceToken(id: string): void {
-    this.authStore.touchDeviceToken(id);
-  }
-
-  revokeDeviceToken(id: string): boolean {
-    return this.authStore.revokeDeviceToken(id);
-  }
-
+    id?: string; label: string; tokenHash: string; scopes: string[]; createdBy: string; expiresAt?: string | null;
+  }): DeviceTokenRecord { return this.authStore.createDeviceToken(input); }
+  getDeviceToken(id: string): DeviceTokenRecord | null { return this.authStore.getDeviceToken(id); }
+  listDeviceTokens(includeRevoked = false): DeviceTokenRecord[] { return this.authStore.listDeviceTokens(includeRevoked); }
+  touchDeviceToken(id: string): void { this.authStore.touchDeviceToken(id); }
+  revokeDeviceToken(id: string): boolean { return this.authStore.revokeDeviceToken(id); }
   createAuthInvite(input: {
-    id?: string;
-    label: string;
-    codeHash: string;
-    createdBy: string;
-    ttlSeconds?: number;
-  }): AuthInviteRecord {
-    return this.authStore.createAuthInvite(input);
-  }
-
-  peekAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null {
-    return this.authStore.peekAuthInviteByCodeHash(codeHash);
-  }
-
-  consumeAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null {
-    return this.authStore.consumeAuthInviteByCodeHash(codeHash);
-  }
-
-  listAuthInvites(): AuthInviteRecord[] {
-    return this.authStore.listAuthInvites();
-  }
-
-  revokeAuthInvite(id: string): boolean {
-    return this.authStore.revokeAuthInvite(id);
-  }
-
-  private mapTask(r: Record<string, unknown>): TaskRecord {
-    const localDef = resolveDefaultLocalHost();
-    const host = normalizeExecutionHost(
-      {
-        executionTarget: r.execution_target,
-        hostName: r.host_name,
-        hostOs: r.host_os,
-        peerId: r.peer_id
-      },
-      localDef
-    );
-    return {
-      id: String(r.id),
-      sessionId: r.session_id ? String(r.session_id) : null,
-      prompt: String(r.prompt),
-      status: asTaskStatus(r.status),
-      position: Number(r.position),
-      model: String(r.model),
-      thinkingBudget: Number(r.thinking_budget),
-      liveSearch: Boolean(r.live_search),
-      attachments: r.attachments ? JSON.parse(String(r.attachments)) : undefined,
-      effort: r.effort ? String(r.effort) : undefined,
-      clientCn: String(r.client_cn),
-      clientRequestId: r.client_request_id ? String(r.client_request_id) : null,
-      executionTarget: host.executionTarget,
-      hostName: host.hostName,
-      hostOs: host.hostOs,
-      peerId: host.peerId,
-      injectionDepth: Number(r.injection_depth ?? 0),
-      injectionSourceSessionId: r.injection_source_session_id ? String(r.injection_source_session_id) : null,
-      retryCount: Number(r.retry_count ?? 0),
-      maxRetries: Number(r.max_retries ?? 20),
-      nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
-      lastError: r.last_error ? String(r.last_error) : null,
-      ownerId: r.owner_id ? String(r.owner_id) : null,
-      createdAt: String(r.created_at),
-      startedAt: r.started_at ? String(r.started_at) : null,
-      completedAt: r.completed_at ? String(r.completed_at) : null,
-      error: r.error ? String(r.error) : null
-    };
-  }
-
-  private mapSteering(r: Record<string, unknown>): SteeringRecord {
-    return {
-      id: String(r.id),
-      taskId: String(r.task_id),
-      content: String(r.content),
-      sourceSessionId: r.source_session_id ? String(r.source_session_id) : null,
-      sourceTaskId: r.source_task_id ? String(r.source_task_id) : null,
-      hopDepth: Number(r.hop_depth ?? 0),
-      applied: Number(r.applied) === 1.0,
-      createdAt: String(r.created_at),
-      appliedAt: r.applied_at ? String(r.applied_at) : null
-    };
-  }
+    id?: string; label: string; codeHash: string; createdBy: string; ttlSeconds?: number;
+  }): AuthInviteRecord { return this.authStore.createAuthInvite(input); }
+  peekAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null { return this.authStore.peekAuthInviteByCodeHash(codeHash); }
+  consumeAuthInviteByCodeHash(codeHash: string): AuthInviteRecord | null { return this.authStore.consumeAuthInviteByCodeHash(codeHash); }
+  listAuthInvites(): AuthInviteRecord[] { return this.authStore.listAuthInvites(); }
+  revokeAuthInvite(id: string): boolean { return this.authStore.revokeAuthInvite(id); }
 }

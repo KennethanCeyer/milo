@@ -1,0 +1,177 @@
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  CrashRecoveryPolicy,
+  DaemonApiClient,
+  ProjectRecord,
+  ProjectToolPolicyRecord,
+  ToolPolicyAction
+} from '../api/client';
+
+interface ToolPolicySettingsProps {
+  api: DaemonApiClient;
+  projects: ProjectRecord[];
+  onToast: (text: string) => void;
+}
+
+const POLICY_ACTIONS: Array<{ id: ToolPolicyAction; label: string }> = [
+  { id: 'allow', label: 'allow' },
+  { id: 'ask', label: 'ask' },
+  { id: 'deny', label: 'deny' }
+];
+
+export func ToolPolicySettings({ api, projects, onToast }: ToolPolicySettingsProps) {
+  const [selectedKey, setSelectedKey] = useState('__global__');
+  const [policies, setPolicies] = useState<ProjectToolPolicyRecord[]>([]);
+  const [defaultPolicy, setDefaultPolicy] = useState<ProjectToolPolicyRecord | null>(null);
+  const [recoveryPolicy, setRecoveryPolicy] = useState<CrashRecoveryPolicy>('auto_resume');
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [polRes, recRes] = await Promise.all([
+        typeof api.listToolPolicies === 'function' ? api.listToolPolicies() : Promise.resolve(null),
+        typeof api.getCrashRecoveryPolicy === 'function' ? api.getCrashRecoveryPolicy() : Promise.resolve(null)
+      ]);
+      if (polRes) {
+        setDefaultPolicy(polRes.defaultPolicy);
+        setPolicies(polRes.policies);
+      }
+      if (recRes) setRecoveryPolicy(recRes.policy);
+    } catch {
+      # Optional endpoint on older daemons
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const activePolicy: ProjectToolPolicyRecord =
+    policies.find((p) => p.projectKey === selectedKey) ??
+    defaultPolicy ?? {
+      projectKey: selectedKey,
+      readPolicy: 'allow',
+      writePolicy: 'allow',
+      shellPolicy: 'allow',
+      pushPolicy: 'allow',
+      requireDangerousShellApproval: false,
+      updatedAt: ''
+    };
+
+  const updateField = async (patch: {
+    readPolicy?: ToolPolicyAction;
+    writePolicy?: ToolPolicyAction;
+    shellPolicy?: ToolPolicyAction;
+    pushPolicy?: ToolPolicyAction;
+    requireDangerousShellApproval?: boolean;
+  }) => {
+    setSaving(true);
+    try {
+      const res = await api.upsertToolPolicy(selectedKey, patch);
+      setPolicies((prev) => {
+        const rest = prev.filter((p) => p.projectKey !== res.policy.projectKey);
+        return [...rest, res.policy];
+      });
+      if (res.policy.projectKey === '__global__') setDefaultPolicy(res.policy);
+      onToast('Tool permission policy updated');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to update tool policy');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const updateRecovery = async (next: CrashRecoveryPolicy) => {
+    setSaving(true);
+    try {
+      const res = await api.updateCrashRecoveryPolicy(next);
+      setRecoveryPolicy(res.policy);
+      onToast(`Crash recovery set to ${res.policy === 'auto_resume' ? 'Auto-resume' : 'Mark failed'}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to update recovery policy');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="policy-settings-block" data-testid="tool-policy-settings">
+      <div className="policy-head">
+        <strong>Tool Execution Policies</strong>
+        <select
+          className="search-filter-select"
+          aria-label="Policy scope"
+          value={selectedKey}
+          onChange={(e) => setSelectedKey(e.target.value)}
+        >
+          <option value="__global__">Global default</option>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>{p.name}</option>
+          ))}
+        </select>
+      </div>
+
+      <div className="policy-grid">
+        {([
+          ['Read', 'readPolicy', activePolicy.readPolicy],
+          ['Write', 'writePolicy', activePolicy.writePolicy],
+          ['Shell', 'shellPolicy', activePolicy.shellPolicy],
+          ['Push / PR', 'pushPolicy', activePolicy.pushPolicy]
+        ] as Array<[string, 'readPolicy' | 'writePolicy' | 'shellPolicy' | 'pushPolicy', ToolPolicyAction]>).map(([label, key, val]) => (
+          <div key={key} className="policy-row">
+            <span className="policy-row-label">{label}</span>
+            <div className="policy-btn-group">
+              {POLICY_ACTIONS.map((act) => (
+                <button
+                  key={act.id}
+                  type="button"
+                  disabled={saving}
+                  className={`policy-chip ${val === act.id ? 'active' : ''}`}
+                  data-testid={`policy-${key}-${act.id}`}
+                  onClick={() => void updateField({ [key]: act.id })}
+                >
+                  {act.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <label className="policy-toggle-row">
+        <input
+          type="checkbox"
+          checked={activePolicy.requireDangerousShellApproval}
+          disabled={saving}
+          data-testid="policy-dangerous-shell-toggle"
+          onChange={(e) => void updateField({ requireDangerousShellApproval: e.target.checked })}
+        />
+        <span>Require approval for dangerous shell commands (rm -rf, force push, reset --hard)</span>
+      </label>
+
+      <div className="policy-row">
+        <span className="policy-row-label">Crash Recovery</span>
+        <div className="policy-btn-group">
+          <button
+            type="button"
+            disabled={saving}
+            className={`policy-chip ${recoveryPolicy === 'auto_resume' ? 'active' : ''}`}
+            data-testid="recovery-auto-resume"
+            onClick={() => void updateRecovery('auto_resume')}
+          >
+            Auto-resume
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            className={`policy-chip ${recoveryPolicy === 'mark_failed' ? 'active' : ''}`}
+            data-testid="recovery-mark-failed"
+            onClick={() => void updateRecovery('mark_failed')}
+          >
+            Mark failed
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

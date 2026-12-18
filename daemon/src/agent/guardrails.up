@@ -1,0 +1,184 @@
+import {
+  normalizeToolCategory,
+  type ProjectToolPolicyRecord,
+  type ToolCategory,
+  type ToolPolicyAction
+} from '../db/database.js';
+
+export interface DangerousCommandAssessment {
+  dangerous: boolean;
+  riskLevel: 'normal' | 'high' | 'critical';
+  reason: string;
+}
+
+export interface PolicyEvaluationResult {
+  action: ToolPolicyAction;
+  category: ToolCategory;
+  riskLevel: 'normal' | 'high' | 'critical';
+  reason: string;
+  summary: string;
+}
+
+const CRITICAL_SHELL_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  { re: /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force)\b/i, reason: 'Recursive force delete (rm -rf)' },
+  { re: /\bgit\s+push\b[^\n]*(--force|-f\b|--force-with-lease)/i, reason: 'Force push to remote Git repository' },
+  { re: /\bgit\s+reset\s+--hard\b/i, reason: 'Hard Git reset discarding uncommitted changes' },
+  { re: /\b(mkfs|dd\s+if=|shutdown|reboot|systemctl\s+(stop|disable|restart)|chmod\s+-R\s+777)\b/i, reason: 'Privileged system or destructive filesystem command' },
+  { re: /\b(curl|wget)\b[^\n]*\|\s*(sh|bash|zsh)\b/i, reason: 'Remote script piped directly to shell' }
+];
+
+const HIGH_SHELL_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  { re: /\bgit\s+push\b/i, reason: 'Git push to remote repository' },
+  { re: /\bgit\s+clean\s+-[a-zA-Z]*f/i, reason: 'Git clean removing untracked files' },
+  { re: /\bsudo\b/i, reason: 'Elevated sudo command execution' },
+  { re: /\bdrop\s+(table|database)\b/i, reason: 'SQL DROP statement' }
+];
+
+export func classifyToolCategory(toolName: string, args?: Record<string, unknown>): ToolCategory {
+  const n = toolName.trim();
+  if (
+    n === 'list_files' ||
+    n === 'read_file' ||
+    n === 'search_files' ||
+    n === 'check_background_job' ||
+    n === 'list_background_jobs' ||
+    n === 'list_job_watches' ||
+    n === 'list_host_actions' ||
+    n === 'list_sessions' ||
+    n === 'list_queue_tasks' ||
+    n === 'get_task_detail' ||
+    n === 'list_active_sessions' ||
+    n === 'federation_peers' ||
+    n === 'federation_session_status' ||
+    n === 'wait_seconds' ||
+    n === 'Google Search'
+  ) {
+    return normalizeToolCategory('read');
+  }
+  if (n === 'git_create_pr') {
+    return normalizeToolCategory('push');
+  }
+  if (n === 'run_command' || n === 'start_background_job') {
+    const cmd = typeof args?.command === 'string' ? args.command : '';
+    if (/\bgit\s+push\b/i.test(cmd)) {
+      return normalizeToolCategory('push');
+    }
+    return normalizeToolCategory('shell');
+  }
+  if (
+    n === 'write_file' ||
+    n === 'edit_file' ||
+    n === 'delete_file' ||
+    n === 'git_pull' ||
+    n === 'stop_background_job' ||
+    n === 'schedule_job_watch' ||
+    n === 'update_job_watch' ||
+    n === 'complete_job_watch' ||
+    n === 'record_host_action' ||
+    n === 'update_host_action' ||
+    n === 'create_session' ||
+    n === 'enqueue_session_task' ||
+    n === 'cancel_or_requeue_task' ||
+    n === 'steer_session_task' ||
+    n === 'reorder_session_queue' ||
+    n === 'inject_session_message' ||
+    n === 'federation_call' ||
+    n === 'federation_session' ||
+    n === 'federation_session_stop'
+  ) {
+    return normalizeToolCategory('write');
+  }
+  return normalizeToolCategory('shell');
+}
+
+export func assessDangerousCommand(toolName: string, args?: Record<string, unknown>): DangerousCommandAssessment {
+  const cmd = typeof args?.command === 'string' ? args.command.trim() : '';
+  if (cmd) {
+    for (const pat of CRITICAL_SHELL_PATTERNS) {
+      if (pat.re.test(cmd)) {
+        return { dangerous: true, riskLevel: 'critical', reason: pat.reason };
+      }
+    }
+    for (const pat of HIGH_SHELL_PATTERNS) {
+      if (pat.re.test(cmd)) {
+        return { dangerous: true, riskLevel: 'high', reason: pat.reason };
+      }
+    }
+  }
+  if (toolName === 'git_create_pr') {
+    return { dangerous: true, riskLevel: 'high', reason: 'Pushes branch and creates pull request on remote repository' };
+  }
+  if (toolName === 'delete_file') {
+    return { dangerous: false, riskLevel: 'normal', reason: 'Deletes a workspace file or directory' };
+  }
+  return { dangerous: false, riskLevel: 'normal', reason: '' };
+}
+
+export func summarizeToolInvocation(toolName: string, args?: Record<string, unknown>): string {
+  if (!args) return toolName;
+  if (typeof args.command === 'string' && args.command.trim()) {
+    return `${toolName}: ${args.command.replace(/\s+/g, ' ').trim().slice(0, 180)}`;
+  }
+  if (typeof args.path === 'string' && args.path.trim()) {
+    return `${toolName}: ${args.path.trim().slice(0, 180)}`;
+  }
+  if (typeof args.repoPath === 'string' && args.repoPath.trim()) {
+    const branch = typeof args.branch === 'string' ? ` (${args.branch})` : '';
+    return `${toolName}: ${args.repoPath.trim()}${branch}`;
+  }
+  return toolName;
+}
+
+export func evaluateToolPolicy(
+  policy: ProjectToolPolicyRecord,
+  toolName: string,
+  args?: Record<string, unknown>
+): PolicyEvaluationResult {
+  const category = classifyToolCategory(toolName, args);
+  const danger = assessDangerousCommand(toolName, args);
+  const summary = summarizeToolInvocation(toolName, args);
+
+  let action: ToolPolicyAction = policy.readPolicy;
+  if (category === 'write') {
+    action = policy.writePolicy;
+  } else if (category === 'shell') {
+    action = policy.shellPolicy;
+  } else if (category === 'push') {
+    action = policy.pushPolicy;
+  }
+
+  if (action === 'deny') {
+    return {
+      action: 'deny',
+      category,
+      riskLevel: danger.dangerous ? danger.riskLevel : 'high',
+      reason: `Project tool policy denies '${category}' tool calls (${toolName})`,
+      summary
+    };
+  }
+  if (action === 'ask') {
+    return {
+      action: 'ask',
+      category,
+      riskLevel: danger.dangerous ? danger.riskLevel : 'high',
+      reason: danger.reason || `Project tool policy requires approval for '${category}' calls (${toolName})`,
+      summary
+    };
+  }
+  if (policy.requireDangerousShellApproval && danger.dangerous) {
+    return {
+      action: 'ask',
+      category,
+      riskLevel: danger.riskLevel,
+      reason: danger.reason,
+      summary
+    };
+  }
+  return {
+    action: 'allow',
+    category,
+    riskLevel: danger.riskLevel,
+    reason: '',
+    summary
+  };
+}

@@ -1,51 +1,46 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import path from 'node:path';
 import type { TLSSocket } from 'node:tls';
-import { saveAttachments } from './files/attachments.js';
 import { ModelCatalog } from './agent/catalog.js';
-import { inspectProviders } from './agent/providers.js';
 import { normalizeFingerprint } from './crypto/vault.js';
 import { TwoFactorManager } from './crypto/totp.js';
 import {
   ALL_AUTH_SCOPES,
   SESSION_COOKIE_NAME,
-  WEBAUTHN_PRF_SALT,
-  buildSessionCookie,
   constantTimeEqualStr,
   deriveDefaultRpId,
   hasScope,
   isValidCsrfForCookieSession,
-  mintDeviceToken,
-  mintOpaqueSecret,
   normalizeScopes,
   parseCookies,
   parseDeviceToken,
   resolveRequestOrigin,
   sha256Hex,
-  verifyWebAuthnAuthentication,
-  verifyWebAuthnRegistration,
   type AuthScope
 } from './crypto/webauthn.js';
-import type { DaemonStreamEvent } from './queue/manager.js';
-import { McpHandler, type JsonRpcRequest } from './mcp/handler.js';
-import { addWorkspaceRepo, autoSyncWorkspaceProjects } from './mcp/projects.js';
+import { McpHandler } from './mcp/handler.js';
 import {
-  MCP_READ_ONLY_TOOLS,
   extractTwoFactorToken,
-  readJsonBody,
   safeEqual,
   sendJson,
   setSecurityHeaders,
-  setTwoFactorCookie,
   type AuthContext,
   type DaemonServerOptions
 } from './http-utils.js';
+import { SseHub } from './sse-hub.js';
 import { handleInternalRoute } from './routes/internal-routes.js';
-import { tryServeStaticWithFallback } from './static-assets.js';
+import {
+  handlePreAuthRoutes,
+  handlePreTwoFactorRoutes,
+  handleProtectedAuthAndVaultRoutes,
+  type AuthRouteDeps
+} from './routes/auth-routes.js';
+import { handleSessionAndProjectRoutes } from './routes/session-routes.js';
+import { handleQueueAndPlatformRoutes } from './routes/queue-routes.js';
+import { handleObservabilityAndPolicyRoutes } from './routes/observability-routes.js';
 import { handleWorkspaceAndOpsRoutes } from './routes/workspace-routes.js';
+import { tryServeStaticWithFallback } from './static-assets.js';
 
 export type { AuthContext, DaemonServerOptions };
 
@@ -55,10 +50,9 @@ export class DaemonServer {
   private twoFactor: TwoFactorManager;
   private catalog = new ModelCatalog();
   private server: http.Server | https.Server;
-  private sseClients = new Set<http.ServerResponse>();
+  private sse: SseHub;
   private rateBuckets = new Map<string, { count: number; resetAt: number }>();
   private lastTouchedAt = new Map<string, number>();
-  private heartbeatTimer: NodeJS.Timeout | null = null;
   private startedAt = new Date().toISOString();
 
   constructor(opts: DaemonServerOptions) {
@@ -72,6 +66,7 @@ export class DaemonServer {
       jobs: opts.jobs,
       supervisor: opts.supervisor
     });
+    this.sse = new SseHub({ db: opts.db, vault: opts.vault, queue: opts.queue });
 
     const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
       void this.handleRequest(req, res);
@@ -93,17 +88,8 @@ export class DaemonServer {
       this.server = http.createServer(handler);
     }
 
-    this.opts.queue.on('stream', this.onStreamEvent);
+    this.opts.queue.on('stream', this.sse.broadcast);
   }
-
-  private onStreamEvent = (ev: DaemonStreamEvent): void => {
-    const frame = `event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`;
-    for (const res of this.sseClients) {
-      if (!res.writableEnded) {
-        res.write(frame);
-      }
-    }
-  };
 
   async listen(port: int, host = '127.0.0.1'): Promise<{ port: int; host: string }> {
     await new Promise<void>((resolve, reject) => {
@@ -113,33 +99,14 @@ export class DaemonServer {
         resolve();
       });
     });
-
-    this.heartbeatTimer = setInterval(() => {
-      for (const res of this.sseClients) {
-        if (!res.writableEnded) {
-          res.write(': heartbeat\n\n');
-        }
-      }
-    }, 20_000);
-    this.heartbeatTimer.unref();
-
     const addr = this.server.address();
     const boundPort = typeof addr === 'object' && addr ? addr.port : port;
     return { port: boundPort, host };
   }
 
   async close(): Promise<void> {
-    this.opts.queue.off('stream', this.onStreamEvent);
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-    for (const res of this.sseClients) {
-      if (!res.writableEnded) {
-        res.end();
-      }
-    }
-    this.sseClients.clear();
+    this.opts.queue.off('stream', this.sse.broadcast);
+    this.sse.closeAll();
     const srv = this.server as http.Server & {
       closeIdleConnections?: () => void;
       closeAllConnections?: () => void;
@@ -189,74 +156,43 @@ export class DaemonServer {
     const configuredRpId = (this.opts.webAuthnRpId ?? process.env.MILO_WEBAUTHN_RP_ID ?? '').trim();
     const rpId = configuredRpId || deriveDefaultRpId(host);
     const configuredOrigins = this.opts.webAuthnAllowedOrigins
-      ?? (process.env.MILO_WEBAUTHN_ALLOWED_ORIGINS ?? '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
+      ?? (process.env.MILO_WEBAUTHN_ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     return { rpId, allowedOrigins: configuredOrigins, requestOrigin: origin };
   }
 
   private throttledTouch(key: string, fn: () => void): void {
     const now = Date.now();
-    const prev = this.lastTouchedAt.get(key) ?? 0.0;
-    if (now - prev >= 60_000.0) {
+    if (now - (this.lastTouchedAt.get(key) ?? 0.0) >= 60_000.0) {
       this.lastTouchedAt.set(key, now);
       fn();
     }
   }
 
-  private authenticate(req: http.IncomingMessage): { auth: AuthContext | null; csrfError?: boolean } {
-    const unlockHeader = req.headers['x-client-unlock-key'];
-    const unlockKey = typeof unlockHeader === 'string' && unlockHeader.trim() ? unlockHeader.trim() : undefined;
-    const isTunnel = this.isTunnelRequest(req);
-
-    # Mode 1: Direct TLS 1.3 mTLS socket
+  private authenticateMtls(req: http.IncomingMessage, isTunnel: boolean, unlockKey?: string): AuthContext | null {
     const tlsSocket = req.socket as Partial<TLSSocket>;
-    if (tlsSocket.encrypted && typeof tlsSocket.getPeerCertificate === 'function') {
-      if (tlsSocket.authorized) {
-        const peer = tlsSocket.getPeerCertificate(false);
-        if (peer && peer.fingerprint256) {
-          try {
-            const fp = normalizeFingerprint(peer.fingerprint256);
-            if (this.opts.vault.isAuthorizedClient(fp)) {
-              const cn =
-                typeof peer.subject?.CN === 'string'
-                  ? peer.subject.CN
-                  : this.opts.vault.getClientLabel(fp) ?? 'client';
-              return {
-                auth: {
-                  principalId: `mtls:${fp}`,
-                  principalType: 'mtls',
-                  fingerprint: fp,
-                  clientCn: cn,
-                  scopes: [...ALL_AUTH_SCOPES],
-                  unlockKey
-                }
-              };
-            }
-          } catch { /* fall through */ }
-        }
+    if (tlsSocket.encrypted && typeof tlsSocket.getPeerCertificate === 'function' && tlsSocket.authorized) {
+      const peer = tlsSocket.getPeerCertificate(false);
+      if (peer && peer.fingerprint256) {
+        try {
+          const fp = normalizeFingerprint(peer.fingerprint256);
+          if (this.opts.vault.isAuthorizedClient(fp)) {
+            const cn = typeof peer.subject?.CN === 'string' ? peer.subject.CN : this.opts.vault.getClientLabel(fp) ?? 'client';
+            return { principalId: `mtls:${fp}`, principalType: 'mtls', fingerprint: fp, clientCn: cn, scopes: [...ALL_AUTH_SCOPES], unlockKey };
+          }
+        } catch { /* fall through */ }
       }
     }
 
-    # Mode 2: Trusted local reverse proxy (Nginx mTLS terminator)
-    # Fail-Closed Tunnel Invariant: NEVER trust X-Client-Cert-* headers when X-Milo-Tunnel: cloudflare is set.
     if (this.opts.trustedProxySecret && !isTunnel) {
       const secretHeader = req.headers['x-proxy-secret'];
-      const verifyHeader = req.headers['x-client-cert-verify'];
-      const pemHeader = req.headers['x-client-cert-pem'];
-      const fpHeader = req.headers['x-client-cert-fingerprint'];
-      if (
-        typeof secretHeader === 'string' &&
-        safeEqual(secretHeader, this.opts.trustedProxySecret) &&
-        verifyHeader === 'SUCCESS'
-      ) {
+      if (typeof secretHeader === 'string' && safeEqual(secretHeader, this.opts.trustedProxySecret) && req.headers['x-client-cert-verify'] === 'SUCCESS') {
         try {
+          const pemHeader = req.headers['x-client-cert-pem'];
+          const fpHeader = req.headers['x-client-cert-fingerprint'];
           let fp: string | null = null;
           let cnFromCert: string | null = null;
           if (typeof pemHeader === 'string' && pemHeader.trim()) {
-            const pem = decodeURIComponent(pemHeader);
-            const x509 = new crypto.X509Certificate(pem);
+            const x509 = new crypto.X509Certificate(decodeURIComponent(pemHeader));
             fp = normalizeFingerprint(x509.fingerprint256);
             const cnMatch = /CN=([^\n,/]+)/.exec(x509.subject);
             if (cnMatch) cnFromCert = cnMatch[1].trim();
@@ -265,27 +201,23 @@ export class DaemonServer {
           }
           if (fp && this.opts.vault.isAuthorizedClient(fp)) {
             const cnHeader = req.headers['x-client-cert-cn'];
-            const cn =
-              cnFromCert ||
-              (typeof cnHeader === 'string' && cnHeader.trim() ? cnHeader.trim() : null) ||
-              this.opts.vault.getClientLabel(fp) ||
-              'client';
-            return {
-              auth: {
-                principalId: `mtls:${fp}`,
-                principalType: 'mtls',
-                fingerprint: fp,
-                clientCn: cn,
-                scopes: [...ALL_AUTH_SCOPES],
-                unlockKey
-              }
-            };
+            const cn = cnFromCert || (typeof cnHeader === 'string' && cnHeader.trim() ? cnHeader.trim() : null) || this.opts.vault.getClientLabel(fp) || 'client';
+            return { principalId: `mtls:${fp}`, principalType: 'mtls', fingerprint: fp, clientCn: cn, scopes: [...ALL_AUTH_SCOPES], unlockKey };
           }
         } catch { /* fall through */ }
       }
     }
+    return null;
+  }
 
-    # If behind trusted proxy, require valid X-Proxy-Secret before accepting Mode 3 or Mode 4
+  private authenticate(req: http.IncomingMessage): { auth: AuthContext | null; csrfError?: boolean } {
+    const unlockHeader = req.headers['x-client-unlock-key'];
+    const unlockKey = typeof unlockHeader === 'string' && unlockHeader.trim() ? unlockHeader.trim() : undefined;
+    const isTunnel = this.isTunnelRequest(req);
+
+    const mtlsAuth = this.authenticateMtls(req, isTunnel, unlockKey);
+    if (mtlsAuth) return { auth: mtlsAuth };
+
     if (this.opts.trustedProxySecret) {
       const secretHeader = req.headers['x-proxy-secret'];
       if (typeof secretHeader !== 'string' || !safeEqual(secretHeader, this.opts.trustedProxySecret)) {
@@ -293,36 +225,23 @@ export class DaemonServer {
       }
     }
 
-    # Mode 3: Scoped Device Token (Authorization: Bearer milo_tok_<id>_<secret>)
     const authHeader = req.headers.authorization;
     if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
-      const rawToken = authHeader.slice(7).trim();
-      const parsed = parseDeviceToken(rawToken);
+      const parsed = parseDeviceToken(authHeader.slice(7).trim());
       if (parsed) {
         const record = this.opts.db.getDeviceToken(parsed.id);
         if (record && !record.revokedAt) {
           const notExpired = !record.expiresAt || Date.parse(record.expiresAt) > Date.now();
-          const candidateHash = sha256Hex(parsed.secret);
-          if (notExpired && constantTimeEqualStr(candidateHash, record.tokenHash)) {
+          if (notExpired && constantTimeEqualStr(sha256Hex(parsed.secret), record.tokenHash)) {
             this.throttledTouch(`tok:${record.id}`, () => this.opts.db.touchDeviceToken(record.id));
             const principalId = `token:${record.id}`;
-            return {
-              auth: {
-                principalId,
-                principalType: 'device_token',
-                fingerprint: sha256Hex(principalId),
-                clientCn: record.label,
-                scopes: normalizeScopes(record.scopes),
-                unlockKey
-              }
-            };
+            return { auth: { principalId, principalType: 'device_token', fingerprint: sha256Hex(principalId), clientCn: record.label, scopes: normalizeScopes(record.scopes), unlockKey } };
           }
         }
       }
       return { auth: null };
     }
 
-    # Mode 4: WebAuthn Passkey Session Cookie (__Host-milo_session)
     if (this.isPasskeyEnabled()) {
       const cookies = parseCookies(typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined);
       const sessionRaw = cookies[SESSION_COOKIE_NAME];
@@ -337,19 +256,13 @@ export class DaemonServer {
           this.throttledTouch(`sess:${idHash}`, () => this.opts.db.touchAuthSession(idHash));
           return {
             auth: {
-              principalId: session.principalId,
-              principalType: 'passkey',
-              fingerprint: sha256Hex(session.principalId),
-              clientCn: session.principalLabel,
-              scopes: normalizeScopes(session.scopes),
-              unlockKey,
-              sessionIdHash: idHash
+              principalId: session.principalId, principalType: 'passkey', fingerprint: sha256Hex(session.principalId),
+              clientCn: session.principalLabel, scopes: normalizeScopes(session.scopes), unlockKey, sessionIdHash: idHash
             }
           };
         }
       }
     }
-
     return { auth: null };
   }
 
@@ -361,24 +274,12 @@ export class DaemonServer {
 
   private unlockVaultWithAuth(auth: AuthContext, opts?: { passphrase?: string; prfKey?: string; unlockKey?: string }): void {
     const passphrase = typeof opts?.passphrase === 'string' && opts.passphrase ? opts.passphrase : undefined;
-    if (passphrase) {
-      this.opts.vault.unlockWithPassphrase(passphrase);
-      return;
-    }
+    if (passphrase) { this.opts.vault.unlockWithPassphrase(passphrase); return; }
     const keyMaterial = opts?.prfKey || opts?.unlockKey || auth.unlockKey;
-    if (!keyMaterial) {
-      throw Object.assign(new Error('Unlock key or passphrase required'), { statusCode: 400 });
-    }
-    if (auth.principalType === 'mtls') {
-      this.opts.vault.unlock(auth.fingerprint, keyMaterial);
-      return;
-    }
-    if (auth.principalType === 'device_token') {
-      if (!hasScope(auth.scopes, 'vault:unlock')) {
-        throw Object.assign(new Error('Insufficient scope: requires vault:unlock'), { statusCode: 403 });
-      }
-      this.opts.vault.unlockWithV2(auth.principalId, keyMaterial);
-      return;
+    if (!keyMaterial) throw Object.assign(new Error('Unlock key or passphrase required'), { statusCode: 400 });
+    if (auth.principalType === 'mtls') { this.opts.vault.unlock(auth.fingerprint, keyMaterial); return; }
+    if (auth.principalType === 'device_token' && !hasScope(auth.scopes, 'vault:unlock')) {
+      throw Object.assign(new Error('Insufficient scope: requires vault:unlock'), { statusCode: 403 });
     }
     this.opts.vault.unlockWithV2(auth.principalId, keyMaterial);
   }
@@ -395,27 +296,29 @@ export class DaemonServer {
     return bucket.count <= limit;
   }
 
+  private authRouteDeps(): AuthRouteDeps {
+    return {
+      db: this.opts.db, vault: this.opts.vault, queue: this.opts.queue, supervisor: this.opts.supervisor,
+      twoFactor: this.twoFactor, startedAt: this.startedAt, trustedProxySecret: this.opts.trustedProxySecret,
+      isPasskeyEnabled: () => this.isPasskeyEnabled(),
+      resolveWebAuthnConfig: (r) => this.resolveWebAuthnConfig(r),
+      checkRateLimit: (k) => this.checkRateLimit(k),
+      requireScope: (a, s, r) => this.requireScope(a, s, r),
+      unlockVaultWithAuth: (a, o) => this.unlockVaultWithAuth(a, o)
+    };
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     setSecurityHeaders(res);
     const url = new URL(req.url ?? '/', 'https://localhost');
     const pathname = url.pathname;
     const method = req.method ?? 'GET';
 
-    # Internal loopback operational routes (/internal/health, /internal/handoff/*, /internal/lifecycle/*)
-    if (
-      await handleInternalRoute(req, res, pathname, method, {
-        db: this.opts.db,
-        vault: this.opts.vault,
-        queue: this.opts.queue,
-        supervisor: this.opts.supervisor,
-        trustedProxySecret: this.opts.trustedProxySecret,
-        staticDir: this.opts.staticDir,
-        fallbackStaticDir: this.opts.fallbackStaticDir,
-        startedAt: this.startedAt
-      })
-    ) {
-      return;
-    }
+    if (await handleInternalRoute(req, res, pathname, method, {
+      db: this.opts.db, vault: this.opts.vault, queue: this.opts.queue, supervisor: this.opts.supervisor,
+      trustedProxySecret: this.opts.trustedProxySecret, staticDir: this.opts.staticDir,
+      fallbackStaticDir: this.opts.fallbackStaticDir, startedAt: this.startedAt
+    })) return;
 
     const isTunnel = this.isTunnelRequest(req);
     const { auth, csrfError } = this.authenticate(req);
@@ -423,455 +326,19 @@ export class DaemonServer {
     if (auth && typeof sessionHeader === 'string' && sessionHeader.trim()) {
       auth.sourceSessionId = sessionHeader.trim().slice(0, 128);
     }
+    if (csrfError) { sendJson(res, 403, { error: 'CSRF origin validation failed' }); return; }
 
-    if (csrfError) {
-      sendJson(res, 403, { error: 'CSRF origin validation failed' });
-      return;
+    const authDeps = this.authRouteDeps();
+    if (await handlePreAuthRoutes(authDeps, req, res, pathname, method, auth, isTunnel)) return;
+
+    if (!auth && isTunnel && (this.opts.staticDir || this.opts.fallbackStaticDir) && method === 'GET' && !pathname.startsWith('/api/') && pathname !== '/mcp') {
+      if (this.tryServeStatic(pathname, req, res)) return;
     }
 
-    # Public/optional-auth session inspection endpoint (never leaks secrets)
-    if (pathname === '/api/auth/session' && method === 'GET') {
-      res.setHeader('Cache-Control', 'private, no-store');
-      if (this.opts.trustedProxySecret) {
-        const secretHeader = req.headers['x-proxy-secret'];
-        if (typeof secretHeader !== 'string' || !safeEqual(secretHeader, this.opts.trustedProxySecret)) {
-          sendJson(res, 403, { error: 'Authorized proxy required' });
-          return;
-        }
-      }
-      const { rpId } = this.resolveWebAuthnConfig(req);
-      const passkeys = this.opts.db.listWebAuthnCredentials();
-      const vaultStatus = this.opts.vault.getStatus();
-      sendJson(res, 200, {
-        authenticated: Boolean(auth),
-        authModes: {
-          mtls: !isTunnel,
-          passkey: this.isPasskeyEnabled(),
-          deviceToken: true,
-          tunnel: isTunnel
-        },
-        webAuthn: {
-          rpId,
-          prfSalt: WEBAUTHN_PRF_SALT,
-          passkeyCount: passkeys.length
-        },
-        client: auth
-          ? {
-              principalId: auth.principalId,
-              principalType: auth.principalType,
-              cn: auth.clientCn,
-              fingerprint: auth.fingerprint,
-              scopes: auth.scopes
-            }
-          : null,
-        vault: {
-          version: vaultStatus.version,
-          unlocked: vaultStatus.unlocked,
-          hasPassphrase: vaultStatus.hasPassphrase
-        }
-      });
-      return;
-    }
-
-    # Pre-auth WebAuthn Passkey handshake & emergency recovery routes (rate-limited)
-    if (
-      pathname === '/api/auth/passkey/login/options' ||
-      pathname === '/api/auth/passkey/login/verify' ||
-      pathname === '/api/auth/passkey/register/options' ||
-      pathname === '/api/auth/passkey/register/verify' ||
-      pathname === '/api/auth/recovery/unlock'
-    ) {
-      res.setHeader('Cache-Control', 'private, no-store');
-      if (this.opts.trustedProxySecret) {
-        const secretHeader = req.headers['x-proxy-secret'];
-        if (typeof secretHeader !== 'string' || !safeEqual(secretHeader, this.opts.trustedProxySecret)) {
-          sendJson(res, 403, { error: 'Authorized proxy required' });
-          return;
-        }
-      }
-      if (!this.isPasskeyEnabled()) {
-        sendJson(res, 503, { error: 'Passkey authentication is disabled' });
-        return;
-      }
-      const rateKey = auth ? auth.fingerprint : `preauth:${req.socket.remoteAddress ?? 'local'}`;
-      if (!this.checkRateLimit(rateKey)) {
-        sendJson(res, 429, { error: 'Rate limit exceeded' });
-        return;
-      }
-
-      try {
-        const { rpId, allowedOrigins, requestOrigin } = this.resolveWebAuthnConfig(req);
-
-        if (pathname === '/api/auth/passkey/login/options' && method === 'POST') {
-          const creds = this.opts.db.listWebAuthnCredentials();
-          const challenge = crypto.randomBytes(32).toString('base64url');
-          const rec = this.opts.db.createAuthChallenge({
-            purpose: 'passkey_login',
-            challenge,
-            metadata: { rpId },
-            ttlSeconds: 300
-          });
-          sendJson(res, 200, {
-            challengeId: rec.id,
-            options: {
-              challenge,
-              rpId,
-              timeout: 300_000,
-              userVerification: 'required',
-              allowCredentials: creds.map((c) => ({
-                id: c.id,
-                type: 'public-key',
-                transports: c.transports
-              })),
-              extensions: {
-                prf: { eval: { first: WEBAUTHN_PRF_SALT } }
-              }
-            }
-          });
-          return;
-        }
-
-        if (pathname === '/api/auth/passkey/login/verify' && method === 'POST') {
-          const body = await readJsonBody(req, 32 * 1024);
-          const challengeId = String(body.challengeId ?? '').trim();
-          const credentialId = String(body.credentialId ?? '').trim();
-          const clientDataJSON = String(body.clientDataJSON ?? '').trim();
-          const authenticatorData = String(body.authenticatorData ?? '').trim();
-          const signature = String(body.signature ?? '').trim();
-          if (!challengeId || !credentialId || !clientDataJSON || !authenticatorData || !signature) {
-            sendJson(res, 400, { error: 'Missing required WebAuthn login fields' });
-            return;
-          }
-          const challengeRec = this.opts.db.consumeAuthChallenge(challengeId, 'passkey_login');
-          if (!challengeRec) {
-            sendJson(res, 401, { error: 'Challenge expired or already used' });
-            return;
-          }
-          const cred = this.opts.db.getWebAuthnCredential(credentialId);
-          if (!cred || cred.revokedAt) {
-            sendJson(res, 401, { error: 'Passkey credential not recognized or revoked' });
-            return;
-          }
-          const verified = verifyWebAuthnAuthentication({
-            clientDataJSON,
-            authenticatorData,
-            signature,
-            expectedChallenge: challengeRec.challenge,
-            expectedRpId: String(challengeRec.metadata.rpId ?? rpId),
-            allowedOrigins,
-            requestOrigin,
-            publicKeyPem: cred.publicKeyPem,
-            algorithm: cred.algorithm,
-            storedSignCount: cred.signCount,
-            requireUserVerification: true
-          });
-
-          const prfKey = typeof body.prfKey === 'string' && body.prfKey.trim() ? body.prfKey.trim() : undefined;
-          const principalId = `passkey:${cred.id}`;
-          this.opts.db.updateWebAuthnCredentialSignCount(cred.id, verified.newSignCount, prfKey ? true : undefined);
-
-          let vaultUnlocked = this.opts.vault.isUnlocked();
-          if (prfKey && this.opts.vault.hasV2Principal(principalId)) {
-            try {
-              this.opts.vault.unlockWithV2(principalId, prfKey);
-              vaultUnlocked = this.opts.vault.isUnlocked();
-              this.opts.queue.triggerWorker();
-              void this.opts.supervisor?.tick();
-            } catch {
-              # PRF mismatch should not block Passkey login; user can unlock with passphrase
-            }
-          }
-
-          const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
-          const session = this.opts.db.createAuthSession({
-            idHash: sessionHash,
-            principalId,
-            principalLabel: cred.label,
-            scopes: [...ALL_AUTH_SCOPES],
-            ttlSeconds: 604800.0
-          });
-          res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800.0));
-          this.opts.db.logAudit(sha256Hex(principalId), cred.label, 'passkey_login', `cred=${cred.id.slice(0, 12)}`);
-          sendJson(res, 200, {
-            authenticated: true,
-            client: {
-              principalId,
-              principalType: 'passkey',
-              cn: cred.label,
-              fingerprint: sha256Hex(principalId),
-              scopes: session.scopes
-            },
-            vaultUnlocked,
-            vault: this.opts.vault.getStatus()
-          });
-          return;
-        }
-
-        if (pathname === '/api/auth/passkey/register/options' && method === 'POST') {
-          const body = await readJsonBody(req, 16 * 1024);
-          const inviteCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : '';
-          let inviteId: string | null = null;
-          let label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : '';
-
-          if (inviteCode) {
-            const inv = this.opts.db.peekAuthInviteByCodeHash(sha256Hex(inviteCode));
-            if (!inv) {
-              sendJson(res, 401, { error: 'Invite code is invalid or expired' });
-              return;
-            }
-            inviteId = inv.id;
-            if (!label) label = inv.label;
-          } else if (!auth || !hasScope(auth.scopes, 'admin:devices')) {
-            sendJson(res, 401, { error: 'Authentication with admin:devices scope or valid inviteCode required' });
-            return;
-          }
-
-          const existing = this.opts.db.listWebAuthnCredentials();
-          const challenge = crypto.randomBytes(32).toString('base64url');
-          const userId = crypto.randomBytes(16).toString('base64url');
-          const rec = this.opts.db.createAuthChallenge({
-            purpose: 'passkey_register',
-            challenge,
-            metadata: {
-              rpId,
-              label: label || 'Passkey Device',
-              inviteCodeHash: inviteCode ? sha256Hex(inviteCode) : null,
-              inviteId,
-              enrolledBy: auth ? auth.principalId : `invite:${inviteId ?? 'unknown'}`
-            },
-            ttlSeconds: 300
-          });
-          sendJson(res, 200, {
-            challengeId: rec.id,
-            options: {
-              challenge,
-              rp: { id: rpId, name: 'Milo' },
-              user: {
-                id: userId,
-                name: label || 'milo-device',
-                displayName: label || 'Milo Device'
-              },
-              pubKeyCredParams: [
-                { type: 'public-key', alg: -7 },
-                { type: 'public-key', alg: -257 },
-                { type: 'public-key', alg: -8 }
-              ],
-              timeout: 300_000,
-              attestation: 'none',
-              authenticatorSelection: {
-                residentKey: 'required',
-                requireResidentKey: true,
-                userVerification: 'required'
-              },
-              excludeCredentials: existing.map((c) => ({
-                id: c.id,
-                type: 'public-key',
-                transports: c.transports
-              })),
-              extensions: {
-                prf: { eval: { first: WEBAUTHN_PRF_SALT } }
-              }
-            }
-          });
-          return;
-        }
-
-        if (pathname === '/api/auth/passkey/register/verify' && method === 'POST') {
-          const body = await readJsonBody(req, 64 * 1024);
-          const challengeId = String(body.challengeId ?? '').trim();
-          const clientDataJSON = String(body.clientDataJSON ?? '').trim();
-          const attestationObject = String(body.attestationObject ?? '').trim();
-          if (!challengeId || !clientDataJSON || !attestationObject) {
-            sendJson(res, 400, { error: 'Missing required WebAuthn registration fields' });
-            return;
-          }
-          const challengeRec = this.opts.db.consumeAuthChallenge(challengeId, 'passkey_register');
-          if (!challengeRec) {
-            sendJson(res, 401, { error: 'Registration challenge expired or already used' });
-            return;
-          }
-
-          const inviteCodeHash = typeof challengeRec.metadata.inviteCodeHash === 'string'
-            ? challengeRec.metadata.inviteCodeHash
-            : null;
-          if (inviteCodeHash) {
-            const consumed = this.opts.db.consumeAuthInviteByCodeHash(inviteCodeHash);
-            if (!consumed) {
-              sendJson(res, 401, { error: 'Invite code was already used or expired' });
-              return;
-            }
-          } else if (!auth || !hasScope(auth.scopes, 'admin:devices')) {
-            sendJson(res, 401, { error: 'Authentication with admin:devices scope required' });
-            return;
-          }
-
-          const verified = verifyWebAuthnRegistration({
-            clientDataJSON,
-            attestationObject,
-            expectedChallenge: challengeRec.challenge,
-            expectedRpId: String(challengeRec.metadata.rpId ?? rpId),
-            allowedOrigins,
-            requestOrigin,
-            requireUserVerification: true
-          });
-
-          const label =
-            (typeof body.label === 'string' && body.label.trim()) ||
-            String(challengeRec.metadata.label ?? 'Passkey Device');
-          const transports = Array.isArray(body.transports) ? body.transports.map(String) : [];
-          const prfKey = typeof body.prfKey === 'string' && body.prfKey.trim() ? body.prfKey.trim() : undefined;
-
-          const cred = this.opts.db.createWebAuthnCredential({
-            id: verified.credentialId,
-            label,
-            publicKeyPem: verified.publicKeyPem,
-            algorithm: verified.algorithm,
-            signCount: verified.signCount,
-            transports,
-            prfSupported: Boolean(prfKey || body.prfSupported === true)
-          });
-
-          const principalId = `passkey:${cred.id}`;
-          let vaultBound = false;
-          if (prfKey && this.opts.vault.isUnlocked()) {
-            this.opts.vault.enrollV2Principal({
-              id: principalId,
-              kind: 'passkey_prf',
-              label: cred.label,
-              secretMaterial: prfKey
-            });
-            vaultBound = true;
-          }
-
-          # Issue a session cookie if enrolling via invite code so the new device is signed in immediately
-          if (inviteCodeHash) {
-            const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
-            this.opts.db.createAuthSession({
-              idHash: sessionHash,
-              principalId,
-              principalLabel: cred.label,
-              scopes: [...ALL_AUTH_SCOPES],
-              ttlSeconds: 604800.0
-            });
-            res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800.0));
-          }
-
-          this.opts.db.logAudit(
-            auth ? auth.fingerprint : sha256Hex(principalId),
-            auth ? auth.clientCn : cred.label,
-            'passkey_register',
-            `${cred.label}:${cred.id.slice(0, 12)}`
-          );
-          sendJson(res, 201, {
-            credential: {
-              id: cred.id,
-              label: cred.label,
-              algorithm: cred.algorithm,
-              prfSupported: cred.prfSupported,
-              vaultBound,
-              createdAt: cred.createdAt
-            },
-            vault: this.opts.vault.getStatus()
-          });
-          return;
-        }
-
-        if (pathname === '/api/auth/recovery/unlock' && method === 'POST') {
-          const body = await readJsonBody(req, 16 * 1024);
-          const passphrase = String(body.passphrase ?? '');
-          if (!passphrase) {
-            sendJson(res, 400, { error: 'Recovery passphrase is required' });
-            return;
-          }
-          if (!this.opts.vault.hasPassphrase()) {
-            sendJson(res, 400, { error: 'Vault recovery passphrase is not configured' });
-            return;
-          }
-          if (this.twoFactor.isEnabled()) {
-            const totpCode = String(body.totpCode ?? '').trim();
-            if (!totpCode) {
-              sendJson(res, 401, { error: 'TOTP or recovery code required alongside recovery passphrase', twoFactorRequired: true });
-              return;
-            }
-            this.twoFactor.verifyChallenge({ code: totpCode, fingerprint: sha256Hex('recovery:primary') });
-          }
-          this.opts.vault.unlockWithPassphrase(passphrase);
-          const principalId = 'recovery:primary';
-          const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
-          const session = this.opts.db.createAuthSession({
-            idHash: sessionHash,
-            principalId,
-            principalLabel: 'Emergency Recovery',
-            scopes: [...ALL_AUTH_SCOPES],
-            ttlSeconds: 3600.0
-          });
-          res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 3600.0));
-          this.opts.db.logAudit(sha256Hex(principalId), 'Emergency Recovery', 'auth_recovery_unlock', 'passphrase');
-          this.opts.queue.triggerWorker();
-          void this.opts.supervisor?.tick();
-          sendJson(res, 200, {
-            authenticated: true,
-            client: {
-              principalId,
-              principalType: 'passkey',
-              cn: 'Emergency Recovery',
-              fingerprint: sha256Hex(principalId),
-              scopes: session.scopes
-            },
-            vault: this.opts.vault.getStatus()
-          });
-          return;
-        }
-
-        sendJson(res, 405, { error: 'Method not allowed' });
-        return;
-      } catch (err) {
-        const e = err as Error & { statusCode?: number };
-        const status =
-          e.statusCode ??
-          (e.message.includes('mismatch') ||
-          e.message.includes('not allowed') ||
-          e.message.includes('replay') ||
-          e.message.includes('signature') ||
-          e.message.includes('decryption failed') ||
-          e.message.includes('not authorized')
-            ? 401
-            : 400);
-        sendJson(res, status, { error: e.message });
-        return;
-      }
-    }
-
-    # Serve static SPA login shell on tunnel requests so browsers can load the Passkey Sign-In UI.
-    # Protected /api/* and /mcp routes ALWAYS fail closed below!
-    if (
-      !auth &&
-      isTunnel &&
-      (this.opts.staticDir || this.opts.fallbackStaticDir) &&
-      method === 'GET' &&
-      !pathname.startsWith('/api/') &&
-      pathname !== '/mcp'
-    ) {
-      const served = this.tryServeStatic(pathname, req, res);
-      if (served) return;
-    }
-
-    # Strict authentication on ALL other routes (fail closed: 401 on tunnel/Bearer, 403 on legacy mTLS)
     if (!auth) {
-      const isBearerOrTunnel =
-        isTunnel ||
-        (typeof req.headers.authorization === 'string' && req.headers.authorization.toLowerCase().startsWith('bearer '));
-      this.opts.securityMonitor?.recordAuthFailure(
-        method,
-        pathname,
-        isBearerOrTunnel ? 'tunnel_or_bearer_rejected' : 'mtls_or_proxy_rejected',
-        req.socket.remoteAddress ?? 'unknown'
-      );
-      sendJson(
-        res,
-        isBearerOrTunnel ? 401 : 403,
-        { error: isBearerOrTunnel ? 'Authentication required' : 'Authorized client certificate required' }
-      );
+      const isBearerOrTunnel = isTunnel || (typeof req.headers.authorization === 'string' && req.headers.authorization.toLowerCase().startsWith('bearer '));
+      this.opts.securityMonitor?.recordAuthFailure(method, pathname, isBearerOrTunnel ? 'tunnel_or_bearer_rejected' : 'mtls_or_proxy_rejected', req.socket.remoteAddress ?? 'unknown');
+      sendJson(res, isBearerOrTunnel ? 401 : 403, { error: isBearerOrTunnel ? 'Authentication required' : 'Authorized client certificate required' });
       return;
     }
 
@@ -883,91 +350,8 @@ export class DaemonServer {
 
     try {
       const twoFactorToken = extractTwoFactorToken(req);
+      if (await handlePreTwoFactorRoutes(authDeps, req, res, pathname, method, auth, twoFactorToken)) return;
 
-      # Optional 2FA API endpoints (status, verify, and recover are reachable before 2FA session unlock)
-      if (pathname === '/api/2fa/status' && method === 'GET') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        sendJson(res, 200, { twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
-        return;
-      }
-
-      if (pathname === '/api/2fa/verify' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const body = await readJsonBody(req, 8192);
-        const result = this.twoFactor.verifyChallenge({
-          code: String(body.code ?? ''),
-          fingerprint: auth.fingerprint
-        });
-        setTwoFactorCookie(res, result.sessionToken);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_verify', result.method);
-        sendJson(res, 200, {
-          ...result,
-          twoFactor: this.twoFactor.getStatus(auth.fingerprint, result.sessionToken)
-        });
-        return;
-      }
-
-      if (pathname === '/api/2fa/recover' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const body = await readJsonBody(req, 8192);
-        const result = this.twoFactor.recoverReset({
-          recoveryCode: String(body.recoveryCode ?? body.code ?? ''),
-          fingerprint: auth.fingerprint
-        });
-        setTwoFactorCookie(res, null);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_recover_reset', `remaining=${result.remainingBeforeReset}`);
-        sendJson(res, 200, {
-          ...result,
-          twoFactor: this.twoFactor.getStatus(auth.fingerprint, null)
-        });
-        return;
-      }
-
-      # Status route always reports current 2FA state so clients can present the 2FA gate cleanly
-      if (pathname === '/api/status' && method === 'GET') {
-        const vaultStatus = this.opts.vault.getStatus();
-        sendJson(res, 200, {
-          status: 'ok',
-          startedAt: this.startedAt,
-          client: {
-            cn: auth.clientCn,
-            fingerprint: auth.fingerprint,
-            principalId: auth.principalId,
-            principalType: auth.principalType,
-            scopes: auth.scopes
-          },
-          vault: vaultStatus,
-          providers: inspectProviders({
-            apiKeyConfigured: vaultStatus.geminiConfigured,
-            codexConfigured: vaultStatus.codexConfigured,
-            providerKeyNames: vaultStatus.providerKeyNames
-          }),
-          twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken),
-          concurrency: this.opts.queue.getConcurrencyConfig(),
-          interSession: this.opts.queue.getInterSessionConfig(),
-          federation: this.opts.queue.getFederationSummary(),
-          activeTaskId: this.opts.queue.getActiveTaskId(),
-          activeTaskIds: this.opts.queue.getActiveTaskIds(),
-          pendingHostActions: this.opts.db.countPendingHostActions(),
-          activeJobWatches: this.opts.db.countActiveJobWatches(),
-          clients: this.opts.vault.listClients()
-        });
-        return;
-      }
-
-      # Authenticated Logout endpoint (always allowed for cookie sessions, even before 2FA gate)
-      if (pathname === '/api/auth/logout' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (auth.sessionIdHash) {
-          this.opts.db.revokeAuthSession(auth.sessionIdHash);
-        }
-        res.setHeader('Set-Cookie', buildSessionCookie(null));
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'auth_logout', auth.principalId);
-        sendJson(res, 200, { loggedOut: true });
-        return;
-      }
-
-      # Enforce optional 2FA gate on protected API and MCP endpoints when enabled
       const isProtectedApi = pathname.startsWith('/api/');
       const isMcpRoute = pathname === '/mcp';
       if (this.twoFactor.isEnabled() && (isProtectedApi || (isMcpRoute && this.twoFactor.isEnforcedOnMcp()))) {
@@ -980,1046 +364,57 @@ export class DaemonServer {
           }
         }
         if (!verified) {
-          sendJson(res, 401, {
-            error: 'Two-factor authentication required',
-            twoFactorRequired: true,
-            twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken)
-          });
+          res.setHeader('Cache-Control', 'private, no-store');
+          sendJson(res, 401, { error: 'Two-factor authentication required', twoFactorRequired: true, twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
           return;
         }
       }
 
-      # Protected 2FA management endpoints (setup, confirm, regenerate codes, config, disable)
-      if (pathname === '/api/2fa/setup' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const body = await readJsonBody(req, 8192);
-        const setup = await this.twoFactor.beginSetup({
-          fingerprint: auth.fingerprint,
-          label: typeof body.label === 'string' ? body.label : undefined,
-          account: typeof body.account === 'string' ? body.account : auth.clientCn,
-          issuer: typeof body.issuer === 'string' ? body.issuer : 'Milo',
-          currentCode: typeof body.currentCode === 'string' ? body.currentCode : undefined
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_setup_begin', setup.label);
-        sendJson(res, 200, { setup });
-        return;
-      }
+      if (await handleProtectedAuthAndVaultRoutes(authDeps, req, res, pathname, method, auth, twoFactorToken)) return;
+      if (pathname === '/api/events' && method === 'GET') { this.sse.handleConnect(req, res, url); return; }
 
-      if (pathname === '/api/2fa/confirm' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const body = await readJsonBody(req, 8192);
-        const result = this.twoFactor.confirmSetup({
-          code: String(body.code ?? ''),
-          fingerprint: auth.fingerprint,
-          enforceOnMcp: typeof body.enforceOnMcp === 'boolean' ? body.enforceOnMcp : undefined
-        });
-        setTwoFactorCookie(res, result.sessionToken);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_enabled', `codes=${result.remainingRecoveryCodes}`);
-        sendJson(res, 200, {
-          ...result,
-          twoFactor: this.twoFactor.getStatus(auth.fingerprint, result.sessionToken)
-        });
-        return;
-      }
+      if (await handleSessionAndProjectRoutes({
+        db: this.opts.db, vault: this.opts.vault, workspace: this.opts.workspace, queue: this.opts.queue,
+        catalog: this.catalog, requireScope: (a, s, r) => this.requireScope(a, s, r), unlockVaultWithAuth: (a, o) => this.unlockVaultWithAuth(a, o)
+      }, req, res, pathname, method, auth)) return;
 
-      if (pathname === '/api/2fa/recovery-codes/regenerate' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const body = await readJsonBody(req, 8192);
-        const result = this.twoFactor.regenerateRecoveryCodes({
-          code: String(body.code ?? ''),
-          fingerprint: auth.fingerprint
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_recovery_regen', `codes=${result.remainingRecoveryCodes}`);
-        sendJson(res, 200, {
-          ...result,
-          twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken)
-        });
-        return;
-      }
+      if (await handleQueueAndPlatformRoutes({
+        db: this.opts.db, vault: this.opts.vault, workspace: this.opts.workspace, queue: this.opts.queue,
+        catalog: this.catalog, mcp: this.mcp, push: this.opts.push,
+        requireScope: (a, s, r) => this.requireScope(a, s, r), unlockVaultWithAuth: (a, o) => this.unlockVaultWithAuth(a, o)
+      }, req, res, url, pathname, method, auth)) return;
 
-      if (pathname === '/api/2fa/disable' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const body = await readJsonBody(req, 8192);
-        const result = this.twoFactor.disable({
-          code: String(body.code ?? ''),
-          fingerprint: auth.fingerprint
-        });
-        setTwoFactorCookie(res, null);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_disabled', 'verified');
-        sendJson(res, 200, {
-          ...result,
-          twoFactor: this.twoFactor.getStatus(auth.fingerprint, null)
-        });
-        return;
-      }
+      if (await handleObservabilityAndPolicyRoutes({
+        db: this.opts.db, queue: this.opts.queue, requireScope: (a, s, r) => this.requireScope(a, s, r)
+      }, req, res, url, pathname, method, auth)) return;
 
-      if (pathname === '/api/2fa/config' && method === 'PATCH') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const body = await readJsonBody(req, 8192);
-        this.twoFactor.updateConfig({
-          enforceOnMcp: typeof body.enforceOnMcp === 'boolean' ? body.enforceOnMcp : undefined
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, '2fa_config_update', `enforceOnMcp=${String(body.enforceOnMcp)}`);
-        sendJson(res, 200, { twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken) });
-        return;
-      }
+      if (await handleWorkspaceAndOpsRoutes({ opts: this.opts, requireScope: (a, s, r) => this.requireScope(a, s, r) }, req, res, url, pathname, method, auth)) return;
 
-      if (pathname === '/api/settings/concurrency') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (method === 'GET') {
-          sendJson(res, 200, { concurrency: this.opts.queue.getConcurrencyConfig() });
-          return;
-        }
-        if (method === 'PATCH') {
-          const body = await readJsonBody(req, 8192);
-          const hasMax = body.maxConcurrentSessions !== undefined;
-          const hasCodex = body.allowConcurrentCodex !== undefined;
-          if (!hasMax && !hasCodex) {
-            sendJson(res, 400, { error: 'Specify maxConcurrentSessions or allowConcurrentCodex' });
-            return;
-          }
-          if (hasMax && typeof body.maxConcurrentSessions !== 'number') {
-            sendJson(res, 400, { error: 'maxConcurrentSessions must be an integer' });
-            return;
-          }
-          if (hasCodex && typeof body.allowConcurrentCodex !== 'boolean') {
-            sendJson(res, 400, { error: 'allowConcurrentCodex must be a boolean' });
-            return;
-          }
-          const concurrency = this.opts.queue.updateConcurrencyConfig({
-            maxConcurrentSessions: hasMax ? (body.maxConcurrentSessions as number) : undefined,
-            allowConcurrentCodex: hasCodex ? (body.allowConcurrentCodex as boolean) : undefined
-          });
-          this.opts.db.logAudit(
-            auth.fingerprint,
-            auth.clientCn,
-            'settings_concurrency_update',
-            `max=${concurrency.maxConcurrentSessions},codex=${String(concurrency.allowConcurrentCodex)}`
-          );
-          sendJson(res, 200, { concurrency });
-          return;
-        }
-        sendJson(res, 405, { error: 'Method not allowed' });
-        return;
-      }
-
-      if (pathname === '/api/settings/inter-session') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (method === 'GET') {
-          sendJson(res, 200, { interSession: this.opts.queue.getInterSessionConfig() });
-          return;
-        }
-        if (method === 'PATCH') {
-          if (!this.requireScope(auth, 'queue:manage', res)) return;
-          const body = await readJsonBody(req, 8192);
-          const patch: Record<string, unknown> = {};
-          if (body.enabled !== undefined) {
-            if (typeof body.enabled !== 'boolean') {
-              sendJson(res, 400, { error: 'enabled must be a boolean' });
-              return;
-            }
-            patch.enabled = body.enabled;
-          }
-          if (body.allowEnqueueIfIdle !== undefined) {
-            if (typeof body.allowEnqueueIfIdle !== 'boolean') {
-              sendJson(res, 400, { error: 'allowEnqueueIfIdle must be a boolean' });
-              return;
-            }
-            patch.allowEnqueueIfIdle = body.allowEnqueueIfIdle;
-          }
-          for (const numKey of ['maxPayloadChars', 'maxHops', 'maxPerMinutePerSource', 'maxPerMinuteGlobal', 'pairCooldownMs', 'maxPendingPerTargetTask']) {
-            if (body[numKey] !== undefined) {
-              if (typeof body[numKey] !== 'number') {
-                sendJson(res, 400, { error: `${numKey} must be a number` });
-                return;
-              }
-              patch[numKey] = body[numKey];
-            }
-          }
-          if (Object.keys(patch).length === 0) {
-            sendJson(res, 400, { error: 'Specify at least one inter-session setting to update' });
-            return;
-          }
-          const interSession = this.opts.queue.updateInterSessionConfig(patch);
-          this.opts.db.logAudit(
-            auth.fingerprint,
-            auth.clientCn,
-            'settings_inter_session_update',
-            `enabled=${String(interSession.enabled)},hops=${interSession.maxHops},chars=${interSession.maxPayloadChars}`
-          );
-          sendJson(res, 200, { interSession });
-          return;
-        }
-        sendJson(res, 405, { error: 'Method not allowed' });
-        return;
-      }
-
-      # Auth Device & Token Management endpoints (admin:devices scope required)
-      if (pathname === '/api/auth/devices' && method === 'GET') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (!this.requireScope(auth, 'admin:devices', res)) return;
-        const passkeys = this.opts.db.listWebAuthnCredentials().map((c) => ({
-          id: c.id,
-          label: c.label,
-          algorithm: c.algorithm,
-          signCount: c.signCount,
-          transports: c.transports,
-          prfSupported: c.prfSupported,
-          vaultBound: this.opts.vault.hasV2Principal(`passkey:${c.id}`),
-          createdAt: c.createdAt,
-          lastUsedAt: c.lastUsedAt
-        }));
-        const sessions = this.opts.db.listActiveAuthSessions().map((s) => ({
-          id: s.idHash.slice(0, 16),
-          idHash: s.idHash,
-          principalId: s.principalId,
-          principalLabel: s.principalLabel,
-          scopes: s.scopes,
-          current: s.idHash === auth.sessionIdHash,
-          createdAt: s.createdAt,
-          lastSeenAt: s.lastSeenAt,
-          expiresAt: s.expiresAt
-        }));
-        const deviceTokens = this.opts.db.listDeviceTokens().map((t) => ({
-          id: t.id,
-          label: t.label,
-          scopes: t.scopes,
-          vaultBound: this.opts.vault.hasV2Principal(`token:${t.id}`),
-          createdBy: t.createdBy,
-          createdAt: t.createdAt,
-          expiresAt: t.expiresAt,
-          lastUsedAt: t.lastUsedAt
-        }));
-        const invites = this.opts.db.listAuthInvites().map((inv) => ({
-          id: inv.id,
-          label: inv.label,
-          createdBy: inv.createdBy,
-          createdAt: inv.createdAt,
-          expiresAt: inv.expiresAt
-        }));
-        const mtlsClients = this.opts.vault.listClients();
-        sendJson(res, 200, {
-          passkeys,
-          sessions,
-          deviceTokens,
-          invites,
-          mtlsClients,
-          vault: this.opts.vault.getStatus(),
-          availableScopes: ALL_AUTH_SCOPES
-        });
-        return;
-      }
-
-      if (pathname === '/api/auth/tokens' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (!this.requireScope(auth, 'admin:devices', res)) return;
-        const body = await readJsonBody(req, 16 * 1024);
-        const label = String(body.label ?? '').trim();
-        if (!label || label.length > 80) {
-          sendJson(res, 400, { error: 'Token label is required (1-80 characters)' });
-          return;
-        }
-        const scopes = normalizeScopes(body.scopes);
-        if (scopes.length === 0) {
-          sendJson(res, 400, { error: 'At least one valid scope is required' });
-          return;
-        }
-        const ttlDaysRaw = body.ttlDays;
-        let expiresAt: string | null = null;
-        if (ttlDaysRaw !== null && ttlDaysRaw !== undefined && ttlDaysRaw !== 0) {
-          const days = Number(ttlDaysRaw);
-          if (!Number.isFinite(days) || days < 1.0 || days > 3650.0) {
-            sendJson(res, 400, { error: 'ttlDays must be between 1 and 3650' });
-            return;
-          }
-          expiresAt = new Date(Date.now() + Math.trunc(days) * 86400.0 * 1000.0).toISOString();
-        } else if (ttlDaysRaw === undefined) {
-          expiresAt = new Date(Date.now() + 90.0 * 86400.0 * 1000.0).toISOString();
-        }
-
-        const minted = mintDeviceToken();
-        const record = this.opts.db.createDeviceToken({
-          id: minted.id,
-          label,
-          tokenHash: minted.tokenHash,
-          scopes,
-          createdBy: auth.principalId,
-          expiresAt
-        });
-
-        let unlockKeyOnce: string | null = null;
-        if (scopes.includes('vault:unlock') && this.opts.vault.isUnlocked()) {
-          const rawUnlock = crypto.randomBytes(32);
-          try {
-            this.opts.vault.enrollV2Principal({
-              id: `token:${record.id}`,
-              kind: 'device_token',
-              label: record.label,
-              secretMaterial: rawUnlock
-            });
-            unlockKeyOnce = rawUnlock.toString('base64url');
-          } finally {
-            rawUnlock.fill(0);
-          }
-        }
-
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'device_token_create', `${record.id}:${record.label}`);
-        sendJson(res, 201, {
-          token: minted.rawToken,
-          unlockKey: unlockKeyOnce,
-          deviceToken: {
-            id: record.id,
-            label: record.label,
-            scopes: record.scopes,
-            vaultBound: Boolean(unlockKeyOnce),
-            createdBy: record.createdBy,
-            createdAt: record.createdAt,
-            expiresAt: record.expiresAt
-          }
-        });
-        return;
-      }
-
-      if (pathname === '/api/auth/invites' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (!this.requireScope(auth, 'admin:devices', res)) return;
-        const body = await readJsonBody(req, 8192);
-        const label = String(body.label ?? 'New Device').trim() || 'New Device';
-        const ttlSeconds = typeof body.ttlSeconds === 'number' ? body.ttlSeconds : 600;
-        const { raw, hash } = mintOpaqueSecret(32);
-        const invite = this.opts.db.createAuthInvite({
-          label,
-          codeHash: hash,
-          createdBy: auth.principalId,
-          ttlSeconds
-        });
-        const { origin } = resolveRequestOrigin(req.headers);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'auth_invite_create', `${invite.id}:${invite.label}`);
-        sendJson(res, 201, {
-          code: raw,
-          enrollUrl: `${origin}/enroll#code=${encodeURIComponent(raw)}`,
-          invite: {
-            id: invite.id,
-            label: invite.label,
-            expiresAt: invite.expiresAt,
-            createdAt: invite.createdAt
-          }
-        });
-        return;
-      }
-
-      const revokeDeviceMatch = /^\/api\/auth\/devices\/([^/]+)\/([^/]+)$/.exec(pathname);
-      if (revokeDeviceMatch && method === 'DELETE') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (!this.requireScope(auth, 'admin:devices', res)) return;
-        const kind = decodeURIComponent(revokeDeviceMatch[1]);
-        const targetId = decodeURIComponent(revokeDeviceMatch[2]);
-        let revoked = false;
-        if (kind === 'passkey') {
-          revoked = this.opts.db.revokeWebAuthnCredential(targetId);
-          const principalId = `passkey:${targetId}`;
-          this.opts.db.revokeAuthSessionsByPrincipal(principalId);
-          this.opts.vault.revokeV2Principal(principalId);
-        } else if (kind === 'token') {
-          revoked = this.opts.db.revokeDeviceToken(targetId);
-          this.opts.vault.revokeV2Principal(`token:${targetId}`);
-        } else if (kind === 'session') {
-          revoked = this.opts.db.revokeAuthSession(targetId);
-        } else if (kind === 'invite') {
-          revoked = this.opts.db.revokeAuthInvite(targetId);
-        } else if (kind === 'mtls') {
-          revoked = this.opts.vault.revokeClient(targetId);
-        } else {
-          sendJson(res, 400, { error: `Unknown device kind: ${kind}` });
-          return;
-        }
-        if (!revoked) {
-          sendJson(res, 404, { error: 'Device or credential not found' });
-          return;
-        }
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, `auth_revoke_${kind}`, targetId.slice(0, 32));
-        sendJson(res, 200, { revoked: true, kind, id: targetId, vault: this.opts.vault.getStatus() });
-        return;
-      }
-
-      if (pathname === '/api/vault/passphrase' && method === 'POST') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (!this.requireScope(auth, 'admin:devices', res)) return;
-        const body = await readJsonBody(req, 8192);
-        const passphrase = String(body.passphrase ?? '');
-        if (!this.opts.vault.isUnlocked()) {
-          sendJson(res, 403, { error: 'Vault must be unlocked before setting or rotating the Vault Passphrase' });
-          return;
-        }
-        this.opts.vault.enrollV2Principal({
-          id: 'recovery:primary',
-          kind: 'passphrase',
-          label: 'Vault Passphrase',
-          secretMaterial: passphrase
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_passphrase_set', 'recovery:primary');
-        sendJson(res, 200, { vault: this.opts.vault.getStatus() });
-        return;
-      }
-
-      # MCP Streamable HTTP endpoint (enforces mcp:read / mcp:write least-privilege scopes)
-      if (pathname === '/mcp' && method === 'POST') {
-        const body = (await readJsonBody(req)) as unknown as JsonRpcRequest;
-        const toolName = body.method === 'tools/call' ? String((body.params as Record<string, unknown> | undefined)?.name ?? '') : '';
-        const isReadOnlyMcp =
-          body.method === 'initialize' ||
-          body.method === 'ping' ||
-          body.method === 'notifications/initialized' ||
-          body.method === 'tools/list' ||
-          (body.method === 'tools/call' && MCP_READ_ONLY_TOOLS.has(toolName));
-        if (!this.requireScope(auth, isReadOnlyMcp ? 'mcp:read' : 'mcp:write', res)) return;
-        const response = await this.mcp.handle(body, auth);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'mcp', body.method);
-        if (response === null) {
-          res.writeHead(202);
-          res.end();
-          return;
-        }
-        sendJson(res, 200, response);
-        return;
-      }
-
-      if (pathname === '/api/push') {
-        const { push } = this.opts;
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (!push) return sendJson(res, 503, { error: 'Push is unavailable on this server.' });
-        if (method === 'PUT') {
-          const body = await readJsonBody(req, 8192);
-          push.subscribe(auth.fingerprint, body.subscription);
-        } else if (method === 'DELETE') {
-          push.unsubscribe(auth.fingerprint);
-        } else if (method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' });
-        return sendJson(res, 200, push.info(auth.fingerprint));
-      }
-
-      # Model catalog & provider discovery routes
-      if (pathname === '/api/providers' && method === 'GET') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        const vaultStatus = this.opts.vault.getStatus();
-        sendJson(res, 200, {
-          providers: inspectProviders({
-            apiKeyConfigured: vaultStatus.geminiConfigured,
-            codexConfigured: vaultStatus.codexConfigured,
-            providerKeyNames: vaultStatus.providerKeyNames
-          })
-        });
-        return;
-      }
-
-      if (pathname === '/api/models' && method === 'GET') {
-        res.setHeader('Cache-Control', 'private, no-store');
-        sendJson(res, 200, await this.catalog.read(this.opts.vault, this.opts.queue, auth.fingerprint,
-          auth.unlockKey, url.searchParams.get('refresh') === '1'));
-        return;
-      }
-
-      if (pathname === '/api/vault/unlock' && method === 'POST') {
-        const body = await readJsonBody(req, 8192);
-        const passphrase = typeof body.passphrase === 'string' && body.passphrase ? body.passphrase : undefined;
-        const prfKey = typeof body.prfKey === 'string' && body.prfKey.trim() ? body.prfKey.trim() : undefined;
-        const bodyUnlockKey = typeof body.unlockKey === 'string' && body.unlockKey.trim() ? body.unlockKey.trim() : undefined;
-        if (!passphrase && !prfKey && !bodyUnlockKey && !auth.unlockKey) {
-          sendJson(res, 400, { error: 'X-Client-Unlock-Key header or passphrase required' });
-          return;
-        }
-        if (auth.principalType === 'device_token' && !this.requireScope(auth, 'vault:unlock', res)) return;
-        this.unlockVaultWithAuth(auth, { passphrase, prfKey, unlockKey: bodyUnlockKey });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_unlock', passphrase ? 'passphrase' : auth.principalType);
-        this.opts.queue.triggerWorker();
-        void this.opts.supervisor?.tick();
-        sendJson(res, 200, { vault: this.opts.vault.getStatus() });
-        return;
-      }
-
-      if (pathname === '/api/vault/lock' && method === 'POST') {
-        if (auth.principalType === 'device_token' && !this.requireScope(auth, 'vault:unlock', res)) return;
-        this.opts.vault.lock();
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_lock', 'locked');
-        sendJson(res, 200, { vault: this.opts.vault.getStatus() });
-        return;
-      }
-
-      # Real-time SSE stream
-      if (pathname === '/api/events' && method === 'GET') {
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          'Content-Encoding': 'none',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no'
-        });
-        res.flushHeaders?.();
-        this.sseClients.add(res);
-        const snapshot = {
-          projects: this.opts.db.listProjects(),
-          sessions: this.opts.db.listSessions(),
-          tasks: this.opts.queue.listTasks(100, undefined, 20),
-          hostActions: this.opts.db.listHostActions({ limit: 200 }),
-          jobWatches: this.opts.queue.listJobWatchSnapshots({ status: 'all', limit: 100 }),
-          vault: this.opts.vault.getStatus(),
-          concurrency: this.opts.queue.getConcurrencyConfig(),
-          interSession: this.opts.queue.getInterSessionConfig(),
-          federation: this.opts.queue.getFederationSummary(),
-          activeTaskId: this.opts.queue.getActiveTaskId(),
-          activeTaskIds: this.opts.queue.getActiveTaskIds()
-        };
-        res.write(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
-        const keepAlive = setInterval(() => {
-          if (!res.writableEnded) {
-            res.write(': ping\n\n');
-          }
-        }, 15_000);
-        keepAlive.unref();
-        req.on('close', () => {
-          clearInterval(keepAlive);
-          this.sseClients.delete(res);
-        });
-        return;
-      }
-
-      # Projects API
-      if (pathname === '/api/projects' && method === 'GET') {
-        sendJson(res, 200, { projects: this.opts.db.listProjects() });
-        return;
-      }
-
-      if (pathname === '/api/projects' && method === 'POST') {
-        const body = await readJsonBody(req);
-        const dirRel = String(body.directory ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-        if (body.createIfMissing) {
-          this.opts.workspace.makeDirectory(dirRel);
-        } else {
-          const entry = this.opts.workspace.statFile(dirRel);
-          if (entry.kind !== 'directory') {
-            sendJson(res, 400, { error: 'Project path must be a directory' });
-            return;
-          }
-        }
-        const project = this.opts.db.createProject({
-          name: String(body.name ?? ''),
-          directory: dirRel
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'project_create', `${project.id}:${project.directory}`);
-        this.opts.queue.notifySessionsChanged();
-        sendJson(res, 201, { project });
-        return;
-      }
-
-      if (pathname === '/api/projects/auto-sync' && method === 'POST') {
-        const body = await readJsonBody(req);
-        const result = autoSyncWorkspaceProjects(
-          { db: this.opts.db, workspace: this.opts.workspace, queue: this.opts.queue },
-          {
-            scanDir: typeof body.scanDir === 'string' ? body.scanDir : undefined,
-            maxDepth: typeof body.maxDepth === 'number' ? body.maxDepth : undefined,
-            includeNonGit: body.includeNonGit === true
-          }
-        );
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'project_auto_sync', `added=${result.added.length}`);
-        sendJson(res, 200, result);
-        return;
-      }
-
-      if (pathname === '/api/repos/add' && method === 'POST') {
-        const body = await readJsonBody(req);
-        const result = addWorkspaceRepo(
-          { db: this.opts.db, workspace: this.opts.workspace, queue: this.opts.queue },
-          {
-            url: String(body.url ?? ''),
-            targetDir: typeof body.targetDir === 'string' ? body.targetDir : undefined,
-            branch: typeof body.branch === 'string' ? body.branch : undefined,
-            depth: typeof body.depth === 'number' ? body.depth : undefined,
-            projectName: typeof body.projectName === 'string' ? body.projectName : undefined,
-            autoAddProject: typeof body.autoAddProject === 'boolean' ? body.autoAddProject : true,
-            pullIfExists: typeof body.pullIfExists === 'boolean' ? body.pullIfExists : true
-          }
-        );
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'repo_add', `${result.action}:${result.directory}`);
-        sendJson(res, 201, result);
-        return;
-      }
-
-      const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
-      if (projectMatch && method === 'DELETE') {
-        const projectId = decodeURIComponent(projectMatch[1]);
-        const deleted = this.opts.db.deleteProject(projectId);
-        if (!deleted) {
-          sendJson(res, 404, { error: 'Project not found' });
-          return;
-        }
-        this.opts.queue.notifySessionsChanged();
-        sendJson(res, 200, { deleted: projectId });
-        return;
-      }
-
-      # Sessions API
-      if (pathname === '/api/sessions' && method === 'GET') {
-        sendJson(res, 200, {
-          projects: this.opts.db.listProjects(),
-          sessions: this.opts.db.listSessions()
-        });
-        return;
-      }
-
-      if (pathname === '/api/sessions' && method === 'POST') {
-        const body = await readJsonBody(req);
-        const rawProjectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
-        const session = this.opts.db.createSession({
-          projectId: rawProjectId || null,
-          title: typeof body.title === 'string' ? body.title : undefined,
-          executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
-          hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
-          hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
-          peerId: typeof body.peerId === 'string' ? body.peerId : undefined
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'session_create', `${session.id}:${rawProjectId || 'general'}`);
-        this.opts.queue.notifySessionsChanged();
-        sendJson(res, 201, { session });
-        return;
-      }
-
-      const sessionBranchMatch = /^\/api\/sessions\/([^/]+)\/branch$/.exec(pathname);
-      if (sessionBranchMatch && method === 'POST') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const parentSessionId = decodeURIComponent(sessionBranchMatch[1]);
-        const body = await readJsonBody(req, 15 * 1024 * 1024);
-        const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-        const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
-        const effectivePrompt = rawPrompt || (hasAttachments ? 'Please inspect the attached files.' : '');
-        const willEnqueue = Boolean(effectivePrompt);
-
-        if (willEnqueue && typeof body.model === 'string') {
-          this.catalog.validate(body.model.trim(), body.effort);
-        }
-        const locked = willEnqueue && !this.opts.vault.isUnlocked();
-        if (locked) {
-          if (!auth.unlockKey) {
-            sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required to decrypt API key' });
-            return;
-          }
-          if (auth.principalType === 'device_token' && !this.requireScope(auth, 'vault:unlock', res)) return;
-          this.unlockVaultWithAuth(auth);
-        }
-
-        let createdSessionId: string | null = null;
-        let batch: ReturnType<typeof saveAttachments> | undefined;
-        try {
-          const title =
-            typeof body.title === 'string' && body.title.trim()
-              ? body.title.trim()
-              : (effectivePrompt ? effectivePrompt.replace(/\s+/g, ' ').slice(0, 40) : undefined);
-          const branched = this.opts.db.branchSession({
-            parentSessionId,
-            fromTaskId: typeof body.fromTaskId === 'string' ? body.fromTaskId : undefined,
-            title
-          });
-          createdSessionId = branched.id;
-
-          let task = null;
-          if (willEnqueue) {
-            if (hasAttachments) {
-              batch = saveAttachments(this.opts.workspace, branched.projectDirectory, body.attachments);
-            }
-            task = this.opts.queue.enqueue({
-              prompt: effectivePrompt,
-              clientCn: auth.clientCn,
-              sessionId: branched.id,
-              notifyFingerprint: auth.fingerprint,
-              liveSearch: body.liveSearch === true,
-              attachments: batch?.attachments,
-              model: typeof body.model === 'string' ? body.model : undefined,
-              effort: typeof body.effort === 'string' ? body.effort : undefined,
-              thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined
-            });
-          } else {
-            this.opts.queue.notifySessionsChanged();
-          }
-
-          const latestSession = this.opts.db.getSession(branched.id) ?? branched;
-          this.opts.db.logAudit(
-            auth.fingerprint,
-            auth.clientCn,
-            'session_branch',
-            `${parentSessionId}->${branched.id}${task ? `:${task.id}` : ''}`
-          );
-          sendJson(res, 201, { session: latestSession, task });
-        } catch (err) {
-          if (createdSessionId) this.opts.db.deleteSession(createdSessionId);
-          if (locked) this.opts.vault.lock();
-          batch?.discard();
-          throw err;
-        }
-        return;
-      }
-
-      const sessionBranchesMatch = /^\/api\/sessions\/([^/]+)\/branches$/.exec(pathname);
-      if (sessionBranchesMatch && method === 'GET') {
-        const parentSessionId = decodeURIComponent(sessionBranchesMatch[1]);
-        const parent = this.opts.db.getSession(parentSessionId);
-        if (!parent) {
-          sendJson(res, 404, { error: 'Session not found' });
-          return;
-        }
-        sendJson(res, 200, {
-          parentSessionId,
-          branches: this.opts.db.listChildBranches(parentSessionId)
-        });
-        return;
-      }
-
-      const sessionInjectMatch = /^\/api\/sessions\/([^/]+)\/inject$/.exec(pathname);
-      if (sessionInjectMatch && method === 'POST') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const targetSessionId = decodeURIComponent(sessionInjectMatch[1]);
-        const body = await readJsonBody(req, 32_768);
-        const rawMode = typeof body.mode === 'string' ? body.mode.trim() : '';
-        const mode = rawMode === 'steer_only' || rawMode === 'enqueue' ? rawMode : 'auto';
-        const sourceSessionId =
-          typeof body.sourceSessionId === 'string' && body.sourceSessionId.trim()
-            ? body.sourceSessionId.trim()
-            : (auth.sourceSessionId ?? null);
-        if (mode !== 'steer_only' && !this.opts.vault.isUnlocked() && auth.unlockKey) {
-          if (auth.principalType !== 'device_token' || auth.scopes.includes('vault:unlock')) {
-            this.unlockVaultWithAuth(auth);
-          }
-        }
-        const result = this.opts.queue.injectSessionMessage({
-          sourceSessionId,
-          sourceTaskId: typeof body.sourceTaskId === 'string' ? body.sourceTaskId : null,
-          sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : auth.clientCn,
-          targetSessionId,
-          message: String(body.message ?? ''),
-          mode,
-          clientCn: auth.clientCn
-        });
-        this.opts.db.logAudit(
-          auth.fingerprint,
-          auth.clientCn,
-          'session_inject',
-          `${sourceSessionId ?? 'direct'}->${targetSessionId}:${result.delivered ? (result.deliveryMode ?? 'ok') : (result.blockedBy ?? 'failed')}`
-        );
-        const status = result.delivered
-          ? 201
-          : result.blockedBy === 'target_not_found'
-            ? 404
-            : result.blockedBy === 'rate_limit_source' || result.blockedBy === 'rate_limit_global' || result.blockedBy === 'ping_pong_cooldown'
-              ? 429
-              : result.blockedBy === 'disabled' || result.blockedBy === 'vault_locked'
-                ? 403
-                : result.blockedBy === 'target_idle' || result.blockedBy === 'target_backlog_full' || result.blockedBy === 'hop_limit'
-                  ? 409
-                  : 400;
-        sendJson(res, status, result);
-        return;
-      }
-
-      const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
-      if (sessionMatch) {
-        const sessionId = decodeURIComponent(sessionMatch[1]);
-        if (method === 'PATCH') {
-          const body = await readJsonBody(req);
-          const updated = this.opts.db.renameSession(sessionId, String(body.title ?? ''));
-          if (!updated) {
-            sendJson(res, 404, { error: 'Session not found' });
-            return;
-          }
-          this.opts.queue.notifySessionsChanged();
-          sendJson(res, 200, { session: updated });
-          return;
-        }
-        if (method === 'DELETE') {
-          const deleted = this.opts.db.deleteSession(sessionId);
-          if (!deleted) {
-            sendJson(res, 404, { error: 'Session not found' });
-            return;
-          }
-          this.opts.queue.notifySessionsChanged();
-          sendJson(res, 200, { deleted: sessionId });
-          return;
-        }
-      }
-
-      # Federation Nodes API
-      if (pathname === '/api/federation' && method === 'GET') {
-        sendJson(res, 200, {
-          federation: this.opts.queue.getFederationSummary()
-        });
-        return;
-      }
-
-      if (pathname === '/api/federation/peers/heartbeat' && method === 'POST') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const body = await readJsonBody(req);
-        const peer = this.opts.db.upsertFederationPeer({
-          peerId: String(body.peerId ?? ''),
-          hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
-          hostOs: typeof body.hostOs === 'string' ? body.hostOs : undefined,
-          status:
-            body.status === 'idle' || body.status === 'offline' || body.status === 'online'
-              ? body.status
-              : 'online',
-          arch: typeof body.arch === 'string' ? body.arch : null,
-          agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'federation_peer_heartbeat', `${peer.peerId}:${peer.hostOs}:${peer.status}`);
-        this.opts.queue.notifyFederationChanged();
-        sendJson(res, 200, {
-          peer,
-          federation: this.opts.queue.getFederationSummary()
-        });
-        return;
-      }
-
-      const fedPeerMatch = /^\/api\/federation\/peers\/([^/]+)$/.exec(pathname);
-      if (fedPeerMatch && method === 'DELETE') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const peerId = decodeURIComponent(fedPeerMatch[1]);
-        const deleted = this.opts.db.deleteFederationPeer(peerId);
-        if (!deleted) {
-          sendJson(res, 404, { error: 'Federation peer not found' });
-          return;
-        }
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'federation_peer_delete', peerId);
-        this.opts.queue.notifyFederationChanged();
-        sendJson(res, 200, {
-          deleted: peerId,
-          federation: this.opts.queue.getFederationSummary()
-        });
-        return;
-      }
-
-      # Queue API
-      if (pathname === '/api/queue' && method === 'GET') {
-        const limit = Number(url.searchParams.get('limit') ?? '100');
-        const sessionId = url.searchParams.get('sessionId') ?? undefined;
-        const recentCompletedRaw = Number(url.searchParams.get('includeRecentCompleted') ?? '0');
-        const includeRecentCompleted =
-          Number.isFinite(recentCompletedRaw) && recentCompletedRaw > 0.0 ? recentCompletedRaw : 0.0;
-        sendJson(res, 200, {
-          tasks: this.opts.queue.listTasks(Number.isFinite(limit) ? limit : 100.0, sessionId, includeRecentCompleted),
-          activeTaskId: this.opts.queue.getActiveTaskId(),
-          activeTaskIds: this.opts.queue.getActiveTaskIds(),
-          concurrency: this.opts.queue.getConcurrencyConfig(),
-          federation: this.opts.queue.getFederationSummary(),
-          vault: this.opts.vault.getStatus()
-        });
-        return;
-      }
-
-      if (pathname === '/api/queue' && method === 'POST') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const body = await readJsonBody(req, 15 * 1024 * 1024);
-        const headerIdemp = req.headers['x-idempotency-key'];
-        const clientRequestId =
-          typeof body.clientRequestId === 'string' && body.clientRequestId.trim()
-            ? body.clientRequestId.trim()
-            : typeof headerIdemp === 'string' && headerIdemp.trim()
-              ? headerIdemp.trim()
-              : undefined;
-        if (clientRequestId) {
-          const existing = this.opts.db.getTaskByClientRequestId(clientRequestId);
-          if (existing) {
-            if (!this.opts.vault.isUnlocked() && auth.unlockKey) {
-              try {
-                this.unlockVaultWithAuth(auth);
-              } catch {
-                # Ignore unlock error on idempotent readback
-              }
-            }
-            this.opts.queue.triggerWorker();
-            sendJson(res, 200, { task: existing, deduplicated: true });
-            return;
-          }
-        }
-        if (typeof body.model === 'string') this.catalog.validate(body.model.trim(), body.effort);
-        const locked = !this.opts.vault.isUnlocked();
-        if (locked) {
-          if (!auth.unlockKey) {
-            sendJson(res, 403, { error: 'Vault locked: unlock key or passphrase required to decrypt API key' });
-            return;
-          }
-          this.unlockVaultWithAuth(auth);
-        }
-        let batch: ReturnType<typeof saveAttachments> | undefined;
-        let task;
-        try {
-          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() || undefined : undefined;
-          if (body.attachments !== undefined) {
-            const session = sessionId && this.opts.db.getSession(sessionId);
-            if (!session) throw new Error('Attachments require a session.');
-            batch = saveAttachments(this.opts.workspace, session.projectDirectory, body.attachments);
-          }
-          task = this.opts.queue.enqueue({
-            prompt: String(body.prompt ?? ''),
-            clientCn: auth.clientCn,
-            sessionId,
-            notifyFingerprint: auth.fingerprint,
-            liveSearch: body.liveSearch === true,
-            attachments: batch?.attachments,
-            model: typeof body.model === 'string' ? body.model : undefined,
-            effort: typeof body.effort === 'string' ? body.effort : undefined,
-            thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined,
-            clientRequestId,
-            executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
-            hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
-            hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
-            peerId: typeof body.peerId === 'string' ? body.peerId : undefined
-          });
-        } catch (error) {
-          if (locked) this.opts.vault.lock();
-          batch?.discard();
-          throw error;
-        }
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_enqueue', task.id);
-        sendJson(res, 201, { task });
-        return;
-      }
-
-      if (
-        (pathname === '/api/queue/reorder' && method === 'PATCH') ||
-        (pathname === '/api/tasks/reorder' && method === 'POST')
-      ) {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const body = await readJsonBody(req);
-        const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds.map(String) : [];
-        const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
-        const tasks = this.opts.queue.reorder(orderedIds, sessionId);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_reorder', orderedIds.join(','));
-        sendJson(res, 200, { tasks });
-        return;
-      }
-
-      const taskMatch = /^\/api\/queue\/([^/]+)$/.exec(pathname);
-      if (taskMatch) {
-        const taskId = decodeURIComponent(taskMatch[1]);
-        if (method === 'GET') {
-          const detail = this.opts.queue.getTaskDetail(taskId);
-          if (!detail) {
-            sendJson(res, 404, { error: 'Task not found' });
-            return;
-          }
-          sendJson(res, 200, { task: detail });
-          return;
-        }
-        if (method === 'DELETE') {
-          if (!this.requireScope(auth, 'queue:manage', res)) return;
-          if (url.searchParams.has('cancelOnly') && this.opts.db.getTask(taskId)?.status !== 'running') {
-            sendJson(res, 409, { error: 'Task is no longer running' });
-            return;
-          }
-          const result = this.opts.queue.deleteOrCancel(taskId);
-          this.opts.db.logAudit(auth.fingerprint, auth.clientCn, `queue_${result.action}`, taskId);
-          sendJson(res, 200, result);
-          return;
-        }
-      }
-
-      const taskHostMatch = /^\/api\/queue\/([^/]+)\/host$/.exec(pathname);
-      if (taskHostMatch && method === 'PATCH') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const taskId = decodeURIComponent(taskHostMatch[1]);
-        const body = await readJsonBody(req);
-        const task = this.opts.queue.setTaskExecutionHost(taskId, {
-          executionTarget: typeof body.executionTarget === 'string' ? body.executionTarget as 'local' | 'federated' : undefined,
-          hostName: typeof body.hostName === 'string' ? body.hostName : undefined,
-          hostOs: typeof body.hostOs === 'string' ? body.hostOs as 'windows' | 'macos' | 'linux' | 'cloud' : undefined,
-          peerId: typeof body.peerId === 'string' ? body.peerId : null
-        });
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_host_update', `${task.id}:${task.executionTarget}:${task.hostName}`);
-        sendJson(res, 200, { task, federation: this.opts.queue.getFederationSummary() });
-        return;
-      }
-
-      const steerMatch = /^\/api\/queue\/([^/]+)\/steer$/.exec(pathname);
-      if (steerMatch && method === 'POST') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const taskId = decodeURIComponent(steerMatch[1]);
-        const body = await readJsonBody(req);
-        const headerIdemp = req.headers['x-idempotency-key'];
-        const clientRequestId =
-          typeof body.clientRequestId === 'string' && body.clientRequestId.trim()
-            ? body.clientRequestId.trim()
-            : typeof headerIdemp === 'string' && headerIdemp.trim()
-              ? headerIdemp.trim()
-              : undefined;
-        const steering = this.opts.queue.steer(taskId, String(body.message ?? ''), clientRequestId);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_steer', taskId);
-        sendJson(res, 201, { steering });
-        return;
-      }
-
-      const retryNowMatch = /^\/api\/queue\/([^/]+)\/retry-now$/.exec(pathname);
-      if (retryNowMatch && method === 'POST') {
-        if (!this.requireScope(auth, 'queue:manage', res)) return;
-        const taskId = decodeURIComponent(retryNowMatch[1]);
-        if (!this.opts.vault.isUnlocked()) {
-          if (!auth.unlockKey) {
-            sendJson(res, 403, { error: 'Vault locked: unlock key required' });
-            return;
-          }
-          this.unlockVaultWithAuth(auth);
-        }
-        const task = this.opts.queue.retryNow(taskId);
-        this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'queue_retry_now', taskId);
-        sendJson(res, 200, { task });
-        return;
-      }
-
-      if (
-        await handleWorkspaceAndOpsRoutes(
-          { opts: this.opts, requireScope: (a, s, r) => this.requireScope(a, s, r) },
-          req,
-          res,
-          url,
-          pathname,
-          method,
-          auth
-        )
-      ) {
-        return;
-      }
-
-      # Static Mobile App Serving (behind mTLS!)
       if ((this.opts.staticDir || this.opts.fallbackStaticDir) && method === 'GET' && !pathname.startsWith('/api/')) {
-        const served = this.tryServeStatic(pathname, req, res);
-        if (served) return;
+        if (this.tryServeStatic(pathname, req, res)) return;
       }
-
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      const e = err as Error & { statusCode?: number; code?: string; total?: number };
-      if (e.statusCode === 416 && typeof e.total === 'number') {
-        res.writeHead(416, { 'Content-Range': `bytes */${e.total}` });
-        res.end();
-        return;
-      }
-      if (e.code === 'ENOENT') {
-        sendJson(res, 404, { error: 'File or path not found' });
-        return;
-      }
-      const status =
-        e.statusCode ??
-        (e.message.includes('Access denied') || e.message.includes('decryption failed') || e.message.includes('not authorized')
-          ? 403
-          : e.message.includes('not found')
-            ? 404
-            : 400);
-      sendJson(res, status, { error: e.message });
+      this.handleRouteError(res, err);
     }
   }
 
-  private tryServeStatic(pathname: string, req: http.IncomingMessage, res: http.ServerResponse): boolean {
-    return tryServeStaticWithFallback(
-      this.opts.staticDir,
-      this.opts.fallbackStaticDir,
-      pathname,
-      req,
-      res
+  private handleRouteError(res: http.ServerResponse, err: unknown): void {
+    const e = err as Error & { statusCode?: number; code?: string; total?: number };
+    if (e.statusCode === 416 && typeof e.total === 'number') {
+      res.writeHead(416, { 'Content-Range': `bytes */${e.total}` });
+      res.end();
+      return;
+    }
+    if (e.code === 'ENOENT') { sendJson(res, 404, { error: 'File or path not found' }); return; }
+    const status = e.statusCode ?? (
+      e.message.includes('Access denied') || e.message.includes('decryption failed') || e.message.includes('not authorized')
+        ? 403 : (e.message.includes('not found') ? 404 : 400)
     );
+    sendJson(res, status, { error: e.message });
+  }
+
+  private tryServeStatic(pathname: string, req: http.IncomingMessage, res: http.ServerResponse): boolean {
+    return tryServeStaticWithFallback(this.opts.staticDir, this.opts.fallbackStaticDir, pathname, req, res);
   }
 }

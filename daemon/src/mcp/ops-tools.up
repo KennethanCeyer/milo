@@ -1,0 +1,302 @@
+import type { QueueManager } from '../queue/manager.js';
+import type { WorkspaceManager } from '../files/workspace.js';
+import type { RuntimeKeyVault } from '../crypto/vault.js';
+import type { DaemonDatabase, ToolPolicyAction } from '../db/database.js';
+import type { BackgroundJobManager } from '../agent/jobs.js';
+import type { JobSupervisor } from '../agent/supervisor.js';
+import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
+import { inspectProviders } from '../agent/providers.js';
+import { normalizeUsageRange, rangeSinceIso } from '../agent/usage.js';
+import { formatPeerDisplayName, normalizeHostOs } from '../federation.js';
+import {
+  invokeFederationCall,
+  invokeFederationSession,
+  invokeFederationSessionStatus,
+  invokeFederationSessionStop
+} from '../federation-bridge.js';
+import type { McpAuthContext } from './handler.js';
+
+export interface McpOpsToolDeps {
+  queue: QueueManager;
+  workspace: WorkspaceManager;
+  vault: RuntimeKeyVault;
+  db?: DaemonDatabase;
+  jobs?: BackgroundJobManager;
+  supervisor?: JobSupervisor;
+  dataDir?: string;
+  startedAt: string;
+  unlockVaultForAuth: (auth: McpAuthContext) => void;
+}
+
+func parsePolicyAction(raw: unknown): ToolPolicyAction | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'allow' || clean === 'ask' || clean === 'deny') return clean;
+  return undefined;
+}
+
+async func handleFederationAndSteamTools(
+  deps: McpOpsToolDeps,
+  name: string,
+  args: Record<string, unknown>
+): Promise<{ handled: boolean; result?: unknown }> {
+  if (name === 'federation_status') return { handled: true, result: { federation: deps.queue.getFederationSummary() } };
+  if (name === 'federation_register_peer') {
+    if (!deps.db) throw new Error('Federation database is unavailable');
+    const peer = deps.db.upsertFederationPeer({
+      peerId: String(args.peerId ?? ''),
+      hostName: typeof args.hostName === 'string' ? args.hostName : undefined,
+      hostOs: typeof args.hostOs === 'string' ? args.hostOs : undefined,
+      status: args.status === 'idle' || args.status === 'offline' || args.status === 'online' ? args.status : 'online',
+      arch: typeof args.arch === 'string' ? args.arch : null,
+      agents: Array.isArray(args.agents) ? args.agents.map(String) : undefined
+    });
+    deps.queue.notifyFederationChanged();
+    return { handled: true, result: { peer, federation: deps.queue.getFederationSummary() } };
+  }
+  if (name === 'federation_call') {
+    const peer = String(args.peer ?? '').trim();
+    const action = String(args.action ?? '').trim();
+    const timeoutSec = typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25;
+    const result = await invokeFederationCall({ peer, action, timeoutSec, dataDir: deps.dataDir });
+    if (deps.db && result.ok === true && (action === 'ping' || action === 'capabilities')) {
+      const canonPeer = typeof result.peer === 'string' && result.peer.trim() ? result.peer.trim() : peer;
+      deps.db.upsertFederationPeer({
+        peerId: canonPeer, hostName: formatPeerDisplayName(canonPeer),
+        hostOs: typeof result.os === 'string' ? normalizeHostOs(result.os, 'federated', canonPeer) : undefined,
+        status: 'online', arch: typeof result.arch === 'string' ? result.arch : null,
+        agents: Array.isArray(result.availableAgents) ? result.availableAgents.map(String) : undefined
+      });
+      deps.queue.notifyFederationChanged();
+    }
+    return { handled: true, result };
+  }
+  if (name === 'federation_session') {
+    return {
+      handled: true,
+      result: await invokeFederationSession({
+        peer: String(args.peer ?? ''), project: String(args.project ?? ''), prompt: String(args.prompt ?? ''),
+        agent: typeof args.agent === 'string' ? args.agent : 'auto', mode: typeof args.mode === 'string' ? args.mode : 'auto',
+        timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 600,
+        wait: args.wait !== false, dataDir: deps.dataDir
+      })
+    };
+  }
+  if (name === 'federation_session_status') {
+    return {
+      handled: true,
+      result: await invokeFederationSessionStatus({
+        peer: String(args.peer ?? ''), sessionId: String(args.sessionId ?? ''),
+        timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+        dataDir: deps.dataDir
+      })
+    };
+  }
+  if (name === 'federation_session_stop') {
+    return {
+      handled: true,
+      result: await invokeFederationSessionStop({
+        peer: String(args.peer ?? ''), sessionId: String(args.sessionId ?? ''),
+        timeoutSec: typeof args.timeoutSec === 'number' && Number.isFinite(args.timeoutSec) ? args.timeoutSec : 25,
+        dataDir: deps.dataDir
+      })
+    };
+  }
+  if (name === 'steam_status') {
+    return {
+      handled: true,
+      result: await getSteamStatus({
+        appId: typeof args.appId === 'string' ? args.appId : undefined,
+        account: typeof args.account === 'string' ? args.account : undefined,
+        repo: typeof args.repo === 'string' ? args.repo : undefined,
+        querySteamworks: typeof args.querySteamworks === 'boolean' ? args.querySteamworks : undefined
+      })
+    };
+  }
+  if (name === 'steam_list_runs') {
+    return {
+      handled: true,
+      result: await listSteamDeployRuns({
+        repo: typeof args.repo === 'string' ? args.repo : undefined,
+        workflow: typeof args.workflow === 'string' ? args.workflow : undefined,
+        limit: typeof args.limit === 'number' ? args.limit : undefined
+      })
+    };
+  }
+  if (name === 'steam_trigger_deploy') {
+    return {
+      handled: true,
+      result: await triggerSteamDeploy({
+        repo: typeof args.repo === 'string' ? args.repo : undefined,
+        workflow: typeof args.workflow === 'string' ? args.workflow : undefined,
+        ref: typeof args.ref === 'string' ? args.ref : undefined,
+        deployToInternal: args.deployToInternal === true,
+        forceNativeRebuild: args.forceNativeRebuild === true
+      })
+    };
+  }
+  return { handled: false };
+}
+
+func handleObservabilityAndPolicyMcpTools(
+  deps: McpOpsToolDeps,
+  name: string,
+  args: Record<string, unknown>,
+  auth: McpAuthContext
+): { handled: boolean; result?: unknown } {
+  if (name === 'search_sessions') {
+    if (!deps.db) throw new Error('Database is unavailable');
+    const query = String(args.query ?? '').trim();
+    const results = deps.db.searchSessionsAndMessages({
+      query,
+      projectId: typeof args.projectId === 'string' ? args.projectId : null,
+      status: typeof args.status === 'string' ? args.status : null,
+      since: typeof args.since === 'string' ? args.since : null,
+      until: typeof args.until === 'string' ? args.until : null,
+      limit: typeof args.limit === 'number' ? args.limit : 30
+    });
+    return { handled: true, result: { query, total: results.length, results } };
+  }
+  if (name === 'get_observability') {
+    if (!deps.db) throw new Error('Database is unavailable');
+    const range = normalizeUsageRange(typeof args.range === 'string' ? args.range : '30d');
+    return {
+      handled: true,
+      result: deps.db.getObservabilitySummary({
+        range,
+        sinceIso: rangeSinceIso(range),
+        sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined,
+        projectId: typeof args.projectId === 'string' ? args.projectId : undefined
+      })
+    };
+  }
+  if (name === 'tool_policy_get') {
+    if (!deps.db) throw new Error('Database is unavailable');
+    const key = typeof args.projectKey === 'string' && args.projectKey.trim() ? args.projectKey.trim() : null;
+    if (key) return { handled: true, result: { policy: deps.db.getToolPolicy(key) } };
+    return { handled: true, result: { defaultPolicy: deps.db.getToolPolicy('__global__'), policies: deps.db.listToolPolicies() } };
+  }
+  if (name === 'tool_policy_set') {
+    if (!deps.db) throw new Error('Database is unavailable');
+    const policy = deps.db.upsertToolPolicy({
+      projectKey: String(args.projectKey ?? '__global__'),
+      readPolicy: parsePolicyAction(args.readPolicy),
+      writePolicy: parsePolicyAction(args.writePolicy),
+      shellPolicy: parsePolicyAction(args.shellPolicy),
+      pushPolicy: parsePolicyAction(args.pushPolicy),
+      requireDangerousShellApproval: typeof args.requireDangerousShellApproval === 'boolean' ? args.requireDangerousShellApproval : undefined
+    });
+    return { handled: true, result: { policy } };
+  }
+  if (name === 'tool_approval_list') {
+    if (!deps.db) throw new Error('Database is unavailable');
+    const approvals = deps.db.listToolApprovals({
+      status: typeof args.status === 'string' ? args.status : 'pending',
+      sessionId: typeof args.sessionId === 'string' ? args.sessionId : undefined
+    });
+    return { handled: true, result: { approvals } };
+  }
+  if (name === 'tool_approval_resolve') {
+    const approvalId = String(args.approvalId ?? '').trim();
+    const decision = String(args.decision ?? '').trim().toLowerCase();
+    if (decision !== 'approved' && decision !== 'denied') throw new Error("decision must be 'approved' or 'denied'");
+    const resolved = deps.queue.resolveToolApproval(approvalId, decision, auth.clientCn, typeof args.note === 'string' ? args.note : null);
+    if (!resolved) throw new Error('Tool approval request not found');
+    return { handled: true, result: { approval: resolved } };
+  }
+  return { handled: false };
+}
+
+export async func tryCallOpsMcpTool(
+  deps: McpOpsToolDeps,
+  name: string,
+  args: Record<string, unknown>,
+  auth: McpAuthContext
+): Promise<{ handled: boolean; result?: unknown }> {
+  const fedSteam = await handleFederationAndSteamTools(deps, name, args);
+  if (fedSteam.handled) return fedSteam;
+  const obsPol = handleObservabilityAndPolicyMcpTools(deps, name, args, auth);
+  if (obsPol.handled) return obsPol;
+
+  if (name === 'workspace_list_files') return { handled: true, result: { entries: deps.workspace.listDirectory(typeof args.path === 'string' ? args.path : '') } };
+  if (name === 'workspace_read_file') return { handled: true, result: deps.workspace.readTextFile(String(args.path ?? '')) };
+  if (name === 'workspace_write_file') return { handled: true, result: deps.workspace.writeTextFile(String(args.path ?? ''), String(args.content ?? '')) };
+  if (name === 'daemon_status') {
+    const vaultStatus = deps.vault.getStatus();
+    return {
+      handled: true,
+      result: {
+        status: 'ok', startedAt: deps.startedAt, vault: vaultStatus,
+        providers: inspectProviders({ apiKeyConfigured: vaultStatus.geminiConfigured, codexConfigured: vaultStatus.codexConfigured, providerKeyNames: vaultStatus.providerKeyNames }),
+        concurrency: deps.queue.getConcurrencyConfig(), federation: deps.queue.getFederationSummary(),
+        activeTaskId: deps.queue.getActiveTaskId(), activeTaskIds: deps.queue.getActiveTaskIds(),
+        queueCount: deps.queue.listTasks(200).filter((t) => t.status === 'queued' || t.status === 'running').length
+      }
+    };
+  }
+  if (name === 'agent_list_providers') {
+    const vaultStatus = deps.vault.getStatus();
+    return { handled: true, result: { providers: inspectProviders({ apiKeyConfigured: vaultStatus.geminiConfigured, codexConfigured: vaultStatus.codexConfigured, providerKeyNames: vaultStatus.providerKeyNames }) } };
+  }
+  if (name === 'host_actions_list') {
+    if (!deps.db) throw new Error('Host actions database is unavailable');
+    return {
+      handled: true,
+      result: {
+        actions: deps.db.listHostActions({
+          status: typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'pending',
+          project: typeof args.project === 'string' ? args.project : undefined,
+          category: typeof args.category === 'string' ? args.category : undefined,
+          limit: typeof args.limit === 'number' ? args.limit : 100
+        }),
+        pendingCount: deps.db.countPendingHostActions()
+      }
+    };
+  }
+  if (name === 'host_actions_record') {
+    if (!deps.db) throw new Error('Host actions database is unavailable');
+    const action = deps.db.upsertHostAction({
+      title: String(args.title ?? ''), reason: String(args.reason ?? ''), instructions: String(args.instructions ?? ''),
+      command: typeof args.command === 'string' ? args.command : null, project: typeof args.project === 'string' ? args.project : '',
+      category: typeof args.category === 'string' ? args.category : 'ops', priority: typeof args.priority === 'string' ? args.priority : 'normal',
+      dedupeKey: typeof args.dedupeKey === 'string' ? args.dedupeKey : null
+    });
+    deps.queue.notifyHostActionsChanged();
+    return { handled: true, result: { action, pendingCount: deps.db.countPendingHostActions() } };
+  }
+  if (name === 'host_actions_update') {
+    if (!deps.db) throw new Error('Host actions database is unavailable');
+    const id = String(args.id ?? '').trim();
+    if (!id) throw new Error('id is required');
+    const updated = deps.db.updateHostAction(id, { status: String(args.status ?? 'done'), resolutionNote: typeof args.resolutionNote === 'string' ? args.resolutionNote : undefined });
+    if (!updated) throw new Error('Host action not found');
+    deps.queue.notifyHostActionsChanged();
+    return { handled: true, result: { action: updated, pendingCount: deps.db.countPendingHostActions() } };
+  }
+  if (name === 'job_watches_list') {
+    if (!deps.db) throw new Error('Job watches database is unavailable');
+    const statusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'all';
+    const watches = deps.supervisor ? deps.supervisor.listEnrichedWatches({ status: statusRaw, limit: 100 }) : deps.queue.listJobWatchSnapshots({ status: statusRaw, limit: 100 });
+    return { handled: true, result: { watches, activeCount: deps.db.countActiveJobWatches() } };
+  }
+  if (name === 'job_watch_check_now') {
+    if (!deps.supervisor) throw new Error('Job supervisor is unavailable');
+    deps.unlockVaultForAuth(auth);
+    return { handled: true, result: deps.supervisor.triggerCheckNow(String(args.watchId ?? '').trim()) };
+  }
+  if (name === 'job_watch_update') {
+    if (!deps.db) throw new Error('Job watches database is unavailable');
+    const watchId = String(args.watchId ?? '').trim();
+    if (!watchId) throw new Error('watchId is required');
+    const existing = deps.db.getJobWatch(watchId);
+    if (!existing) throw new Error('Job watch not found');
+    if (args.stopJob === true && deps.jobs) await deps.jobs.stopJob(existing.jobId);
+    const updated = deps.db.updateJobWatch(watchId, {
+      status: typeof args.status === 'string' ? args.status : undefined,
+      checkIntervalSec: typeof args.checkIntervalSec === 'number' ? args.checkIntervalSec : undefined
+    });
+    deps.queue.notifyJobWatchesChanged();
+    return { handled: true, result: { watch: updated, activeCount: deps.db.countActiveJobWatches() } };
+  }
+  return { handled: false };
+}

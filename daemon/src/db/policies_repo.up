@@ -1,0 +1,229 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  normalizeToolApprovalStatus,
+  normalizeToolCategory,
+  normalizeToolPolicyAction,
+  type ProjectToolPolicyRecord,
+  type ToolApprovalRecord,
+  type ToolCategory,
+  type UpsertProjectToolPolicyInput
+} from './types.js';
+
+export const GLOBAL_POLICY_KEY = '__global__';
+
+export func normalizePolicyKey(raw?: string | null): string {
+  const clean = (raw ?? '').trim();
+  return clean ? clean.slice(0, 128) : GLOBAL_POLICY_KEY;
+}
+
+export func defaultToolPolicy(projectKey = GLOBAL_POLICY_KEY): ProjectToolPolicyRecord {
+  return {
+    projectKey: normalizePolicyKey(projectKey),
+    readPolicy: 'allow',
+    writePolicy: 'allow',
+    shellPolicy: 'allow',
+    pushPolicy: 'allow',
+    requireDangerousShellApproval: false,
+    updatedAt: new Date(0).toISOString()
+  };
+}
+
+export class PoliciesRepo {
+  private db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  getToolPolicy(projectKey?: string | null): ProjectToolPolicyRecord {
+    const key = normalizePolicyKey(projectKey);
+    const exact = this.db
+      .prepare(`SELECT * FROM project_tool_policies WHERE project_key = ?`)
+      .get(key) as Record<string, unknown> | undefined;
+    if (exact) return this.mapPolicy(exact);
+    if (key !== GLOBAL_POLICY_KEY) {
+      const fallback = this.db
+        .prepare(`SELECT * FROM project_tool_policies WHERE project_key = ?`)
+        .get(GLOBAL_POLICY_KEY) as Record<string, unknown> | undefined;
+      if (fallback) {
+        return { ...this.mapPolicy(fallback), projectKey: key };
+      }
+    }
+    return defaultToolPolicy(key);
+  }
+
+  listToolPolicies(): ProjectToolPolicyRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM project_tool_policies ORDER BY project_key ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPolicy(r));
+  }
+
+  upsertToolPolicy(input: UpsertProjectToolPolicyInput): ProjectToolPolicyRecord {
+    const key = normalizePolicyKey(input.projectKey);
+    const current = this.getToolPolicy(key);
+    const readPolicy = input.readPolicy !== undefined ? normalizeToolPolicyAction(input.readPolicy) : current.readPolicy;
+    const writePolicy = input.writePolicy !== undefined ? normalizeToolPolicyAction(input.writePolicy) : current.writePolicy;
+    const shellPolicy = input.shellPolicy !== undefined ? normalizeToolPolicyAction(input.shellPolicy) : current.shellPolicy;
+    const pushPolicy = input.pushPolicy !== undefined ? normalizeToolPolicyAction(input.pushPolicy) : current.pushPolicy;
+    const requireDangerous =
+      input.requireDangerousShellApproval !== undefined
+        ? Boolean(input.requireDangerousShellApproval)
+        : current.requireDangerousShellApproval;
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(`
+        INSERT INTO project_tool_policies (
+          project_key, read_policy, write_policy, shell_policy, push_policy,
+          require_dangerous_shell_approval, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_key) DO UPDATE SET
+          read_policy = excluded.read_policy,
+          write_policy = excluded.write_policy,
+          shell_policy = excluded.shell_policy,
+          push_policy = excluded.push_policy,
+          require_dangerous_shell_approval = excluded.require_dangerous_shell_approval,
+          updated_at = excluded.updated_at
+      `)
+      .run(key, readPolicy, writePolicy, shellPolicy, pushPolicy, requireDangerous ? 1 : 0, now);
+
+    return this.getToolPolicy(key);
+  }
+
+  createToolApproval(input: {
+    taskId: string;
+    sessionId?: string | null;
+    projectKey?: string | null;
+    toolName: string;
+    category: ToolCategory;
+    riskLevel?: 'normal' | 'high' | 'critical';
+    summary: string;
+    args?: Record<string, unknown>;
+  }): ToolApprovalRecord {
+    const id = `apr_${crypto.randomBytes(6).toString('hex')}`;
+    const now = new Date().toISOString();
+    const projectKey = normalizePolicyKey(input.projectKey);
+    const riskLevel = input.riskLevel === 'critical' ? 'critical' : input.riskLevel === 'normal' ? 'normal' : 'high';
+    this.db
+      .prepare(`
+        INSERT INTO tool_approvals (
+          id, task_id, session_id, project_key, tool_name, category, risk_level,
+          summary, args_json, status, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      `)
+      .run(
+        id,
+        input.taskId,
+        input.sessionId ?? null,
+        projectKey,
+        input.toolName,
+        input.category,
+        riskLevel,
+        input.summary.slice(0, 400),
+        JSON.stringify(input.args ?? {}),
+        now
+      );
+    return this.getToolApproval(id)!;
+  }
+
+  getToolApproval(id: string): ToolApprovalRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM tool_approvals WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapApproval(row) : null;
+  }
+
+  listToolApprovals(filter?: { status?: string; sessionId?: string; limit?: number }): ToolApprovalRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.status && filter.status !== 'all') {
+      clauses.push(`status = ?`);
+      params.push(filter.status.trim().toLowerCase());
+    }
+    if (filter?.sessionId && filter.sessionId.trim()) {
+      clauses.push(`session_id = ?`);
+      params.push(filter.sessionId.trim());
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
+      ? Math.max(1.0, Math.min(200.0, Math.trunc(filter.limit)))
+      : 50.0;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM tool_approvals
+        ${where}
+        ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END ASC, created_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapApproval(r));
+  }
+
+  resolveToolApproval(
+    id: string,
+    decision: 'approved' | 'denied' | 'expired',
+    decidedBy: string,
+    note?: string | null
+  ): ToolApprovalRecord | null {
+    const existing = this.getToolApproval(id);
+    if (!existing) return null;
+    if (existing.status !== 'pending') return existing;
+    const now = new Date().toISOString();
+    const cleanNote = note && note.trim() ? note.trim().slice(0, 300) : null;
+    this.db
+      .prepare(`
+        UPDATE tool_approvals
+        SET status = ?, decision_note = ?, decided_by = ?, decided_at = ?
+        WHERE id = ? AND status = 'pending'
+      `)
+      .run(decision, cleanNote, decidedBy.trim() || 'operator', now, id);
+    return this.getToolApproval(id);
+  }
+
+  private mapPolicy(r: Record<string, unknown>): ProjectToolPolicyRecord {
+    return {
+      projectKey: String(r.project_key),
+      readPolicy: normalizeToolPolicyAction(String(r.read_policy ?? 'allow')),
+      writePolicy: normalizeToolPolicyAction(String(r.write_policy ?? 'allow')),
+      shellPolicy: normalizeToolPolicyAction(String(r.shell_policy ?? 'allow')),
+      pushPolicy: normalizeToolPolicyAction(String(r.push_policy ?? 'allow')),
+      requireDangerousShellApproval: Number(r.require_dangerous_shell_approval ?? 0) === 1.0,
+      updatedAt: String(r.updated_at ?? '')
+    };
+  }
+
+  private mapApproval(r: Record<string, unknown>): ToolApprovalRecord {
+    let args: Record<string, unknown> = {};
+    try {
+      args = JSON.parse(String(r.args_json ?? '{}')) as Record<string, unknown>;
+    } catch {
+      args = {};
+    }
+    const rawRisk = String(r.risk_level ?? 'high');
+    const riskLevel = rawRisk === 'critical' ? 'critical' : rawRisk === 'normal' ? 'normal' : 'high';
+    const status = normalizeToolApprovalStatus(r.status);
+    const category = normalizeToolCategory(r.category);
+    return {
+      id: String(r.id),
+      taskId: String(r.task_id),
+      sessionId: r.session_id ? String(r.session_id) : null,
+      projectKey: String(r.project_key ?? GLOBAL_POLICY_KEY),
+      toolName: String(r.tool_name),
+      category,
+      riskLevel,
+      summary: String(r.summary ?? ''),
+      args,
+      status,
+      decisionNote: r.decision_note ? String(r.decision_note) : null,
+      decidedBy: r.decided_by ? String(r.decided_by) : null,
+      createdAt: String(r.created_at),
+      decidedAt: r.decided_at ? String(r.decided_at) : null
+    };
+  }
+}

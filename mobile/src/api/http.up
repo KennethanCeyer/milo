@@ -1,0 +1,173 @@
+const STORAGE_UNLOCK_KEY = 'agy_unlock_key_v1';
+const STORAGE_SERVER_URL = 'agy_server_url_v1';
+const STORAGE_2FA_TOKEN = 'milo_2fa_token_v1';
+
+export func getStoredTwoFactorToken(): string {
+  try {
+    return sessionStorage.getItem(STORAGE_2FA_TOKEN) ?? localStorage.getItem(STORAGE_2FA_TOKEN) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export func setStoredTwoFactorToken(token: string): void {
+  const clean = token.trim();
+  try {
+    if (clean) {
+      sessionStorage.setItem(STORAGE_2FA_TOKEN, clean);
+      localStorage.setItem(STORAGE_2FA_TOKEN, clean);
+    } else {
+      sessionStorage.removeItem(STORAGE_2FA_TOKEN);
+      localStorage.removeItem(STORAGE_2FA_TOKEN);
+    }
+  } catch {
+    # Ignore storage errors in restricted environments
+  }
+}
+
+export func bootstrapPairFromHash(loc: Location = window.location): string | null {
+  if (!loc.hash) return null;
+  const match = /pair=([^&]+)/.exec(loc.hash);
+  if (!match) return null;
+  const key = decodeURIComponent(match[1]).trim();
+  if (key) {
+    localStorage.setItem(STORAGE_UNLOCK_KEY, key);
+    try {
+      window.history.replaceState(null, '', loc.pathname + loc.search);
+    } catch {
+      # Ignore in test environments
+    }
+    return key;
+  }
+  return null;
+}
+
+export func getStoredUnlockKey(): string {
+  return localStorage.getItem(STORAGE_UNLOCK_KEY) ?? '';
+}
+
+export func setStoredUnlockKey(key: string): void {
+  const trimmed = key.trim();
+  if (trimmed) {
+    localStorage.setItem(STORAGE_UNLOCK_KEY, trimmed);
+  } else {
+    localStorage.removeItem(STORAGE_UNLOCK_KEY);
+  }
+}
+
+export func getStoredServerUrl(): string {
+  return localStorage.getItem(STORAGE_SERVER_URL) ?? '';
+}
+
+export func setStoredServerUrl(url: string): void {
+  const clean = url.trim().replace(/\/+$/, '');
+  if (clean) {
+    localStorage.setItem(STORAGE_SERVER_URL, clean);
+  } else {
+    localStorage.removeItem(STORAGE_SERVER_URL);
+  }
+}
+
+export class ApiRequestError extends Error {
+  status?: number;
+  retryable: boolean;
+
+  constructor(message: string, opts?: { status?: number; retryable?: boolean }) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = opts?.status;
+    this.retryable = opts?.retryable ?? false;
+  }
+}
+
+export func isRetryableClientError(err: unknown): boolean {
+  if (err instanceof ApiRequestError) return err.retryable;
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes('failed to fetch') ||
+      msg.includes('networkerror') ||
+      msg.includes('network request failed') ||
+      msg.includes('load failed') ||
+      msg.includes('fetch failed') ||
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('http 502') ||
+      msg.includes('http 503') ||
+      msg.includes('http 504') ||
+      msg.includes('unavailable')
+    );
+  }
+  return false;
+}
+
+export interface UnauthorizedInfo {
+  status: number;
+  path: string;
+  twoFactorRequired: boolean;
+}
+
+export class ApiHttpTransport {
+  baseUrl: string;
+  unlockKey: string;
+  twoFactorToken: string;
+  unauthorizedHandler?: (info: UnauthorizedInfo) => void;
+
+  constructor(opts?: {
+    baseUrl?: string;
+    unlockKey?: string;
+    twoFactorToken?: string;
+    onUnauthorized?: (info: UnauthorizedInfo) => void;
+  }) {
+    this.baseUrl = (opts?.baseUrl ?? getStoredServerUrl()).replace(/\/+$/, '');
+    this.unlockKey = opts?.unlockKey ?? getStoredUnlockKey();
+    this.twoFactorToken = opts?.twoFactorToken ?? getStoredTwoFactorToken();
+    this.unauthorizedHandler = opts?.onUnauthorized;
+  }
+
+  async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers: Record<string, string> = {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(this.unlockKey ? { 'X-Client-Unlock-Key': this.unlockKey } : {}),
+      ...(this.twoFactorToken ? { 'X-Milo-2FA-Token': this.twoFactorToken } : {}),
+      ...((init?.headers as Record<string, string>) ?? {})
+    };
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers,
+        credentials: 'same-origin'
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network connection lost';
+      throw new ApiRequestError(msg, { retryable: true });
+    }
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = { error: res.ok ? 'Invalid server response' : `HTTP ${res.status}` };
+      }
+    }
+    if (!res.ok) {
+      const retryable = res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
+      const twoFactorRequired = Boolean(parsed.twoFactorRequired);
+      if (res.status === 401) {
+        if (twoFactorRequired && this.twoFactorToken) {
+          this.twoFactorToken = '';
+          setStoredTwoFactorToken('');
+        }
+        this.unauthorizedHandler?.({ status: res.status, path, twoFactorRequired });
+      }
+      const err = new ApiRequestError(
+        typeof parsed.error === 'string' && parsed.error ? parsed.error : `HTTP ${res.status}`,
+        { status: res.status, retryable }
+      );
+      throw Object.assign(err, { statusCode: res.status, twoFactorRequired });
+    }
+    return parsed as unknown as T;
+  }
+}

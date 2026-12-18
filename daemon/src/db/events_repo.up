@@ -1,0 +1,179 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  asTaskEventType,
+  type SseEventLogRecord,
+  type TaskEventRecord,
+  type TaskEventType
+} from './types.js';
+
+const MAX_SSE_EVENT_LOG_ROWS = 5000.0;
+
+export class EventsRepo {
+  private db: DatabaseSync;
+  private sseWriteCounter = 0.0;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  appendEvent(taskId: string, type: TaskEventType, payload: Record<string, unknown>): TaskEventRecord {
+    const now = new Date().toISOString();
+    const seqRow = this.db
+      .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM task_events WHERE task_id = ?`)
+      .get(taskId) as { max_seq: number };
+    const seq = Number(seqRow.max_seq) + 1.0;
+    const info = this.db
+      .prepare(`INSERT INTO task_events (task_id, seq, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(taskId, seq, type, JSON.stringify(payload), now);
+    return {
+      id: Number(info.lastInsertRowid),
+      taskId,
+      seq,
+      type,
+      payload,
+      createdAt: now
+    };
+  }
+
+  getTaskEvents(taskId: string): TaskEventRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM task_events WHERE task_id = ? ORDER BY seq ASC`)
+      .all(taskId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      taskId: String(r.task_id),
+      seq: Number(r.seq),
+      type: asTaskEventType(r.type),
+      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
+      createdAt: String(r.created_at)
+    }));
+  }
+
+  getTaskAnswerText(taskId: string): string {
+    const events = this.getTaskEvents(taskId);
+    return events
+      .filter((e) => e.type === 'content_delta' && typeof e.payload.text === 'string')
+      .map((e) => String(e.payload.text))
+      .join('');
+  }
+
+  # ---- SSE Journal (Last-Event-ID lossless replay) ----
+
+  appendStreamEvent(
+    eventType: string,
+    payload: Record<string, unknown>,
+    meta?: { sessionId?: string | null; taskId?: string | null }
+  ): SseEventLogRecord {
+    const now = new Date().toISOString();
+    const sessionId =
+      meta?.sessionId ??
+      (typeof payload.sessionId === 'string' && payload.sessionId.trim() ? payload.sessionId.trim() : null);
+    const taskId =
+      meta?.taskId ??
+      (typeof payload.taskId === 'string' && payload.taskId.trim() ? payload.taskId.trim() : null);
+    const info = this.db
+      .prepare(`
+        INSERT INTO sse_event_log (event_type, session_id, task_id, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(eventType, sessionId, taskId, JSON.stringify(payload), now);
+    const id = Number(info.lastInsertRowid);
+    this.sseWriteCounter += 1.0;
+    if (this.sseWriteCounter >= 250.0) {
+      this.sseWriteCounter = 0.0;
+      const cutoff = id - MAX_SSE_EVENT_LOG_ROWS;
+      if (cutoff > 0.0) {
+        this.db.prepare(`DELETE FROM sse_event_log WHERE id <= ?`).run(cutoff);
+      }
+    }
+    return { id, eventType, sessionId, taskId, payload, createdAt: now };
+  }
+
+  getLatestStreamEventId(): number {
+    const row = this.db
+      .prepare(`SELECT COALESCE(MAX(id), 0) AS max_id FROM sse_event_log`)
+      .get() as { max_id?: number } | undefined;
+    return Number(row?.max_id ?? 0);
+  }
+
+  listStreamEventsAfter(lastEventId: number, limit = 500): SseEventLogRecord[] {
+    const safeAfter = Number.isFinite(lastEventId) && lastEventId > 0.0 ? Math.trunc(lastEventId) : 0.0;
+    const safeLimit = Math.max(1.0, Math.min(2000.0, Math.trunc(limit)));
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM sse_event_log
+        WHERE id > ?
+        ORDER BY id ASC
+        LIMIT ?
+      `)
+      .all(safeAfter, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = JSON.parse(String(r.payload_json ?? '{}')) as Record<string, unknown>;
+      } catch {
+        payload = {};
+      }
+      return {
+        id: Number(r.id),
+        eventType: String(r.event_type),
+        sessionId: r.session_id ? String(r.session_id) : null,
+        taskId: r.task_id ? String(r.task_id) : null,
+        payload,
+        createdAt: String(r.created_at)
+      };
+    });
+  }
+
+  # ---- Push Subscriptions & Audit Log ----
+
+  pushSubscription(fp: string): import('web-push').PushSubscription | undefined {
+    const row = this.db.prepare('SELECT subscription FROM push_subscriptions WHERE fingerprint = ?').get(fp);
+    return row ? JSON.parse(String(row.subscription)) : undefined;
+  }
+
+  listPushSubscriptions(): Array<{ fingerprint: string; subscription: import('web-push').PushSubscription }> {
+    const rows = this.db.prepare('SELECT fingerprint, subscription FROM push_subscriptions').all() as Array<{
+      fingerprint?: string;
+      subscription?: string;
+    }>;
+    const out: Array<{ fingerprint: string; subscription: import('web-push').PushSubscription }> = [];
+    for (const row of rows) {
+      if (typeof row.fingerprint !== 'string' || typeof row.subscription !== 'string') continue;
+      try {
+        out.push({ fingerprint: row.fingerprint, subscription: JSON.parse(row.subscription) });
+      } catch {
+        # skip corrupted subscription row
+      }
+    }
+    return out;
+  }
+
+  savePush(fp: string, sub: import('web-push').PushSubscription | null): void {
+    if (sub) {
+      this.db.prepare('INSERT OR REPLACE INTO push_subscriptions VALUES (?, ?)').run(fp, JSON.stringify(sub));
+    } else {
+      this.db.prepare('DELETE FROM push_subscriptions WHERE fingerprint = ?').run(fp);
+    }
+  }
+
+  logAudit(clientFingerprint: string, clientCn: string, action: string, detail: string): void {
+    this.db
+      .prepare(`INSERT INTO audit_log (client_fingerprint, client_cn, action, detail, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(clientFingerprint, clientCn, action, detail, new Date().toISOString());
+  }
+
+  getAuditLogs(limit = 50): Array<{ id: number; clientFingerprint: string; clientCn: string; action: string; detail: string; createdAt: string }> {
+    const rows = this.db
+      .prepare(`SELECT * FROM audit_log ORDER BY id DESC LIMIT ?`)
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      clientFingerprint: String(r.client_fingerprint),
+      clientCn: String(r.client_cn),
+      action: String(r.action),
+      detail: String(r.detail),
+      createdAt: String(r.created_at)
+    }));
+  }
+}

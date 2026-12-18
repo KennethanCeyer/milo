@@ -193,6 +193,18 @@ class MiloApiGroup {
     @apiResponse(status = 200, description = "Token usage totals, shares, and breakdown by model, project, and session")
     func usage(c: Context) -> nil { forwardToMiloDaemon(c) }
 
+    ## Full agent execution observability dashboard (tokens, cost, tool latencies, success rates, daily rollups).
+    @get("/observability")
+    @apiSummary("Agent execution observability timeline and tool latency metrics")
+    @apiParam(name = "range", in = "query", type = "string", required = false, example = "30d")
+    func observability(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Unified FTS5 full-text search across sessions and messages.
+    @get("/search")
+    @apiSummary("Full-text FTS5 search across sessions and messages")
+    @apiParam(name = "q", in = "query", type = "string", required = true, example = "deploy")
+    func search(c: Context) -> nil { forwardToMiloDaemon(c) }
+
     ## Web Push subscription inspection endpoint.
     @get("/push")
     @apiSummary("Inspect Web Push subscription state")
@@ -390,6 +402,16 @@ class MiloSettingsRoutes {
     @patch("/inter-session")
     @apiSummary("Update cross-session agent messaging policy")
     func updateInterSession(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Inspects crash recovery policy for orphaned running tasks.
+    @get("/recovery")
+    @apiSummary("Inspect crash recovery orphan task policy")
+    func getRecovery(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Updates crash recovery policy (auto_resume or mark_failed).
+    @patch("/recovery")
+    @apiSummary("Update crash recovery orphan task policy")
+    func updateRecovery(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/sessions` route group for conversation sessions.
@@ -419,6 +441,16 @@ class MiloSessionRoutes {
     @post("/:id/inject")
     @apiSummary("Inject a guarded cross-session message into a session")
     func inject(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Collects live Git changed files and unified diffs for a session workspace directory.
+    @get("/:id/diff")
+    @apiSummary("Inspect live Git changed files and unified diff for a session")
+    func diff(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Approves or comments on a live diff, steering the active task or queueing a follow-up.
+    @post("/:id/diff/comment")
+    @apiSummary("Approve or comment on a live diff to steer the session")
+    func diffComment(c: Context) -> nil { forwardToMiloDaemon(c) }
 
     ## Renames an existing session.
     @patch("/:id")
@@ -474,6 +506,49 @@ class MiloQueueRoutes {
     @patch("/:id/host")
     @apiSummary("Update execution host metadata for a task")
     func updateHost(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Lists saved step snapshots for step-based replay or branching.
+    @get("/:id/steps")
+    @apiSummary("List saved step snapshots for a task")
+    func steps(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Replays a task with structured failure diagnostic context.
+    @post("/:id/replay")
+    @apiSummary("Replay a task with diagnostic context")
+    func replay(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/policies` route group for project tool execution permission policies.
+@routeGroup("/policies", parent = MiloApiGroup, tag = "security")
+class MiloPolicyRoutes {
+    ## Lists configured project tool permission policies.
+    @get("/")
+    @apiSummary("List project tool permission policies")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Upserts a project tool permission policy (PUT).
+    @put("/:projectKey")
+    @apiSummary("Update project tool permission policy")
+    func putPolicy(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Upserts a project tool permission policy (PATCH).
+    @patch("/:projectKey")
+    @apiSummary("Patch project tool permission policy")
+    func patchPolicy(c: Context) -> nil { forwardToMiloDaemon(c) }
+}
+
+## Nested `/api/approvals` route group for dangerous tool execution approval requests.
+@routeGroup("/approvals", parent = MiloApiGroup, tag = "security")
+class MiloApprovalRoutes {
+    ## Lists pending or resolved tool approval requests.
+    @get("/")
+    @apiSummary("List tool approval requests")
+    func list(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Approves or denies a pending dangerous tool approval request.
+    @post("/:id/resolve")
+    @apiSummary("Resolve a pending tool approval request")
+    func resolve(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/federation` route group for connected federation nodes and heartbeats.

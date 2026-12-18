@@ -1,0 +1,100 @@
+import type http from 'node:http';
+import type { DaemonDatabase } from './db/database.js';
+import type { RuntimeKeyVault } from './crypto/vault.js';
+import type { DaemonStreamEvent, QueueManager } from './queue/manager.js';
+
+export interface SseHubDeps {
+  db: DaemonDatabase;
+  vault: RuntimeKeyVault;
+  queue: QueueManager;
+}
+
+export class SseHub {
+  private clients = new Set<http.ServerResponse>();
+  private deps: SseHubDeps;
+
+  constructor(deps: SseHubDeps) {
+    this.deps = deps;
+  }
+
+  broadcast = (ev: DaemonStreamEvent): void => {
+    const idPrefix = typeof ev.eventId === 'number' && ev.eventId > 0.0 ? `id: ${ev.eventId}\n` : '';
+    const frame = `${idPrefix}event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`;
+    for (const res of this.clients) {
+      if (!res.writableEnded) {
+        res.write(frame);
+      }
+    }
+  };
+
+  handleConnect(req: http.IncomingMessage, res: http.ServerResponse, url: URL): void {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Content-Encoding': 'none',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+    res.flushHeaders?.();
+    this.clients.add(res);
+
+    const headerLastId = req.headers['last-event-id'];
+    const queryLastId = url.searchParams.get('lastEventId');
+    const rawLastId = typeof headerLastId === 'string' && headerLastId.trim()
+      ? headerLastId.trim()
+      : (queryLastId ? queryLastId.trim() : '');
+    const parsedLastId = rawLastId ? Number(rawLastId) : 0.0;
+    const lastEventId = Number.isFinite(parsedLastId) && parsedLastId > 0.0 ? Number(Math.trunc(parsedLastId)) : 0.0;
+
+    let highestSentId = lastEventId;
+    if (lastEventId > 0.0) {
+      const missed = this.deps.db.listStreamEventsAfter(lastEventId, 500);
+      for (const ev of missed) {
+        if (!res.writableEnded) {
+          res.write(`id: ${ev.id}\nevent: ${ev.eventType}\ndata: ${JSON.stringify(ev.payload)}\n\n`);
+          if (ev.id > highestSentId) highestSentId = ev.id;
+        }
+      }
+    }
+
+    const latestId = Math.max(highestSentId, this.deps.db.getLatestStreamEventId());
+    const snapshot = {
+      lastEventId: latestId,
+      projects: this.deps.db.listProjects(),
+      sessions: this.deps.db.listSessions(),
+      tasks: this.deps.queue.listTasks(100, undefined, 20),
+      hostActions: this.deps.db.listHostActions({ limit: 200 }),
+      jobWatches: this.deps.queue.listJobWatchSnapshots({ status: 'all', limit: 100 }),
+      pendingApprovals: this.deps.db.listToolApprovals({ status: 'pending', limit: 50 }),
+      vault: this.deps.vault.getStatus(),
+      concurrency: this.deps.queue.getConcurrencyConfig(),
+      interSession: this.deps.queue.getInterSessionConfig(),
+      crashRecoveryPolicy: this.deps.queue.getCrashRecoveryPolicy(),
+      federation: this.deps.queue.getFederationSummary(),
+      activeTaskId: this.deps.queue.getActiveTaskId(),
+      activeTaskIds: this.deps.queue.getActiveTaskIds()
+    };
+    const snapIdPrefix = latestId > 0.0 ? `id: ${latestId}\n` : '';
+    if (!res.writableEnded) {
+      res.write(`${snapIdPrefix}event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+    }
+
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': ping\n\n');
+      }
+    }, 15_000);
+    keepAlive.unref();
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      this.clients.delete(res);
+    });
+  }
+
+  closeAll(): void {
+    for (const client of this.clients) {
+      if (!client.writableEnded) client.end();
+    }
+    this.clients.clear();
+  }
+}
