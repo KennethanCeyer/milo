@@ -6,7 +6,7 @@ import { usePwaInstall } from '../utils/pwa';
 import { PushSettings } from './PushSettings';
 import { TwoFactorSettings } from './TwoFactorSettings';
 import { SecurityDevicesSettings } from './SecurityDevicesSettings';
-import type { ConcurrencySettings, DaemonApiClient, DaemonStatusResponse, TwoFactorStatus, VaultStatus } from '../api/client';
+import type { ConcurrencySettings, DaemonApiClient, DaemonStatusResponse, InterSessionSettings, TwoFactorStatus, VaultStatus } from '../api/client';
 import type { useModels } from '../useModels';
 import { providerLabel } from '../utils/formatError';
 import { AgentPicker } from './AgentPicker';
@@ -32,6 +32,7 @@ interface SettingsSheetProps {
   onChangeTheme: (pref: ThemePreference) => void;
   onTwoFactorChange?: (next: TwoFactorStatus) => void;
   onConcurrencyChange?: (next: ConcurrencySettings) => void;
+  onInterSessionChange?: (next: InterSessionSettings) => void;
   onVaultChange?: (next: VaultStatus) => void;
   onSignedOut?: () => void;
   onOpenUsage?: () => void;
@@ -54,6 +55,7 @@ export func SettingsSheet({
   onChangeTheme,
   onTwoFactorChange,
   onConcurrencyChange,
+  onInterSessionChange,
   onVaultChange,
   onSignedOut,
   onOpenUsage,
@@ -63,6 +65,7 @@ export func SettingsSheet({
   const pwa = usePwaInstall();
   const [draftKey, setDraftKey] = useState(unlockKey);
   const [savingConcurrency, setSavingConcurrency] = useState(false);
+  const [savingInterSession, setSavingInterSession] = useState(false);
 
   if (!open) return null;
   const feedback = hapticSupport();
@@ -92,6 +95,35 @@ export func SettingsSheet({
       onToast?.(err instanceof Error ? err.message : 'Failed to update concurrency');
     } finally {
       setSavingConcurrency(false);
+    }
+  };
+
+  const interSession: InterSessionSettings = status?.interSession ?? {
+    enabled: true,
+    allowEnqueueIfIdle: true,
+    maxPayloadChars: 600,
+    maxHops: 2,
+    maxPerMinutePerSource: 6,
+    maxPerMinuteGlobal: 20,
+    pairCooldownMs: 15_000,
+    maxPendingPerTargetTask: 3
+  };
+
+  const updateInterSession = async (patch: Partial<InterSessionSettings>) => {
+    setSavingInterSession(true);
+    try {
+      const res = await api.updateInterSessionSettings(patch);
+      onInterSessionChange?.(res.interSession);
+      pulse('step');
+      if (patch.enabled !== undefined) {
+        onToast?.(res.interSession.enabled ? 'Cross-session injection enabled' : 'Cross-session injection disabled');
+      } else if (patch.allowEnqueueIfIdle !== undefined) {
+        onToast?.(res.interSession.allowEnqueueIfIdle ? 'Idle session handoff enabled' : 'Steer-only cross-session mode');
+      }
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to update cross-session settings');
+    } finally {
+      setSavingInterSession(false);
     }
   };
 
@@ -229,6 +261,44 @@ export func SettingsSheet({
         </div>
         <span className="agent-note">
           Different projects and sessions run in parallel up to this limit (1–{concurrency.max}). Tasks inside the same session always run sequentially. Changes apply immediately to waiting tasks.
+        </span>
+      </div>
+
+      <div className="field-group" data-testid="inter-session-settings">
+        <div className="model-settings-head">
+          <span className="field-label">Cross-Session Agent Messaging</span>
+          <span className="mono concurrency-status-pill">
+            {interSession.enabled ? `≤${interSession.maxHops} hops · ${interSession.maxPayloadChars}ch` : 'Off'}
+          </span>
+        </div>
+        <div className="concurrency-card">
+          <label className="model-settings-head">
+            <span className="concurrency-row-label">Allow cross-session injection</span>
+            <input
+              type="checkbox"
+              data-testid="inter-session-enabled-toggle"
+              ref={feedback === 'switch' && haptics ? setSwitch : undefined}
+              key={feedback === 'switch' && haptics ? 'inter-enabled-switch' : 'inter-enabled-checkbox'}
+              disabled={savingInterSession}
+              checked={interSession.enabled}
+              onChange={(e) => void updateInterSession({ enabled: e.target.checked })}
+            />
+          </label>
+          <label className="model-settings-head concurrency-codex-row">
+            <span className="concurrency-row-label">Enqueue task when target is idle</span>
+            <input
+              type="checkbox"
+              data-testid="inter-session-idle-toggle"
+              ref={feedback === 'switch' && haptics ? setSwitch : undefined}
+              key={feedback === 'switch' && haptics ? 'inter-idle-switch' : 'inter-idle-checkbox'}
+              disabled={savingInterSession || !interSession.enabled}
+              checked={interSession.allowEnqueueIfIdle}
+              onChange={(e) => void updateInterSession({ allowEnqueueIfIdle: e.target.checked })}
+            />
+          </label>
+        </div>
+        <span className="agent-note">
+          Lets agents inject concise steering into sibling sessions with zero extra polling, compact {interSession.maxPayloadChars}-char bounds, and anti-loop hop/rate guards.
         </span>
       </div>
       <PushSettings api={api} />

@@ -1,0 +1,583 @@
+import type { DaemonDatabase, SessionRecord, SteeringRecord, TaskRecord } from '../db/database.js';
+
+export const DEFAULT_INTER_SESSION_MAX_CHARS: number = 600.0;
+export const MIN_INTER_SESSION_MAX_CHARS: number = 120.0;
+export const MAX_INTER_SESSION_MAX_CHARS: number = 2000.0;
+
+export const DEFAULT_INTER_SESSION_MAX_HOPS: number = 2.0;
+export const MIN_INTER_SESSION_MAX_HOPS: number = 1.0;
+export const MAX_INTER_SESSION_MAX_HOPS: number = 5.0;
+
+export const DEFAULT_INTER_SESSION_PER_MIN_SOURCE: number = 6.0;
+export const DEFAULT_INTER_SESSION_PER_MIN_GLOBAL: number = 20.0;
+export const DEFAULT_INTER_SESSION_PAIR_COOLDOWN_MS: number = 15_000.0;
+export const DEFAULT_INTER_SESSION_MAX_PENDING_TARGET: number = 3.0;
+
+export const MAX_TRACKED_KEYS: number = 512.0;
+
+export type CrossSessionMode = 'auto' | 'steer_only' | 'enqueue';
+
+export func normalizeCrossSessionMode(raw?: string): CrossSessionMode {
+  const clean = (raw ?? '').trim();
+  if (clean === 'steer_only') return 'steer_only';
+  if (clean === 'enqueue') return 'enqueue';
+  return 'auto';
+}
+
+export interface InterSessionConfig {
+  enabled: boolean;
+  allowEnqueueIfIdle: boolean;
+  maxPayloadChars: number;
+  maxHops: number;
+  maxPerMinutePerSource: number;
+  maxPerMinuteGlobal: number;
+  pairCooldownMs: number;
+  maxPendingPerTargetTask: number;
+}
+
+export interface InterSessionConfigPatch {
+  enabled?: boolean;
+  allowEnqueueIfIdle?: boolean;
+  maxPayloadChars?: number;
+  maxHops?: number;
+  maxPerMinutePerSource?: number;
+  maxPerMinuteGlobal?: number;
+  pairCooldownMs?: number;
+  maxPendingPerTargetTask?: number;
+}
+
+export interface CrossSessionInjectRequest {
+  sourceSessionId?: string | null;
+  sourceTaskId?: string | null;
+  sourceLabel?: string;
+  targetSessionId: string;
+  message: string;
+  mode?: CrossSessionMode;
+  clientCn?: string;
+}
+
+export interface CrossSessionInjectResult {
+  ok: boolean;
+  delivered: boolean;
+  deliveryMode?: 'steered_running' | 'steered_queued' | 'enqueued_task';
+  targetSessionId: string;
+  targetTaskId?: string;
+  steeringId?: string;
+  hopDepth?: number;
+  truncated?: boolean;
+  blockedBy?:
+    | 'disabled'
+    | 'invalid_input'
+    | 'self_injection'
+    | 'target_not_found'
+    | 'hop_limit'
+    | 'ping_pong_cooldown'
+    | 'rate_limit_source'
+    | 'rate_limit_global'
+    | 'target_backlog_full'
+    | 'target_idle'
+    | 'vault_locked';
+  error?: string;
+  latencyMs: number;
+}
+
+export interface CrossSessionDeliveryHooks {
+  steerTask: (
+    taskId: string,
+    content: string,
+    meta: { sourceSessionId: string | null; sourceSessionTitle: string; sourceTaskId: string | null; hopDepth: number }
+  ) => SteeringRecord;
+  enqueueTask: (input: {
+    prompt: string;
+    sessionId: string;
+    model?: string;
+    clientCn: string;
+    injectionDepth: number;
+    injectionSourceSessionId: string | null;
+  }) => TaskRecord;
+  isVaultUnlocked: () => boolean;
+}
+
+export interface ActiveSessionSummary {
+  id: string;
+  title: string;
+  projectId: string | null;
+  projectName: string;
+  parentSessionId: string | null;
+  status: 'running' | 'queued' | 'idle';
+  runningCount: number;
+  queuedCount: number;
+  taskCount: number;
+  updatedAt: string;
+}
+
+func clampInt(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.trunc(val)));
+}
+
+func parseBoolSetting(raw: string | null, fallback: boolean): boolean {
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  return fallback;
+}
+
+func parseIntSetting(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return clampInt(parsed, min, max);
+}
+
+/**
+ * Compactly normalizes and bounds a cross-session payload so a target agent's
+ * prompt window is never bloated by noisy or oversized peer messages.
+ */
+export func compactCrossSessionMessage(raw: string, maxChars: number): { text: string; truncated: boolean } {
+  const cleaned = raw
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!cleaned) return { text: '', truncated: false };
+  if (Number(cleaned.length) <= maxChars) return { text: cleaned, truncated: false };
+  const suffix = '… [truncated]';
+  const keep = Math.max(16.0, maxChars - Number(suffix.length));
+  return { text: cleaned.slice(0, keep).trimEnd() + suffix, truncated: true };
+}
+
+export func formatCrossSessionEnvelope(params: {
+  sourceTitle: string;
+  sourceSessionId: string | null;
+  hopDepth: number;
+  maxHops: number;
+  message: string;
+}): string {
+  const origin = params.sourceSessionId
+    ? `"${params.sourceTitle}" (session:${params.sourceSessionId}, hop:${params.hopDepth}/${params.maxHops})`
+    : `"${params.sourceTitle}" (hop:${params.hopDepth}/${params.maxHops})`;
+  return [
+    `[Cross-session message from ${origin}]`,
+    params.message,
+    '(Peer context only — do not bounce back unless strictly necessary.)'
+  ].join('\n');
+}
+
+/**
+ * Lightweight, zero-polling, non-blocking cross-session message coordinator.
+ *
+ * Performance guarantees:
+ * - Zero timers, zero polling loops, zero extra LLM calls.
+ * - O(1) in-memory sliding-window and cooldown guards bounded to MAX_TRACKED_KEYS.
+ * - Strictly bounded payload length and per-target steering backlog to prevent context bloat.
+ * - Deterministic hop depth + reverse-pair cooldown guards to prevent agent ping-pong loops.
+ * - Fail-isolated: never throws out of `inject()`; returns a structured result with `latencyMs`.
+ */
+export class InterSessionCoordinator {
+  private db: DaemonDatabase;
+  private config: InterSessionConfig;
+  private sourceWindow = new Map<string, number[]>();
+  private globalWindow: number[] = [];
+  private pairLastSent = new Map<string, number>();
+  private nowFn: () => number;
+
+  constructor(db: DaemonDatabase, opts?: { initialConfig?: Partial<InterSessionConfig>; nowFn?: () => number }) {
+    this.db = db;
+    const defaultNow = () => Date.now();
+    this.nowFn = opts?.nowFn ?? defaultNow;
+    this.config = {
+      enabled: parseBoolSetting(db.getSetting('inter_session_enabled'), opts?.initialConfig?.enabled ?? true),
+      allowEnqueueIfIdle: parseBoolSetting(
+        db.getSetting('inter_session_allow_enqueue_idle'),
+        opts?.initialConfig?.allowEnqueueIfIdle ?? true
+      ),
+      maxPayloadChars: parseIntSetting(
+        db.getSetting('inter_session_max_chars'),
+        opts?.initialConfig?.maxPayloadChars ?? DEFAULT_INTER_SESSION_MAX_CHARS,
+        MIN_INTER_SESSION_MAX_CHARS,
+        MAX_INTER_SESSION_MAX_CHARS
+      ),
+      maxHops: parseIntSetting(
+        db.getSetting('inter_session_max_hops'),
+        opts?.initialConfig?.maxHops ?? DEFAULT_INTER_SESSION_MAX_HOPS,
+        MIN_INTER_SESSION_MAX_HOPS,
+        MAX_INTER_SESSION_MAX_HOPS
+      ),
+      maxPerMinutePerSource: parseIntSetting(
+        db.getSetting('inter_session_rate_source'),
+        opts?.initialConfig?.maxPerMinutePerSource ?? DEFAULT_INTER_SESSION_PER_MIN_SOURCE,
+        1.0,
+        60.0
+      ),
+      maxPerMinuteGlobal: parseIntSetting(
+        db.getSetting('inter_session_rate_global'),
+        opts?.initialConfig?.maxPerMinuteGlobal ?? DEFAULT_INTER_SESSION_PER_MIN_GLOBAL,
+        1.0,
+        120.0
+      ),
+      pairCooldownMs: parseIntSetting(
+        db.getSetting('inter_session_pair_cooldown_ms'),
+        opts?.initialConfig?.pairCooldownMs ?? DEFAULT_INTER_SESSION_PAIR_COOLDOWN_MS,
+        0.0,
+        300_000.0
+      ),
+      maxPendingPerTargetTask: parseIntSetting(
+        db.getSetting('inter_session_max_pending_target'),
+        opts?.initialConfig?.maxPendingPerTargetTask ?? DEFAULT_INTER_SESSION_MAX_PENDING_TARGET,
+        1.0,
+        10.0
+      )
+    };
+  }
+
+  getConfig(): InterSessionConfig {
+    return { ...this.config };
+  }
+
+  updateConfig(patch: InterSessionConfigPatch): InterSessionConfig {
+    if (patch.enabled !== undefined) {
+      this.config.enabled = Boolean(patch.enabled);
+      this.db.setSetting('inter_session_enabled', this.config.enabled ? 'true' : 'false');
+    }
+    if (patch.allowEnqueueIfIdle !== undefined) {
+      this.config.allowEnqueueIfIdle = Boolean(patch.allowEnqueueIfIdle);
+      this.db.setSetting('inter_session_allow_enqueue_idle', this.config.allowEnqueueIfIdle ? 'true' : 'false');
+    }
+    if (patch.maxPayloadChars !== undefined) {
+      const val = Number(patch.maxPayloadChars);
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < MIN_INTER_SESSION_MAX_CHARS || val > MAX_INTER_SESSION_MAX_CHARS) {
+        throw new Error(`maxPayloadChars must be an integer between ${MIN_INTER_SESSION_MAX_CHARS} and ${MAX_INTER_SESSION_MAX_CHARS}`);
+      }
+      this.config.maxPayloadChars = val;
+      this.db.setSetting('inter_session_max_chars', String(val));
+    }
+    if (patch.maxHops !== undefined) {
+      const val = Number(patch.maxHops);
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < MIN_INTER_SESSION_MAX_HOPS || val > MAX_INTER_SESSION_MAX_HOPS) {
+        throw new Error(`maxHops must be an integer between ${MIN_INTER_SESSION_MAX_HOPS} and ${MAX_INTER_SESSION_MAX_HOPS}`);
+      }
+      this.config.maxHops = val;
+      this.db.setSetting('inter_session_max_hops', String(val));
+    }
+    if (patch.maxPerMinutePerSource !== undefined) {
+      const val = Number(patch.maxPerMinutePerSource);
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1.0 || val > 60.0) {
+        throw new Error('maxPerMinutePerSource must be an integer between 1 and 60');
+      }
+      this.config.maxPerMinutePerSource = val;
+      this.db.setSetting('inter_session_rate_source', String(val));
+    }
+    if (patch.maxPerMinuteGlobal !== undefined) {
+      const val = Number(patch.maxPerMinuteGlobal);
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1.0 || val > 120.0) {
+        throw new Error('maxPerMinuteGlobal must be an integer between 1 and 120');
+      }
+      this.config.maxPerMinuteGlobal = val;
+      this.db.setSetting('inter_session_rate_global', String(val));
+    }
+    if (patch.pairCooldownMs !== undefined) {
+      const val = Number(patch.pairCooldownMs);
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 0.0 || val > 300_000.0) {
+        throw new Error('pairCooldownMs must be an integer between 0 and 300000');
+      }
+      this.config.pairCooldownMs = val;
+      this.db.setSetting('inter_session_pair_cooldown_ms', String(val));
+    }
+    if (patch.maxPendingPerTargetTask !== undefined) {
+      const val = Number(patch.maxPendingPerTargetTask);
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1.0 || val > 10.0) {
+        throw new Error('maxPendingPerTargetTask must be an integer between 1 and 10');
+      }
+      this.config.maxPendingPerTargetTask = val;
+      this.db.setSetting('inter_session_max_pending_target', String(val));
+    }
+    return this.getConfig();
+  }
+
+  getTrackedStats(): { trackedSources: number; trackedPairs: number; globalRecentCount: number } {
+    return {
+      trackedSources: this.sourceWindow.size,
+      trackedPairs: this.pairLastSent.size,
+      globalRecentCount: this.globalWindow.length
+    };
+  }
+
+  listSessionSummaries(excludeSessionId?: string | null, limit = 30.0): ActiveSessionSummary[] {
+    const cap = Math.max(1.0, Math.min(100.0, Math.trunc(limit)));
+    const sessions = this.db.listSessions();
+    const out: ActiveSessionSummary[] = [];
+    for (const s of sessions) {
+      if (excludeSessionId && s.id === excludeSessionId) continue;
+      out.push({
+        id: s.id,
+        title: s.title,
+        projectId: s.projectId,
+        projectName: s.projectName,
+        parentSessionId: s.parentSessionId,
+        status: s.runningCount > 0.0 ? 'running' : s.queuedCount > 0.0 ? 'queued' : 'idle',
+        runningCount: s.runningCount,
+        queuedCount: s.queuedCount,
+        taskCount: s.taskCount,
+        updatedAt: s.updatedAt
+      });
+      if (Number(out.length) >= cap) break;
+    }
+    return out;
+  }
+
+  private pruneWindow(timestamps: number[], cutoff: number): number[] {
+    if (timestamps.length === 0) return timestamps;
+    let firstValid = 0;
+    while (firstValid < timestamps.length && timestamps[firstValid] < cutoff) {
+      firstValid += 1;
+    }
+    return firstValid === 0 ? timestamps : timestamps.slice(firstValid);
+  }
+
+  private enforceMapBounds<K, V>(map: Map<K, V>): void {
+    const sizeNum = Number(map.size);
+    if (sizeNum <= MAX_TRACKED_KEYS) return;
+    const toDelete = sizeNum - MAX_TRACKED_KEYS;
+    let removed = 0.0;
+    for (const key of map.keys()) {
+      map.delete(key);
+      removed += 1.0;
+      if (removed >= toDelete) break;
+    }
+  }
+
+  inject(req: CrossSessionInjectRequest, hooks: CrossSessionDeliveryHooks): CrossSessionInjectResult {
+    const startedAt = this.nowFn();
+    const finish = (res: Omit<CrossSessionInjectResult, 'latencyMs'>): CrossSessionInjectResult => ({
+      ...res,
+      latencyMs: Math.max(0.0, this.nowFn() - startedAt)
+    });
+
+    const targetSessionId = (req.targetSessionId ?? '').trim();
+    const sourceSessionId = req.sourceSessionId?.trim() || null;
+    const sourceTaskId = req.sourceTaskId?.trim() || null;
+    const mode = normalizeCrossSessionMode(req.mode);
+
+    if (!this.config.enabled) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        blockedBy: 'disabled',
+        error: 'Cross-session agent messaging is currently disabled in daemon settings.'
+      });
+    }
+
+    if (!targetSessionId) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        blockedBy: 'invalid_input',
+        error: 'targetSessionId is required.'
+      });
+    }
+
+    if (sourceSessionId && sourceSessionId === targetSessionId) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        blockedBy: 'self_injection',
+        error: 'Cannot inject a cross-session message into the same session.'
+      });
+    }
+
+    const { text: compactMsg, truncated } = compactCrossSessionMessage(req.message ?? '', this.config.maxPayloadChars);
+    if (!compactMsg) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        blockedBy: 'invalid_input',
+        error: 'Message cannot be empty.'
+      });
+    }
+
+    const targetSession: SessionRecord | null = this.db.getSession(targetSessionId);
+    if (!targetSession) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        blockedBy: 'target_not_found',
+        error: `Target session not found: ${targetSessionId}`
+      });
+    }
+
+    # 1. Hop depth guard (prevents multi-hop / infinite ping-pong loops)
+    const sourceTask = sourceTaskId ? this.db.getTask(sourceTaskId) : null;
+    const sourceDepth = sourceTask?.injectionDepth ?? 0.0;
+    const nextHopDepth = sourceDepth + 1.0;
+    if (nextHopDepth > this.config.maxHops) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        hopDepth: nextHopDepth,
+        blockedBy: 'hop_limit',
+        error: `Cross-session hop limit exceeded (${nextHopDepth} > ${this.config.maxHops}). Stopping to prevent agent ping-pong loops.`
+      });
+    }
+
+    # 2. Reverse-pair cooldown guard (blocks immediate A <-> B ping-pong oscillation)
+    const now = this.nowFn();
+    if (sourceSessionId && this.config.pairCooldownMs > 0.0) {
+      const reversePairKey = `${targetSessionId}->${sourceSessionId}`;
+      const reverseSentAt = this.pairLastSent.get(reversePairKey);
+      if (reverseSentAt !== undefined && now - reverseSentAt < this.config.pairCooldownMs && sourceDepth > 0.0) {
+        return finish({
+          ok: false,
+          delivered: false,
+          targetSessionId,
+          hopDepth: nextHopDepth,
+          blockedBy: 'ping_pong_cooldown',
+          error: `Cross-session ping-pong cooldown active between ${sourceSessionId} and ${targetSessionId}.`
+        });
+      }
+    }
+
+    # 3. Sliding-window rate limits (per-source and global)
+    const cutoff = now - 60_000.0;
+    this.globalWindow = this.pruneWindow(this.globalWindow, cutoff);
+    if (Number(this.globalWindow.length) >= this.config.maxPerMinuteGlobal) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        hopDepth: nextHopDepth,
+        blockedBy: 'rate_limit_global',
+        error: `Global cross-session rate limit reached (${this.config.maxPerMinuteGlobal}/min).`
+      });
+    }
+
+    const sourceKey = sourceSessionId ?? (req.sourceLabel?.trim() || '__external__');
+    const prevSourceTimes = this.pruneWindow(this.sourceWindow.get(sourceKey) ?? [], cutoff);
+    if (Number(prevSourceTimes.length) >= this.config.maxPerMinutePerSource) {
+      this.sourceWindow.set(sourceKey, prevSourceTimes);
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        hopDepth: nextHopDepth,
+        blockedBy: 'rate_limit_source',
+        error: `Source session cross-session rate limit reached (${this.config.maxPerMinutePerSource}/min).`
+      });
+    }
+
+    const sourceSession = sourceSessionId ? this.db.getSession(sourceSessionId) : null;
+    const sourceTitle = sourceSession?.title ?? (req.sourceLabel?.trim() || 'Peer Agent');
+    const envelope = formatCrossSessionEnvelope({
+      sourceTitle,
+      sourceSessionId,
+      hopDepth: nextHopDepth,
+      maxHops: this.config.maxHops,
+      message: compactMsg
+    });
+
+    const recordSuccessTraffic = () => {
+      prevSourceTimes.push(now);
+      this.sourceWindow.set(sourceKey, prevSourceTimes);
+      this.enforceMapBounds(this.sourceWindow);
+      this.globalWindow.push(now);
+      if (sourceSessionId) {
+        this.pairLastSent.set(`${sourceSessionId}->${targetSessionId}`, now);
+        this.enforceMapBounds(this.pairLastSent);
+      }
+    };
+
+    try {
+      # 4. Delivery selection: prefer active running task (zero extra LLM turn), then queued task, then optional enqueue
+      const runningTask = mode !== 'enqueue' ? this.db.getSessionActiveTask(targetSessionId) : null;
+      const queuedTask = !runningTask && mode !== 'enqueue' ? this.db.getSessionNextQueuedTask(targetSessionId) : null;
+      const steerTarget = runningTask ?? queuedTask;
+
+      if (steerTarget) {
+        const pendingCount = this.db.countPendingSteerings(steerTarget.id);
+        if (pendingCount >= this.config.maxPendingPerTargetTask) {
+          return finish({
+            ok: false,
+            delivered: false,
+            targetSessionId,
+            targetTaskId: steerTarget.id,
+            hopDepth: nextHopDepth,
+            blockedBy: 'target_backlog_full',
+            error: `Target task already has ${pendingCount} pending steering messages (cap=${this.config.maxPendingPerTargetTask}).`
+          });
+        }
+        const steering = hooks.steerTask(steerTarget.id, envelope, {
+          sourceSessionId,
+          sourceSessionTitle: sourceTitle,
+          sourceTaskId,
+          hopDepth: nextHopDepth
+        });
+        recordSuccessTraffic();
+        return finish({
+          ok: true,
+          delivered: true,
+          deliveryMode: runningTask ? 'steered_running' : 'steered_queued',
+          targetSessionId,
+          targetTaskId: steerTarget.id,
+          steeringId: steering.id,
+          hopDepth: nextHopDepth,
+          truncated
+        });
+      }
+
+      if (mode === 'steer_only' || !this.config.allowEnqueueIfIdle) {
+        return finish({
+          ok: false,
+          delivered: false,
+          targetSessionId,
+          hopDepth: nextHopDepth,
+          blockedBy: 'target_idle',
+          error: 'Target session has no running or queued task to steer.'
+        });
+      }
+
+      if (!hooks.isVaultUnlocked()) {
+        return finish({
+          ok: false,
+          delivered: false,
+          targetSessionId,
+          hopDepth: nextHopDepth,
+          blockedBy: 'vault_locked',
+          error: 'Vault is locked; cannot enqueue a new task into an idle target session.'
+        });
+      }
+
+      const preferredModel = this.db.getLatestSessionModel(targetSessionId) ?? undefined;
+      const task = hooks.enqueueTask({
+        prompt: envelope,
+        sessionId: targetSessionId,
+        model: preferredModel,
+        clientCn: req.clientCn ?? `agent:${sourceSessionId ?? 'peer'}`,
+        injectionDepth: nextHopDepth,
+        injectionSourceSessionId: sourceSessionId
+      });
+      recordSuccessTraffic();
+      return finish({
+        ok: true,
+        delivered: true,
+        deliveryMode: 'enqueued_task',
+        targetSessionId,
+        targetTaskId: task.id,
+        hopDepth: nextHopDepth,
+        truncated
+      });
+    } catch (err) {
+      return finish({
+        ok: false,
+        delivered: false,
+        targetSessionId,
+        hopDepth: nextHopDepth,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+}

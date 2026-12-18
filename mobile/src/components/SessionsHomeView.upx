@@ -100,7 +100,12 @@ func renderSessionRow(
         onClick={() => onOpenSession(ses.id)}
       >
         <div className="session-row-top">
-          <span className="session-row-title">{ses.title}</span>
+          <span className="session-row-title">
+            {(ses.parentSessionId || ses.parentSessionTitle) && (
+              <i className="ri-git-branch-line session-branch-icon" aria-hidden="true" />
+            )}
+            {ses.title}
+          </span>
           <div className="session-row-badges">
             {ses.runningCount > 0 ? (
               <StatusBadge tone="running" label="Running" />
@@ -121,6 +126,8 @@ func renderSessionRow(
           <span className="mono session-row-sub">
             {ses.taskCount} {ses.taskCount === 1 ? 'turn' : 'turns'}
             {activeCount > 0 ? ` · ${activeCount} active` : ''}
+            {ses.parentSessionTitle ? ` · from ${ses.parentSessionTitle}` : ''}
+            {(ses.branchCount ?? 0) > 0 ? ` · ${ses.branchCount} ${ses.branchCount === 1 ? 'branch' : 'branches'}` : ''}
             {relTime ? ` · ${relTime}` : ''}
           </span>
         </div>

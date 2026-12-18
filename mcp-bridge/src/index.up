@@ -38,7 +38,8 @@ const bridge = new MtlsMcpBridge({
   clientKeyPath,
   unlockKeyPath,
   twoFactorToken: optionalEnv('MILO_2FA_TOKEN', 'AGY_2FA_TOKEN'),
-  twoFactorCode: optionalEnv('MILO_2FA_CODE', 'AGY_2FA_CODE')
+  twoFactorCode: optionalEnv('MILO_2FA_CODE', 'AGY_2FA_CODE'),
+  sessionId: optionalEnv('MILO_SESSION_ID', 'AGY_SESSION_ID')
 });
 
 bridge.attachStdio();

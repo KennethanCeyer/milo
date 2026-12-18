@@ -29,6 +29,12 @@ import { runAider, runClaudeCode, runOpenCode } from './cli-agents.js';
 import { detectModelProvider, getEnvFirst, type AgentProviderId } from './providers.js';
 import { BackgroundJobManager, killProcessGroup } from './jobs.js';
 import { normalizeUsageMetadata, type TokenUsageMetrics } from './usage.js';
+import {
+  normalizeCrossSessionMode,
+  type ActiveSessionSummary,
+  type CrossSessionInjectResult,
+  type CrossSessionMode
+} from './inter-session.js';
 
 export interface StreamChunk {
   kind: 'thought' | 'text' | 'function_call' | 'image' | 'search_start' | 'search_result' | 'tool_context' | 'usage';
@@ -531,6 +537,29 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         timeoutSec: { type: Type.NUMBER, description: 'Stop timeout in seconds (default 25)' }
       },
       required: ['peer', 'sessionId']
+    }
+  },
+  {
+    name: 'list_active_sessions',
+    description: 'List sibling Milo chat sessions (ID, title, project, running/queued/idle status) for lightweight cross-session collaboration.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        limit: { type: Type.NUMBER, description: 'Maximum sessions to return (default 20, max 100)' }
+      }
+    }
+  },
+  {
+    name: 'inject_session_message',
+    description: 'Send a concise, guarded cross-session steering or handoff message into another agent session without blocking. Strictly bounded in length, hop depth, and rate to avoid context bloat or ping-pong loops.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetSessionId: { type: Type.STRING, description: 'Destination session ID (ses_...)' },
+        message: { type: Type.STRING, description: 'Concise actionable message to inject into the target session' },
+        mode: { type: Type.STRING, description: 'Delivery mode: auto (steer if active/queued else enqueue), steer_only (only steer active/queued task), or enqueue' }
+      },
+      required: ['targetSessionId', 'message']
     }
   }
 ];
@@ -1139,6 +1168,8 @@ export interface ToolExecutionContext {
   notifyFingerprint?: string | null;
   onHostActionsChanged?: () => void;
   onJobWatchesChanged?: () => void;
+  listActiveSessions?: (limit?: number) => ActiveSessionSummary[];
+  interSessionInject?: (targetSessionId: string, message: string, mode?: CrossSessionMode) => CrossSessionInjectResult;
   signal?: AbortSignal;
   hasPendingSteerings?: () => boolean;
 }
@@ -1933,6 +1964,19 @@ export async func executeWorkspaceTool(
           dataDir
         });
       }
+      case 'list_active_sessions': {
+        if (!ctx?.listActiveSessions) return { ok: false, error: 'Session directory is unavailable' };
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 20;
+        return { ok: true, sessions: ctx.listActiveSessions(limit) };
+      }
+      case 'inject_session_message': {
+        if (!ctx?.interSessionInject) return { ok: false, error: 'Cross-session messaging is unavailable' };
+        const targetSessionId = String(args.targetSessionId ?? '').trim();
+        const message = String(args.message ?? '');
+        const mode = normalizeCrossSessionMode(typeof args.mode === 'string' ? args.mode : undefined);
+        const result = ctx.interSessionInject(targetSessionId, message, mode);
+        return { ...result };
+      }
       default:
         return { ok: false, error: `Unknown tool: ${name}` };
     }
@@ -2227,6 +2271,8 @@ export class AgentRunner {
     internalMcp?: { url: string; token: string };
     onHostActionsChanged?: () => void;
     onJobWatchesChanged?: () => void;
+    listActiveSessions?: (limit?: number) => ActiveSessionSummary[];
+    interSessionInject?: (targetSessionId: string, message: string, mode?: CrossSessionMode) => CrossSessionInjectResult;
     priorTurns?: Array<{ prompt: string; answer: string }>;
     checkpoint?: TaskCheckpoint | null;
     fallbackResumeSummary?: string | null;
@@ -2455,6 +2501,8 @@ export class AgentRunner {
               notifyFingerprint: params.notifyFingerprint,
               onHostActionsChanged: params.onHostActionsChanged,
               onJobWatchesChanged: params.onJobWatchesChanged,
+              listActiveSessions: params.listActiveSessions,
+              interSessionInject: params.interSessionInject,
               signal: params.signal,
               hasPendingSteerings: params.callbacks.hasPendingSteerings
             }

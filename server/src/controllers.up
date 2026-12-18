@@ -365,6 +365,16 @@ class MiloSettingsRoutes {
     @patch("/concurrency")
     @apiSummary("Update parallel session concurrency settings")
     func updateConcurrency(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Inspects cross-session agent injection policy and anti-loop guards.
+    @get("/inter-session")
+    @apiSummary("Inspect cross-session agent messaging policy")
+    func getInterSession(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Updates cross-session agent injection policy (enabled, idle enqueue, hop/payload limits).
+    @patch("/inter-session")
+    @apiSummary("Update cross-session agent messaging policy")
+    func updateInterSession(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/sessions` route group for conversation sessions.
@@ -379,6 +389,21 @@ class MiloSessionRoutes {
     @post("/")
     @apiSummary("Create a conversation session")
     func create(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Branches an existing session, inheriting conversation context up to the branch point.
+    @post("/:id/branch")
+    @apiSummary("Branch a session into a new child session")
+    func branch(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Lists direct child branches forked from a parent session.
+    @get("/:id/branches")
+    @apiSummary("List child branches of a session")
+    func branches(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Injects a bounded, anti-loop guarded cross-session steering or handoff message.
+    @post("/:id/inject")
+    @apiSummary("Inject a guarded cross-session message into a session")
+    func inject(c: Context) -> nil { forwardToMiloDaemon(c) }
 
     ## Renames an existing session.
     @patch("/:id")

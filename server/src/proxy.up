@@ -89,6 +89,8 @@ func buildUpstreamWireRequest(c: Context) -> str {
     if tfaTok != "" { sb.append("X-Milo-2FA-Token: " + tfaTok + "\r\n") }
     tfaCode = sanitizeHeaderValue(c.header("x-milo-2fa-code"))
     if tfaCode != "" { sb.append("X-Milo-2FA-Code: " + tfaCode + "\r\n") }
+    sesHdr = sanitizeHeaderValue(c.header("x-milo-session-id"))
+    if sesHdr != "" { sb.append("X-Milo-Session-Id: " + sesHdr + "\r\n") }
     ck = sanitizeHeaderValue(c.header("cookie"))
     if ck != "" { sb.append("Cookie: " + ck + "\r\n") }
     ct = sanitizeHeaderValue(c.header("content-type"))

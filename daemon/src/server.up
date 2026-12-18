@@ -85,6 +85,7 @@ export interface AuthContext {
   scopes: AuthScope[];
   unlockKey?: string;
   sessionIdHash?: string;
+  sourceSessionId?: string | null;
 }
 
 const MCP_READ_ONLY_TOOLS = new Set([
@@ -537,17 +538,21 @@ export class DaemonServer {
       const remoteAddr = req.socket.remoteAddress ?? '';
       if (remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1') {
         const dbOk = this.opts.db.ping();
+        const schema = this.opts.db.verifySchema();
         const staticConfigured = Boolean(this.opts.staticDir || this.opts.fallbackStaticDir);
         const primaryStaticOk = Boolean(this.opts.staticDir && fs.existsSync(path.join(this.opts.staticDir, 'index.html')));
         const fallbackStaticOk = Boolean(this.opts.fallbackStaticDir && fs.existsSync(path.join(this.opts.fallbackStaticDir, 'index.html')));
         const staticOk = !staticConfigured || primaryStaticOk || fallbackStaticOk;
         const mem = process.memoryUsage();
-        const healthy = dbOk && staticOk;
+        const healthy = dbOk && schema.ok && staticOk;
         sendJson(res, healthy ? 200 : 503, {
           status: healthy ? 'ok' : 'degraded',
           startedAt: this.startedAt,
           uptimeSec: Math.round(process.uptime()),
           dbOk,
+          schemaOk: schema.ok,
+          missingSchema: schema.missing,
+          interSessionEnabled: this.opts.queue.getInterSessionConfig().enabled,
           staticOk,
           usingFallbackStatic: staticConfigured && !primaryStaticOk && fallbackStaticOk,
           activeTasks: this.opts.queue.getActiveTaskIds().length,
@@ -598,6 +603,10 @@ export class DaemonServer {
 
     const isTunnel = this.isTunnelRequest(req);
     const { auth, csrfError } = this.authenticate(req);
+    const sessionHeader = req.headers['x-milo-session-id'];
+    if (auth && typeof sessionHeader === 'string' && sessionHeader.trim()) {
+      auth.sourceSessionId = sessionHeader.trim().slice(0, 128);
+    }
 
     if (csrfError) {
       sendJson(res, 403, { error: 'CSRF origin validation failed' });
@@ -1119,6 +1128,7 @@ export class DaemonServer {
           }),
           twoFactor: this.twoFactor.getStatus(auth.fingerprint, twoFactorToken),
           concurrency: this.opts.queue.getConcurrencyConfig(),
+          interSession: this.opts.queue.getInterSessionConfig(),
           federation: this.opts.queue.getFederationSummary(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds(),
@@ -1271,6 +1281,57 @@ export class DaemonServer {
             `max=${concurrency.maxConcurrentSessions},codex=${String(concurrency.allowConcurrentCodex)}`
           );
           sendJson(res, 200, { concurrency });
+          return;
+        }
+        sendJson(res, 405, { error: 'Method not allowed' });
+        return;
+      }
+
+      if (pathname === '/api/settings/inter-session') {
+        res.setHeader('Cache-Control', 'private, no-store');
+        if (method === 'GET') {
+          sendJson(res, 200, { interSession: this.opts.queue.getInterSessionConfig() });
+          return;
+        }
+        if (method === 'PATCH') {
+          if (!this.requireScope(auth, 'queue:manage', res)) return;
+          const body = await readJsonBody(req, 8192);
+          const patch: Record<string, unknown> = {};
+          if (body.enabled !== undefined) {
+            if (typeof body.enabled !== 'boolean') {
+              sendJson(res, 400, { error: 'enabled must be a boolean' });
+              return;
+            }
+            patch.enabled = body.enabled;
+          }
+          if (body.allowEnqueueIfIdle !== undefined) {
+            if (typeof body.allowEnqueueIfIdle !== 'boolean') {
+              sendJson(res, 400, { error: 'allowEnqueueIfIdle must be a boolean' });
+              return;
+            }
+            patch.allowEnqueueIfIdle = body.allowEnqueueIfIdle;
+          }
+          for (const numKey of ['maxPayloadChars', 'maxHops', 'maxPerMinutePerSource', 'maxPerMinuteGlobal', 'pairCooldownMs', 'maxPendingPerTargetTask']) {
+            if (body[numKey] !== undefined) {
+              if (typeof body[numKey] !== 'number') {
+                sendJson(res, 400, { error: `${numKey} must be a number` });
+                return;
+              }
+              patch[numKey] = body[numKey];
+            }
+          }
+          if (Object.keys(patch).length === 0) {
+            sendJson(res, 400, { error: 'Specify at least one inter-session setting to update' });
+            return;
+          }
+          const interSession = this.opts.queue.updateInterSessionConfig(patch);
+          this.opts.db.logAudit(
+            auth.fingerprint,
+            auth.clientCn,
+            'settings_inter_session_update',
+            `enabled=${String(interSession.enabled)},hops=${interSession.maxHops},chars=${interSession.maxPayloadChars}`
+          );
+          sendJson(res, 200, { interSession });
           return;
         }
         sendJson(res, 405, { error: 'Method not allowed' });
@@ -1586,6 +1647,7 @@ export class DaemonServer {
           jobWatches: this.opts.queue.listJobWatchSnapshots({ status: 'all', limit: 100 }),
           vault: this.opts.vault.getStatus(),
           concurrency: this.opts.queue.getConcurrencyConfig(),
+          interSession: this.opts.queue.getInterSessionConfig(),
           federation: this.opts.queue.getFederationSummary(),
           activeTaskId: this.opts.queue.getActiveTaskId(),
           activeTaskIds: this.opts.queue.getActiveTaskIds()
@@ -1702,6 +1764,141 @@ export class DaemonServer {
         this.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'session_create', `${session.id}:${rawProjectId || 'general'}`);
         this.opts.queue.notifySessionsChanged();
         sendJson(res, 201, { session });
+        return;
+      }
+
+      const sessionBranchMatch = /^\/api\/sessions\/([^/]+)\/branch$/.exec(pathname);
+      if (sessionBranchMatch && method === 'POST') {
+        if (!this.requireScope(auth, 'queue:manage', res)) return;
+        const parentSessionId = decodeURIComponent(sessionBranchMatch[1]);
+        const body = await readJsonBody(req, 15 * 1024 * 1024);
+        const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
+        const effectivePrompt = rawPrompt || (hasAttachments ? 'Please inspect the attached files.' : '');
+        const willEnqueue = Boolean(effectivePrompt);
+
+        if (willEnqueue && typeof body.model === 'string') {
+          this.catalog.validate(body.model.trim(), body.effort);
+        }
+        const locked = willEnqueue && !this.opts.vault.isUnlocked();
+        if (locked) {
+          if (!auth.unlockKey) {
+            sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required to decrypt API key' });
+            return;
+          }
+          if (auth.principalType === 'device_token' && !this.requireScope(auth, 'vault:unlock', res)) return;
+          this.unlockVaultWithAuth(auth);
+        }
+
+        let createdSessionId: string | null = null;
+        let batch: ReturnType<typeof saveAttachments> | undefined;
+        try {
+          const title =
+            typeof body.title === 'string' && body.title.trim()
+              ? body.title.trim()
+              : (effectivePrompt ? effectivePrompt.replace(/\s+/g, ' ').slice(0, 40) : undefined);
+          const branched = this.opts.db.branchSession({
+            parentSessionId,
+            fromTaskId: typeof body.fromTaskId === 'string' ? body.fromTaskId : undefined,
+            title
+          });
+          createdSessionId = branched.id;
+
+          let task = null;
+          if (willEnqueue) {
+            if (hasAttachments) {
+              batch = saveAttachments(this.opts.workspace, branched.projectDirectory, body.attachments);
+            }
+            task = this.opts.queue.enqueue({
+              prompt: effectivePrompt,
+              clientCn: auth.clientCn,
+              sessionId: branched.id,
+              notifyFingerprint: auth.fingerprint,
+              liveSearch: body.liveSearch === true,
+              attachments: batch?.attachments,
+              model: typeof body.model === 'string' ? body.model : undefined,
+              effort: typeof body.effort === 'string' ? body.effort : undefined,
+              thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined
+            });
+          } else {
+            this.opts.queue.notifySessionsChanged();
+          }
+
+          const latestSession = this.opts.db.getSession(branched.id) ?? branched;
+          this.opts.db.logAudit(
+            auth.fingerprint,
+            auth.clientCn,
+            'session_branch',
+            `${parentSessionId}->${branched.id}${task ? `:${task.id}` : ''}`
+          );
+          sendJson(res, 201, { session: latestSession, task });
+        } catch (err) {
+          if (createdSessionId) this.opts.db.deleteSession(createdSessionId);
+          if (locked) this.opts.vault.lock();
+          batch?.discard();
+          throw err;
+        }
+        return;
+      }
+
+      const sessionBranchesMatch = /^\/api\/sessions\/([^/]+)\/branches$/.exec(pathname);
+      if (sessionBranchesMatch && method === 'GET') {
+        const parentSessionId = decodeURIComponent(sessionBranchesMatch[1]);
+        const parent = this.opts.db.getSession(parentSessionId);
+        if (!parent) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        sendJson(res, 200, {
+          parentSessionId,
+          branches: this.opts.db.listChildBranches(parentSessionId)
+        });
+        return;
+      }
+
+      const sessionInjectMatch = /^\/api\/sessions\/([^/]+)\/inject$/.exec(pathname);
+      if (sessionInjectMatch && method === 'POST') {
+        if (!this.requireScope(auth, 'queue:manage', res)) return;
+        const targetSessionId = decodeURIComponent(sessionInjectMatch[1]);
+        const body = await readJsonBody(req, 32_768);
+        const rawMode = typeof body.mode === 'string' ? body.mode.trim() : '';
+        const mode = rawMode === 'steer_only' || rawMode === 'enqueue' ? rawMode : 'auto';
+        const sourceSessionId =
+          typeof body.sourceSessionId === 'string' && body.sourceSessionId.trim()
+            ? body.sourceSessionId.trim()
+            : (auth.sourceSessionId ?? null);
+        if (mode !== 'steer_only' && !this.opts.vault.isUnlocked() && auth.unlockKey) {
+          if (auth.principalType !== 'device_token' || auth.scopes.includes('vault:unlock')) {
+            this.unlockVaultWithAuth(auth);
+          }
+        }
+        const result = this.opts.queue.injectSessionMessage({
+          sourceSessionId,
+          sourceTaskId: typeof body.sourceTaskId === 'string' ? body.sourceTaskId : null,
+          sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : auth.clientCn,
+          targetSessionId,
+          message: String(body.message ?? ''),
+          mode,
+          clientCn: auth.clientCn
+        });
+        this.opts.db.logAudit(
+          auth.fingerprint,
+          auth.clientCn,
+          'session_inject',
+          `${sourceSessionId ?? 'direct'}->${targetSessionId}:${result.delivered ? (result.deliveryMode ?? 'ok') : (result.blockedBy ?? 'failed')}`
+        );
+        const status = result.delivered
+          ? 201
+          : result.blockedBy === 'target_not_found'
+            ? 404
+            : result.blockedBy === 'rate_limit_source' || result.blockedBy === 'rate_limit_global' || result.blockedBy === 'ping_pong_cooldown'
+              ? 429
+              : result.blockedBy === 'disabled' || result.blockedBy === 'vault_locked'
+                ? 403
+                : result.blockedBy === 'target_idle' || result.blockedBy === 'target_backlog_full' || result.blockedBy === 'hop_limit'
+                  ? 409
+                  : 400;
+        sendJson(res, status, result);
         return;
       }
 

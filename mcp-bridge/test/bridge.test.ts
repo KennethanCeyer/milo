@@ -55,6 +55,7 @@ describe('MtlsMcpBridge', () => {
       const { port } = await server.listen(0, '127.0.0.1');
 
       try {
+        const originSes = db.createSession({ projectId: null, title: 'Bridge Origin' });
         const bridge = new MtlsMcpBridge({
           serverUrl: `https://127.0.0.1:${port}`,
           caCertPath: ca.certPath,
@@ -62,12 +63,44 @@ describe('MtlsMcpBridge', () => {
           clientKeyPath: pcClient.keyPath,
           unlockKeyPath: unlockPath,
           twoFactorToken: 'm2fa_test.n.m',
-          twoFactorCode: '123456'
+          twoFactorCode: '123456',
+          sessionId: originSes.id
         });
 
         // Direct forward
         const init = await bridge.forward({ jsonrpc: '2.0', id: 1, method: 'initialize' });
         expect((init?.result as { serverInfo: { name: string } }).serverInfo.name).toBe('milo');
+
+        // Session branch & cross-session inject over MCP using X-Milo-Session-Id provenance
+        const branchCall = await bridge.forward({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: { name: 'session_branch', arguments: { sessionId: originSes.id, title: 'Bridge Branch' } }
+        });
+        const branchPayload = JSON.parse(((branchCall?.result as { content: Array<{ text: string }> }).content[0]).text) as {
+          session: { id: string; parentSessionId: string };
+        };
+        expect(branchPayload.session.parentSessionId).toBe(originSes.id);
+
+        const injectCall = await bridge.forward({
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'tools/call',
+          params: {
+            name: 'session_inject_message',
+            arguments: { targetSessionId: branchPayload.session.id, message: 'Hello from bridge origin' }
+          }
+        });
+        const injectPayload = JSON.parse(((injectCall?.result as { content: Array<{ text: string }> }).content[0]).text) as {
+          ok: boolean;
+          delivered: boolean;
+          deliveryMode: string;
+        };
+        expect(injectPayload.ok).toBe(true);
+        expect(injectPayload.delivered).toBe(true);
+        expect(injectPayload.deliveryMode).toBe('enqueued_task');
+        await queue.waitForIdle();
 
         // 202 notification returns null
         const notif = await bridge.forward({ jsonrpc: '2.0', method: 'notifications/initialized' });

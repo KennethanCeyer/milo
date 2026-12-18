@@ -859,6 +859,7 @@ export func App({ apiClient }: AppProps) {
           ...prev,
           vault: snap.vault ?? prev.vault,
           concurrency: snap.concurrency ?? prev.concurrency,
+          interSession: snap.interSession ?? prev.interSession,
           federation: snap.federation ?? prev.federation,
           activeTaskId: snap.activeTaskId,
           activeTaskIds: snap.activeTaskIds
@@ -879,9 +880,13 @@ export func App({ apiClient }: AppProps) {
       onJobWatchesUpdated: ({ watches: nextWatches }) => {
         setJobWatches(nextWatches);
       },
-      onSettingsUpdated: ({ concurrency: nextConcurrency }) => {
-        if (nextConcurrency) {
-          setStatus((prev) => (prev ? { ...prev, concurrency: nextConcurrency } : prev));
+      onSettingsUpdated: ({ concurrency: nextConcurrency, interSession: nextInterSession }) => {
+        if (nextConcurrency || nextInterSession) {
+          setStatus((prev) => (prev ? {
+            ...prev,
+            concurrency: nextConcurrency ?? prev.concurrency,
+            interSession: nextInterSession ?? prev.interSession
+          } : prev));
         }
       },
       onQueueUpdated: ({ tasks: nextTasks }) => {
@@ -1065,6 +1070,16 @@ export func App({ apiClient }: AppProps) {
     [sessions, activeSessionId]
   );
 
+  const parentSession = useMemo(
+    () => (activeSession?.parentSessionId ? sessions.find((s) => s.id === activeSession.parentSessionId) ?? null : null),
+    [sessions, activeSession]
+  );
+
+  const childBranches = useMemo(
+    () => (activeSession ? sessions.filter((s) => s.parentSessionId === activeSession.id) : []),
+    [sessions, activeSession]
+  );
+
   useEffect(() => {
     document.title = buildDocumentTitle(routeState.route, activeSession?.title ?? null);
   }, [routeState.route, activeSession?.title]);
@@ -1198,16 +1213,26 @@ export func App({ apiClient }: AppProps) {
     [outbox, activeSessionId]
   );
 
-  const handleSubmitComposer = async () => {
-    const text = composerText.trim() || (!steerMode && files.length ? 'Please review the attached files.' : '');
-    if (!text || !activeSession || sendingRef.current || modelUnavailable) return;
+  const handleSubmitComposer = async (forceSteer = false) => {
+    const useSteer = Boolean((forceSteer || steerMode) && activeTask);
+    if (useSteer && files.length > 0) {
+      if (activeSession) {
+        setSendError({
+          session: activeSession.id,
+          message: 'Steering supports text only. Remove attachments or press Alt+Enter to branch with attachments.'
+        });
+      }
+      return;
+    }
+    const text = composerText.trim() || (!useSteer && files.length ? 'Please review the attached files.' : '');
+    if (!text || !activeSession || sendingRef.current || (!useSteer && modelUnavailable)) return;
     sendingRef.current = true;
     setSending(true);
     setSendError(null);
     const clientRequestId = createClientRequestId();
     const hasFiles = files.length > 0;
     try {
-      if (steerMode && activeTask) {
+      if (useSteer && activeTask) {
         await api.steerTask(activeTask.id, text, clientRequestId);
         showToast('Steering sent');
         setSteerTarget(null);
@@ -1235,15 +1260,15 @@ export func App({ apiClient }: AppProps) {
         setEffortTrayOpen(false);
       }
       setComposerText('');
-      if (!activeTask || steerMode) jumpToLatest();
+      if (!activeTask || useSteer) jumpToLatest();
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Request failed';
       if (!hasFiles && isRetryableClientError(err)) {
         const pendingItem: OutboxItem = {
           id: clientRequestId,
-          kind: steerMode && activeTask ? 'steer' : 'enqueue',
+          kind: useSteer && activeTask ? 'steer' : 'enqueue',
           sessionId: activeSession.id,
-          taskId: steerMode && activeTask ? activeTask.id : undefined,
+          taskId: useSteer && activeTask ? activeTask.id : undefined,
           prompt: text,
           model,
           effort,
@@ -1260,6 +1285,65 @@ export func App({ apiClient }: AppProps) {
       } else {
         setSendError({ session: activeSession.id, message: formatErrorMessage(reason).summary });
       }
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleBranchComposer = async () => {
+    if (!activeSession || sendingRef.current) return;
+    const rawText = composerText.trim();
+    const hasFiles = files.length > 0;
+    const prompt = rawText || (hasFiles ? 'Please review the attached files.' : '');
+    if (prompt && modelUnavailable) return;
+
+    const sourceSessionId = activeSession.id;
+    sendingRef.current = true;
+    setSending(true);
+    setSendError(null);
+    try {
+      const encodedFiles = hasFiles ? await encodeFiles(files) : undefined;
+      const res = await api.branchSession(
+        sourceSessionId,
+        prompt
+          ? {
+              prompt,
+              model,
+              effort,
+              liveSearch,
+              attachments: encodedFiles
+            }
+          : {}
+      );
+      setSessions((prev) => {
+        const updatedParent = prev.map((s) =>
+          s.id === sourceSessionId ? { ...s, branchCount: (s.branchCount ?? 0) + 1 } : s
+        );
+        return [res.session, ...updatedParent.filter((s) => s.id !== res.session.id)];
+      });
+      if (res.task) {
+        queueRevision.current++;
+        const newTask = res.task;
+        setTasks((prev) => {
+          const existing = prev.find((t) => t.id === newTask.id);
+          if (existing && STATUS_RANK[existing.status] > STATUS_RANK[newTask.status]) {
+            return prev;
+          }
+          return [newTask, ...prev.filter((t) => t.id !== newTask.id)];
+        });
+      }
+      if (hasFiles) updateFiles([]);
+      setComposerText('');
+      setSteerTarget(null);
+      setEffortTrayOpen(false);
+      followLatest.current = true;
+      navigate({ tab: 'sessions', sessionId: res.session.id, filePath: null });
+      pulse('step');
+      showToast(res.task ? 'Branched session started' : 'Branched session created');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Branch failed';
+      setSendError({ session: sourceSessionId, message: formatErrorMessage(reason).summary });
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -1727,6 +1811,41 @@ export func App({ apiClient }: AppProps) {
 
         {inSessionView && (
           <div className="agent-stream" data-testid="agent-stream">
+            {(activeSession.parentSessionId || activeSession.parentSessionTitle || childBranches.length > 0) && (
+              <div className="session-lineage-bar" data-testid="session-branch-banner">
+                {(activeSession.parentSessionId || activeSession.parentSessionTitle) && (
+                  parentSession ? (
+                    <TapButton
+                      type="button"
+                      className="lineage-chip"
+                      data-testid="jump-parent-session-btn"
+                      onClick={() => navigate({ tab: 'sessions', sessionId: parentSession.id, filePath: null })}
+                    >
+                      <i className="ri-git-branch-line" aria-hidden="true" />
+                      <span>Branched from {parentSession.title}</span>
+                      <i className="ri-arrow-right-up-line" aria-hidden="true" />
+                    </TapButton>
+                  ) : (
+                    <span className="lineage-chip static">
+                      <i className="ri-git-branch-line" aria-hidden="true" />
+                      <span>Branched from {activeSession.parentSessionTitle ?? 'parent session'}</span>
+                    </span>
+                  )
+                )}
+                {childBranches.map((branch) => (
+                  <TapButton
+                    key={branch.id}
+                    type="button"
+                    className="lineage-chip child"
+                    data-testid={`jump-branch-btn-${branch.id}`}
+                    onClick={() => navigate({ tab: 'sessions', sessionId: branch.id, filePath: null })}
+                  >
+                    <i className="ri-git-branch-line" aria-hidden="true" />
+                    <span>{branch.title}</span>
+                  </TapButton>
+                ))}
+              </div>
+            )}
             {orderedTurns.length === 0 ? (
               !tasksLoaded ? (
                 <div className="session-turns-skeleton" data-testid="session-turns-loading" aria-busy="true" aria-label="Loading messages">
@@ -1928,13 +2047,34 @@ export func App({ apiClient }: AppProps) {
                 onChange={(e) => { setComposerText(e.target.value); setSendError(null); }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229.0 || e.repeat) return;
-                  const touch = window.matchMedia?.('(pointer: coarse)').matches;
-                  if (e.key === 'Enter' && !e.shiftKey && (!touch || e.metaKey || e.ctrlKey)) {
+                  if (e.key !== 'Enter' || e.shiftKey) return;
+                  if (e.altKey && !e.ctrlKey && !e.metaKey) {
                     e.preventDefault();
-                    if (!modelUnavailable) void handleSubmitComposer();
+                    void handleBranchComposer();
+                    return;
+                  }
+                  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+                    e.preventDefault();
+                    if (activeTask) {
+                      void handleSubmitComposer(true);
+                    } else if (!modelUnavailable) {
+                      void handleSubmitComposer(false);
+                    }
+                    return;
+                  }
+                  const touch = window.matchMedia?.('(pointer: coarse)').matches;
+                  if (!touch) {
+                    e.preventDefault();
+                    if (!modelUnavailable || steerMode) void handleSubmitComposer(false);
                   }
                 }}
-                placeholder={steerMode ? 'Guide the running task…' : pendingTotal ? 'Queue another request…' : 'Message Milo…'}
+                placeholder={
+                  steerMode
+                    ? 'Guide the running task…'
+                    : activeTask
+                      ? 'Queue next (Enter) · Steer (Ctrl/⌘+Enter) · Branch (Alt+Enter)…'
+                      : 'Message Milo… (Alt+Enter to branch)'
+                }
                 aria-label="Message input"
               />
 
@@ -1979,15 +2119,35 @@ export func App({ apiClient }: AppProps) {
                   )}
                 </div>
 
-                <button
-                  type="submit"
-                  className="composer-send"
-                  aria-label="Send"
-                  aria-busy={sending}
-                  disabled={sending || (!composerText.trim() && !files.length) || modelUnavailable}
-                >
-                  <i className={sending ? 'ri-loader-4-line spin' : steerMode ? 'ri-compass-3-line' : pendingTotal ? 'ri-play-list-add-line' : 'ri-arrow-up-line'} aria-hidden="true" />
-                </button>
+                <div className="composer-actions">
+                  <TapButton
+                    type="button"
+                    className="composer-branch-btn"
+                    data-testid="composer-branch-btn"
+                    aria-label="Branch session (Alt+Enter)"
+                    title="Branch into a new session with conversation context (Alt+Enter)"
+                    disabled={sending || (Boolean(composerText.trim() || files.length) && modelUnavailable)}
+                    onClick={() => void handleBranchComposer()}
+                  >
+                    <i className="ri-git-branch-line" aria-hidden="true" />
+                  </TapButton>
+                  <button
+                    type="submit"
+                    className="composer-send"
+                    aria-label="Send"
+                    title={
+                      steerMode
+                        ? 'Send steering'
+                        : activeTask
+                          ? 'Enter: Queue · Ctrl/⌘+Enter: Steer · Alt+Enter: Branch'
+                          : 'Enter: Send · Alt+Enter: Branch'
+                    }
+                    aria-busy={sending}
+                    disabled={sending || (!composerText.trim() && !files.length) || modelUnavailable}
+                  >
+                    <i className={sending ? 'ri-loader-4-line spin' : steerMode ? 'ri-compass-3-line' : pendingTotal ? 'ri-play-list-add-line' : 'ri-arrow-up-line'} aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -2157,6 +2317,9 @@ export func App({ apiClient }: AppProps) {
         }}
         onConcurrencyChange={(next) => {
           setStatus((prev) => (prev ? { ...prev, concurrency: next } : prev));
+        }}
+        onInterSessionChange={(next) => {
+          setStatus((prev) => (prev ? { ...prev, interSession: next } : prev));
         }}
         onOpenUsage={() => {
           setSettingsOpen(false);

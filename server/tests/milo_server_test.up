@@ -707,6 +707,11 @@ test "milo uplift server 2fa repo and project auto-sync routes" {
         ["PATCH", "/api/2fa/config"],
         ["GET", "/api/settings/concurrency"],
         ["PATCH", "/api/settings/concurrency"],
+        ["GET", "/api/settings/inter-session"],
+        ["PATCH", "/api/settings/inter-session"],
+        ["POST", "/api/sessions/s1/branch"],
+        ["GET", "/api/sessions/s1/branches"],
+        ["POST", "/api/sessions/s1/inject"],
         ["GET", "/api/providers"],
         ["GET", "/api/usage"],
         ["POST", "/api/queue/t1/retry-now"],
@@ -826,6 +831,7 @@ test "milo proxy wire builder and unavailable upstream coverage" {
     h["x-forwarded-proto"] = "https"
     h["x-milo-2fa-token"] = "tfa-tok"
     h["x-milo-2fa-code"] = "654321"
+    h["x-milo-session-id"] = "ses_origin_1"
     h["cookie"] = "a=b"
     h["content-type"] = "application/json"
     h["accept"] = "text/event-stream"
@@ -856,6 +862,7 @@ test "milo proxy wire builder and unavailable upstream coverage" {
     assertTrue(wire.contains("X-Client-Cert-Pem: PEMDATA"))
     assertTrue(wire.contains("X-Milo-2FA-Token: tfa-tok"))
     assertTrue(wire.contains("X-Milo-2FA-Code: 654321"))
+    assertTrue(wire.contains("X-Milo-Session-Id: ses_origin_1"))
     assertTrue(wire.contains("Range: bytes=0-10"))
     assertTrue(wire.contains("If-None-Match: \"etag\""))
     assertTrue(wire.contains("Last-Event-ID: 42"))

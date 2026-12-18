@@ -44,6 +44,11 @@ export interface SessionRecord {
   projectName: string;
   projectDirectory: string;
   title: string;
+  parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  branchedFromTaskId?: string | null;
+  branchedAt?: string | null;
+  branchCount?: number;
   createdAt: string;
   updatedAt: string;
   taskCount: number;
@@ -54,6 +59,28 @@ export interface SessionRecord {
   hostOs?: HostOs;
   peerId?: string | null;
   federatedActiveCount?: number;
+}
+
+export interface InterSessionSettings {
+  enabled: boolean;
+  allowEnqueueIfIdle: boolean;
+  maxPayloadChars: number;
+  maxHops: number;
+  maxPerMinutePerSource: number;
+  maxPerMinuteGlobal: number;
+  pairCooldownMs: number;
+  maxPendingPerTargetTask: number;
+}
+
+export interface BranchSessionInput {
+  title?: string;
+  fromTaskId?: string;
+  prompt?: string;
+  model?: string;
+  effort?: string;
+  liveSearch?: boolean;
+  thinkingBudget?: number;
+  attachments?: Array<{ name: string; data: string }>;
 }
 
 export interface TwoFactorStatus {
@@ -307,6 +334,7 @@ export interface DaemonStatusResponse {
   providers?: import('../utils/formatError').AgentProviderInfo[];
   twoFactor?: TwoFactorStatus;
   concurrency?: ConcurrencySettings;
+  interSession?: InterSessionSettings;
   federation?: FederationSummary;
   activeTaskId: string | null;
   activeTaskIds?: string[];
@@ -906,6 +934,38 @@ export class DaemonApiClient {
     });
   }
 
+  getInterSessionSettings(): Promise<{ interSession: InterSessionSettings }> {
+    return this.request('/api/settings/inter-session');
+  }
+
+  updateInterSessionSettings(patch: Partial<InterSessionSettings>): Promise<{ interSession: InterSessionSettings }> {
+    return this.request('/api/settings/inter-session', {
+      method: 'PATCH',
+      body: JSON.stringify(patch)
+    });
+  }
+
+  branchSession(parentSessionId: string, input: BranchSessionInput = {}): Promise<{ session: SessionRecord; task: TaskRecord | null }> {
+    return this.request(`/api/sessions/${encodeURIComponent(parentSessionId)}/branch`, {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+  }
+
+  listSessionBranches(parentSessionId: string): Promise<{ parentSessionId: string; branches: SessionRecord[] }> {
+    return this.request(`/api/sessions/${encodeURIComponent(parentSessionId)}/branches`);
+  }
+
+  injectSessionMessage(
+    targetSessionId: string,
+    input: { message: string; sourceSessionId?: string; mode?: 'auto' | 'steer_only' | 'enqueue' }
+  ): Promise<{ ok: boolean; delivered: boolean; deliveryMode?: string; targetTaskId?: string; blockedBy?: string; error?: string }> {
+    return this.request(`/api/sessions/${encodeURIComponent(targetSessionId)}/inject`, {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+  }
+
   renameSession(sessionId: string, title: string): Promise<{ session: SessionRecord }> {
     return this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'PATCH',
@@ -1102,6 +1162,7 @@ export class DaemonApiClient {
       jobWatches?: JobWatchSnapshot[];
       vault: VaultStatus;
       concurrency?: ConcurrencySettings;
+      interSession?: InterSessionSettings;
       federation?: FederationSummary;
       activeTaskId: string | null;
       activeTaskIds?: string[];
@@ -1111,7 +1172,7 @@ export class DaemonApiClient {
     onFederationUpdated?: (data: { federation: FederationSummary }) => void;
     onHostActionsUpdated?: (data: { actions: HostActionRecord[]; pendingCount: number }) => void;
     onJobWatchesUpdated?: (data: { watches: JobWatchSnapshot[]; activeCount: number }) => void;
-    onSettingsUpdated?: (data: { concurrency?: ConcurrencySettings }) => void;
+    onSettingsUpdated?: (data: { concurrency?: ConcurrencySettings; interSession?: InterSessionSettings }) => void;
     onTaskEvent?: (data: { taskId: string; event: TaskEventRecord }) => void;
     onVaultStatus?: (data: VaultStatus) => void;
     onConnectionChange?: (connected: boolean) => void;

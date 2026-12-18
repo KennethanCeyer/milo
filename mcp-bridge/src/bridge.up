@@ -19,6 +19,7 @@ export interface BridgeConfig {
   unlockKey?: string;
   twoFactorToken?: string;
   twoFactorCode?: string;
+  sessionId?: string;
 }
 
 export class MtlsMcpBridge {
@@ -31,11 +32,13 @@ export class MtlsMcpBridge {
   private unlockKey?: string;
   private twoFactorToken?: string;
   private twoFactorCode?: string;
+  private sessionId?: string;
 
   constructor(config: BridgeConfig) {
     this.serverUrl = new URL(config.serverUrl);
     this.twoFactorToken = config.twoFactorToken?.trim() || undefined;
     this.twoFactorCode = config.twoFactorCode?.trim() || undefined;
+    this.sessionId = config.sessionId?.trim() || undefined;
 
     const rawToken = config.deviceToken?.trim()
       || (config.tokenFilePath ? fs.readFileSync(config.tokenFilePath, 'utf8').trim() : '');
@@ -91,6 +94,9 @@ export class MtlsMcpBridge {
     }
     if (this.twoFactorCode) {
       headers['X-Milo-2FA-Code'] = this.twoFactorCode;
+    }
+    if (this.sessionId) {
+      headers['X-Milo-Session-Id'] = this.sessionId;
     }
 
     const isHttp = endpoint.protocol === 'http:';

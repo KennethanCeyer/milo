@@ -26,6 +26,7 @@ export interface McpAuthContext {
   internalAgent?: boolean;
   currentTaskId?: string;
   currentSessionId?: string | null;
+  sourceSessionId?: string | null;
   defaultModel?: string;
   defaultEffort?: string;
   notifyFingerprint?: string | null;
@@ -50,6 +51,8 @@ export const INTERNAL_AGENT_MCP_TOOLS = new Set([
   'project_auto_sync',
   'session_list',
   'session_create',
+  'session_branch',
+  'session_inject_message',
   'agent_enqueue_task',
   'agent_list_queue',
   'agent_get_task',
@@ -474,11 +477,12 @@ export const MCP_TOOLS = [
   },
   {
     name: 'session_list',
-    description: 'List Milo sessions and projects with live running/queued task counts.',
+    description: 'List Milo sessions and projects with parent branch lineage, branch counts, and live running/queued task counts.',
     inputSchema: {
       type: 'object',
       properties: {
         project: { type: 'string', description: 'Optional project name or directory substring filter' },
+        projectId: { type: 'string', description: 'Optional exact project ID filter' },
         limit: { type: 'number', description: 'Maximum sessions to return (default 50, max 200)' }
       }
     }
@@ -516,6 +520,38 @@ export const MCP_TOOLS = [
         hostOs: { type: 'string', enum: ['windows', 'macos', 'linux', 'cloud'], description: 'Optional execution host OS' },
         peerId: { type: 'string', description: 'Optional federated peer identifier' }
       }
+    }
+  },
+  {
+    name: 'session_branch',
+    description: 'Branch (fork) an existing Milo session under the same project, inheriting its conversation context up to the branch point, and optionally enqueueing a new prompt immediately.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Parent session ID to branch from (ses_...)' },
+        title: { type: 'string', description: 'Optional title for the new branched session' },
+        fromTaskId: { type: 'string', description: 'Optional task ID inside the parent session to branch from (defaults to latest completed turn)' },
+        prompt: { type: 'string', description: 'Optional prompt to immediately execute/enqueue in the newly branched session' },
+        model: { type: 'string', description: 'Optional agent model identifier when prompt is provided' },
+        effort: { type: 'string', description: 'Optional thinking effort when prompt is provided' },
+        liveSearch: { type: 'boolean', description: 'Allow live web search when prompt is provided' },
+        thinkingBudget: { type: 'number', description: 'Optional thinking token budget when prompt is provided' }
+      },
+      required: ['sessionId']
+    }
+  },
+  {
+    name: 'session_inject_message',
+    description: 'Deliver a concise, anti-loop/anti-bloat guarded cross-session steering or handoff message into another Milo session without blocking.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetSessionId: { type: 'string', description: 'Target session ID (ses_...)' },
+        message: { type: 'string', description: 'Concise actionable message to inject into the target session' },
+        sourceSessionId: { type: 'string', description: 'Optional sender session ID for provenance and ping-pong loop protection' },
+        mode: { type: 'string', description: 'Delivery mode: auto (steer running/queued else enqueue), steer_only, or enqueue' }
+      },
+      required: ['targetSessionId', 'message']
     }
   }
 ];
@@ -1052,17 +1088,21 @@ export class McpHandler {
       case 'session_list': {
         if (!this.db) throw new Error('Sessions database is unavailable');
         const filter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
+        const filterProjectId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
         const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
           ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit)))
           : 50.0;
         const allSessions = this.db.listSessions();
+        const byProjectId = filterProjectId
+          ? allSessions.filter((s) => s.projectId === filterProjectId)
+          : allSessions;
         const sessions = filter
-          ? allSessions.filter((s) =>
+          ? byProjectId.filter((s) =>
               s.projectName.toLowerCase().includes(filter) ||
               s.projectDirectory.toLowerCase().includes(filter) ||
               s.title.toLowerCase().includes(filter)
             )
-          : allSessions;
+          : byProjectId;
         return { sessions: sessions.slice(0, int(limit)), projects: this.db.listProjects() };
       }
       case 'agent_requeue_task': {
@@ -1118,6 +1158,62 @@ export class McpHandler {
         });
         this.queue.notifySessionsChanged();
         return { session };
+      }
+      case 'session_branch': {
+        if (!this.db) throw new Error('Sessions database is unavailable');
+        const parentSessionId = String(args.sessionId ?? '').trim();
+        if (!parentSessionId) throw new Error('sessionId is required');
+        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+        if (prompt) {
+          this.unlockVaultForAuth(auth);
+        }
+        const session = this.db.branchSession({
+          parentSessionId,
+          fromTaskId: typeof args.fromTaskId === 'string' ? args.fromTaskId : undefined,
+          title: typeof args.title === 'string' && args.title.trim()
+            ? args.title.trim()
+            : (prompt ? prompt.replace(/\s+/g, ' ').slice(0, 40) : undefined)
+        });
+        let task = null;
+        if (prompt) {
+          try {
+            task = this.queue.enqueue({
+              prompt,
+              clientCn: auth.clientCn,
+              sessionId: session.id,
+              model: typeof args.model === 'string' ? args.model : undefined,
+              liveSearch: args.liveSearch === true,
+              effort: typeof args.effort === 'string' ? args.effort : undefined,
+              thinkingBudget: typeof args.thinkingBudget === 'number' ? args.thinkingBudget : undefined
+            });
+          } catch (err) {
+            this.db.deleteSession(session.id);
+            throw err;
+          }
+        }
+        this.queue.notifySessionsChanged();
+        return { session: this.db.getSession(session.id) ?? session, task };
+      }
+      case 'session_inject_message': {
+        const targetSessionId = String(args.targetSessionId ?? '').trim();
+        const message = String(args.message ?? '');
+        const sourceSessionId =
+          (typeof args.sourceSessionId === 'string' && args.sourceSessionId.trim())
+            ? args.sourceSessionId.trim()
+            : (auth.sourceSessionId ?? auth.currentSessionId ?? null);
+        const rawMode = typeof args.mode === 'string' ? args.mode.trim() : '';
+        const mode = rawMode === 'steer_only' || rawMode === 'enqueue' ? rawMode : 'auto';
+        if (mode !== 'steer_only' && !this.vault.isUnlocked() && auth.unlockKey) {
+          this.unlockVaultForAuth(auth);
+        }
+        return this.queue.injectSessionMessage({
+          sourceSessionId,
+          sourceLabel: `mcp:${auth.clientCn}`,
+          targetSessionId,
+          message,
+          mode,
+          clientCn: auth.clientCn
+        });
       }
       default:
         throw new Error(`Unknown MCP tool: ${name}`);

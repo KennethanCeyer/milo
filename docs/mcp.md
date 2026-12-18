@@ -255,8 +255,10 @@ In addition to the core queue and workspace file tools, Milo exposes five dedica
 | `project_auto_sync` | none | `scanDir` (default `repos`), `maxDepth` (1-4, default `2`), `includeNonGit` (default `false`) | Scan workspace directories for Git repositories and automatically register every unregistered repository as a Milo project, broadcasting real-time `sessions_updated` SSE updates to mobile clients. |
 | `project_add` | `directory` | `name`, `createIfMissing` (default `false`) | Idempotently register a workspace directory as a Milo project (deriving `name` from the leaf folder if omitted). |
 | `project_list` | none | none | Return all currently registered Milo projects and their workspace directories. |
-| `session_list` | none | `project`, `limit` | List registered Milo sessions and projects with live running/queued task counts. |
+| `session_list` | none | `project`, `projectId`, `limit` | List registered Milo sessions and projects with parent branch lineage, branch counts, and live running/queued task counts. |
 | `session_create` | none | `projectId`, `projectName`, `projectDirectory`, `createProjectIfMissing`, `title` | Create a new chat session bound to a project, auto-resolved from `projectName`/`projectDirectory`, or as a top-level **General (No Project)** session when omitted. |
+| `session_branch` | `sessionId` | `title`, `fromTaskId`, `prompt`, `model`, `effort`, `liveSearch`, `thinkingBudget` | Fork an existing session under the same project, inheriting conversation context up to the branch point, and optionally enqueue a new prompt immediately. |
+| `session_inject_message` | `targetSessionId`, `message` | `sourceSessionId`, `mode` (`auto` \| `steer_only` \| `enqueue`) | Deliver a compact, anti-loop/anti-bloat guarded cross-session steering or handoff message into a sibling session without blocking. Set `MILO_SESSION_ID` in `mcp-bridge` to automatically attach `X-Milo-Session-Id` provenance headers. |
 
 ## Single-Writer Internal MCP Gateway (CLI Agents)
 
