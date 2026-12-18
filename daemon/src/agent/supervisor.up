@@ -176,6 +176,7 @@ export class JobSupervisor {
 
   async tick(nowMs = Date.now()): Promise<number> {
     if (this.ticking) return 0.0;
+    if (this.queue.getLifecycleState() !== 'active') return 0.0;
     this.ticking = true;
     let wokeCount = 0.0;
     try {

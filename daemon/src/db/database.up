@@ -15,7 +15,16 @@ import {
   type HostOs
 } from '../federation.js';
 import { AuthStore } from './auth-store.js';
-import { initializeDatabaseSchema, verifyDatabaseSchema } from './schema.js';
+import {
+  DEFAULT_WORKER_LEASE_KEY,
+  DEFAULT_WORKER_LEASE_TTL_MS,
+  WorkerLeaseStore
+} from './lease-store.js';
+import {
+  DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+  initializeDatabaseSchema,
+  verifyDatabaseSchema
+} from './schema.js';
 import {
   asTaskEventType,
   asTaskStatus,
@@ -25,6 +34,7 @@ import {
   normalizeHostActionStatus,
   normalizeJobWatchStatus,
   sanitizeErrorPatterns,
+  type AcquireWorkerLeaseResult,
   type AuthChallengeRecord,
   type AuthInviteRecord,
   type AuthSessionRecord,
@@ -55,22 +65,70 @@ import {
   type UpdateHostActionPatch,
   type UpdateJobWatchPatch,
   type UpsertHostActionInput,
-  type WebAuthnCredentialRecord
+  type WebAuthnCredentialRecord,
+  type WorkerLeaseRecord
 } from './types.js';
 
 export * from './types.js';
 
+export interface DaemonDatabaseOptions {
+  busyTimeoutMs?: number;
+}
+
 export class DaemonDatabase {
   private db: DatabaseSync;
   private authStore: AuthStore;
+  private leaseStore: WorkerLeaseStore;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, opts?: DaemonDatabaseOptions) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
+    const envBusyRaw = process.env.MILO_DB_BUSY_TIMEOUT_MS ?? process.env.AGY_DB_BUSY_TIMEOUT_MS;
+    const envBusy = envBusyRaw ? Number(envBusyRaw) : Number.NaN;
+    const busyTimeoutMs = opts?.busyTimeoutMs ?? (Number.isFinite(envBusy) && envBusy > 0.0 ? envBusy : DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
     this.db = new DatabaseSync(dbPath);
-    initializeDatabaseSchema(this.db);
+    initializeDatabaseSchema(this.db, busyTimeoutMs);
     this.authStore = new AuthStore(this.db);
+    this.leaseStore = new WorkerLeaseStore(this.db);
+  }
+
+  getBusyTimeoutMs(): number {
+    const row = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number } | undefined;
+    return Number(row?.timeout ?? row?.busy_timeout ?? 0);
+  }
+
+  getWorkerLease(leaseKey = DEFAULT_WORKER_LEASE_KEY): WorkerLeaseRecord | null {
+    return this.leaseStore.getLease(leaseKey);
+  }
+
+  countRunningTasksOwnedBy(ownerId: string): number {
+    return this.leaseStore.countRunningTasksOwnedBy(ownerId);
+  }
+
+  tryAcquireWorkerLease(input: {
+    ownerId: string;
+    pid: number;
+    slotPort?: number;
+    ttlMs?: number;
+    allowIdleTakeover?: boolean;
+    leaseKey?: string;
+    nowMs?: number;
+  }): AcquireWorkerLeaseResult {
+    return this.leaseStore.tryAcquire(input);
+  }
+
+  renewWorkerLease(
+    ownerId: string,
+    ttlMs = DEFAULT_WORKER_LEASE_TTL_MS,
+    leaseKey = DEFAULT_WORKER_LEASE_KEY,
+    nowMs = Date.now()
+  ): boolean {
+    return this.leaseStore.renew(ownerId, ttlMs, leaseKey, nowMs);
+  }
+
+  releaseWorkerLease(ownerId: string, leaseKey = DEFAULT_WORKER_LEASE_KEY): boolean {
+    return this.leaseStore.release(ownerId, leaseKey);
   }
 
   checkpointWal(): void {
@@ -478,21 +536,101 @@ export class DaemonDatabase {
 
   # ---- Tasks & Queue ----
 
-  recoverInterruptedTasks(): number {
+  recoverInterruptedTasks(opts?: { onlyOwnerId?: string }): number {
+    if (opts?.onlyOwnerId) {
+      const info = this.db
+        .prepare(`
+          UPDATE tasks
+          SET status = 'queued', started_at = NULL, next_retry_at = NULL, owner_id = NULL
+          WHERE status = 'running' AND owner_id = ?
+        `)
+        .run(opts.onlyOwnerId);
+      return Number(info.changes);
+    }
     const stmt = this.db.prepare(`
       UPDATE tasks
-      SET status = 'queued', started_at = NULL, next_retry_at = NULL
+      SET status = 'queued', started_at = NULL, next_retry_at = NULL, owner_id = NULL
       WHERE status = 'running'
     `);
     const info = stmt.run();
     return Number(info.changes);
   }
 
-  pauseTaskForRestart(id: string): TaskRecord | null {
-    this.db
-      .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL WHERE id = ? AND status = 'running'`)
-      .run(id);
+  claimTaskForExecution(id: string, ownerId: string): boolean {
+    const now = new Date().toISOString();
+    const info = this.db
+      .prepare(`
+        UPDATE tasks
+        SET status = 'running',
+            started_at = COALESCE(started_at, ?),
+            next_retry_at = NULL,
+            error = NULL,
+            owner_id = ?
+        WHERE id = ? AND status = 'queued'
+      `)
+      .run(now, ownerId, id);
+    return Number(info.changes) > 0.0;
+  }
+
+  pauseTaskForRestart(id: string, ownerId?: string): TaskRecord | null {
+    if (ownerId) {
+      this.db
+        .prepare(`
+          UPDATE tasks
+          SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL
+          WHERE id = ? AND status = 'running' AND (owner_id = ? OR owner_id IS NULL)
+        `)
+        .run(id, ownerId);
+    } else {
+      this.db
+        .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL WHERE id = ? AND status = 'running'`)
+        .run(id);
+    }
     return this.getTask(id);
+  }
+
+  pauseTasksOwnedBy(ownerId: string, taskIds: string[] = []): string[] {
+    const cleanIds = taskIds.filter((id) => typeof id === 'string' && id.trim().length > 0);
+    const paused: string[] = [];
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const candidates = new Set<string>();
+      const ownedRows = this.db
+        .prepare(`SELECT id FROM tasks WHERE status = 'running' AND owner_id = ?`)
+        .all(ownerId) as Array<{ id: string }>;
+      for (const r of ownedRows) {
+        candidates.add(String(r.id));
+      }
+      if (cleanIds.length > 0) {
+        const placeholders = cleanIds.map(() => '?').join(', ');
+        const idRows = this.db
+          .prepare(`SELECT id FROM tasks WHERE status = 'running' AND id IN (${placeholders}) AND (owner_id = ? OR owner_id IS NULL)`)
+          .all(...cleanIds, ownerId) as Array<{ id: string }>;
+        for (const r of idRows) {
+          candidates.add(String(r.id));
+        }
+      }
+      const updateStmt = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL
+        WHERE id = ? AND status = 'running' AND (owner_id = ? OR owner_id IS NULL)
+      `);
+      for (const id of candidates) {
+        const info = updateStmt.run(id, ownerId);
+        if (Number(info.changes) > 0.0) {
+          paused.push(id);
+        }
+      }
+      this.db.exec('COMMIT');
+      return paused;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        # ignore rollback error
+      }
+      throw err;
+    }
   }
 
   scheduleTaskRetry(id: string, nextRetryAt: string, lastError: string): TaskRecord | null {
@@ -504,7 +642,8 @@ export class DaemonDatabase {
             retry_count = retry_count + 1,
             next_retry_at = ?,
             last_error = ?,
-            error = NULL
+            error = NULL,
+            owner_id = NULL
         WHERE id = ?
       `)
       .run(nextRetryAt, lastError, id);
@@ -906,22 +1045,28 @@ export class DaemonDatabase {
     return Number(row.cnt);
   }
 
-  updateTaskStatus(id: string, status: TaskStatus, error: string | null = null): TaskRecord | null {
+  updateTaskStatus(id: string, status: TaskStatus, error: string | null = null, ownerId?: string | null): TaskRecord | null {
     const now = new Date().toISOString();
     if (status === 'running') {
-      this.db
-        .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL WHERE id = ?`)
-        .run(status, now, id);
+      if (ownerId !== undefined) {
+        this.db
+          .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL, owner_id = ? WHERE id = ?`)
+          .run(status, now, ownerId, id);
+      } else {
+        this.db
+          .prepare(`UPDATE tasks SET status = ?, started_at = COALESCE(started_at, ?), next_retry_at = NULL, error = NULL WHERE id = ?`)
+          .run(status, now, id);
+      }
     } else if (status === 'completed') {
       this.db
-        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, last_error = NULL, error = ? WHERE id = ?`)
+        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, last_error = NULL, error = ?, owner_id = NULL WHERE id = ?`)
         .run(status, now, error, id);
     } else if (status === 'failed' || status === 'cancelled') {
       this.db
-        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, error = ? WHERE id = ?`)
+        .prepare(`UPDATE tasks SET status = ?, completed_at = ?, next_retry_at = NULL, error = ?, owner_id = NULL WHERE id = ?`)
         .run(status, now, error, id);
     } else {
-      this.db.prepare(`UPDATE tasks SET status = ?, error = ? WHERE id = ?`).run(status, error, id);
+      this.db.prepare(`UPDATE tasks SET status = ?, error = ?, owner_id = NULL WHERE id = ?`).run(status, error, id);
     }
     return this.getTask(id);
   }
@@ -2230,6 +2375,7 @@ export class DaemonDatabase {
       maxRetries: Number(r.max_retries ?? 20),
       nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
       lastError: r.last_error ? String(r.last_error) : null,
+      ownerId: r.owner_id ? String(r.owner_id) : null,
       createdAt: String(r.created_at),
       startedAt: r.started_at ? String(r.started_at) : null,
       completedAt: r.completed_at ? String(r.completed_at) : null,

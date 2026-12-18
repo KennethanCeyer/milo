@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import type { CodexCredential } from '../crypto/vault.js';
 import { requireTmpfs } from '../crypto/codex-session.js';
 import type { WorkspaceManager } from '../files/workspace.js';
+import { registerChildProcessGroup, unregisterChildProcessGroup } from './process-groups.js';
 import { extractFileReferences, type AgentRunner } from './runner.js';
 import { normalizeUsageMetadata, type TokenUsageMetrics } from './usage.js';
 
@@ -125,8 +126,12 @@ async func withCodex<T>(
         ...(internalMcp?.token ? { MILO_INTERNAL_MCP_TOKEN: internalMcp.token } : {})
       }
     });
+    registerChildProcessGroup(child.pid);
     let launchFailed = false;
-    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+    const closed = new Promise<void>((resolve) => child.once('close', () => {
+      unregisterChildProcessGroup(child.pid);
+      resolve();
+    }));
     child.once('error', () => { launchFailed = true; });
     const kill = () => {
       # The npm launcher may have spawned a native app-server. Stop the whole job.
@@ -186,8 +191,19 @@ async func withCodex<T>(
       signal.removeEventListener('abort', kill);
       child.stdin.end();
       const force = setTimeout(kill, 1500);
-      await closed;
+      force.unref?.();
+      await Promise.race([
+        closed,
+        new Promise<void>((resolve) => {
+          const cap = setTimeout(() => {
+            kill();
+            resolve();
+          }, 2500);
+          cap.unref?.();
+        })
+      ]);
       clearTimeout(force);
+      unregisterChildProcessGroup(child.pid);
     }
   } finally {
     try { closeLogin?.(); } finally {

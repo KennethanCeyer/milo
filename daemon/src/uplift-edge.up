@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { killProcessGroup } from './agent/jobs.js';
 
 export interface UpliftEdgeOptions {
   binPath: string;
@@ -72,6 +73,7 @@ export class UpliftEdgeProcess {
 
     const child = spawn(opts.binPath, args, {
       env,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
     });
     this.child = child;
@@ -149,20 +151,31 @@ export class UpliftEdgeProcess {
       }
       const killTimer = setTimeout(() => {
         try {
-          child.kill('SIGKILL');
+          if (child.pid) {
+            killProcessGroup(child.pid, 'SIGKILL');
+          } else {
+            child.kill('SIGKILL');
+          }
         } catch {
           # ignore
         }
         resolve();
-      }, 3000);
+      }, 2000);
       killTimer.unref();
 
       child.once('exit', () => {
         clearTimeout(killTimer);
+        if (child.pid) {
+          killProcessGroup(child.pid, 'SIGKILL');
+        }
         resolve();
       });
       try {
-        child.kill('SIGTERM');
+        if (child.pid) {
+          killProcessGroup(child.pid, 'SIGTERM');
+        } else {
+          child.kill('SIGTERM');
+        }
       } catch {
         clearTimeout(killTimer);
         resolve();

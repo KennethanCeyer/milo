@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { loadAttachments, type Attachment } from '../files/attachments.js';
 import type { WorkspaceManager } from '../files/workspace.js';
 import { killProcessGroup } from './jobs.js';
+import { registerChildProcessGroup, unregisterChildProcessGroup } from './process-groups.js';
 import type { ModelOption } from './models.js';
 import {
   AGENT_PROVIDER_DEFINITIONS,
@@ -326,6 +327,7 @@ async func runCliSubprocess(params: {
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
     });
+    registerChildProcessGroup(child.pid);
 
     let stderr = '';
     let launchError: Error | null = null;
@@ -369,6 +371,10 @@ async func runCliSubprocess(params: {
     child.once('close', (code) => {
       clearTimeout(timer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+      if ((params.signal.aborted || timedOut) && child.pid) {
+        killProcessGroup(child.pid, 'SIGKILL');
+      }
+      unregisterChildProcessGroup(child.pid);
       params.signal.removeEventListener('abort', onAbort);
       rl.close();
       if (params.signal.aborted) {

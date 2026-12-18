@@ -58,7 +58,10 @@ func miloAuthGuard(c: Context) -> nil {
         return
     }
 
-    if (c.path() == "/internal/handoff/export" || c.path() == "/internal/handoff/import") && c.method() == "POST" {
+    if (
+        ((c.path() == "/internal/handoff/export" || c.path() == "/internal/handoff/import" || c.path() == "/internal/lifecycle/drain" || c.path() == "/internal/lifecycle/activate") && c.method() == "POST") ||
+        (c.path() == "/internal/lifecycle/status" && c.method() == "GET")
+    ) {
         c.setLocal("auth.mode", "internal")
         c.setLocal("client.key", "internal:handoff")
         return

@@ -1,7 +1,16 @@
+import crypto from 'node:crypto';
 import { isCodex } from '../agent/models.js';
+import { terminateAllTrackedProcessGroups } from '../agent/process-groups.js';
 import { detectModelProvider, validateModelId } from '../agent/providers.js';
 import { EventEmitter } from 'node:events';
-import type { DaemonDatabase, TaskDetail, TaskEventRecord, TaskRecord, SteeringRecord } from '../db/database.js';
+import type {
+  DaemonDatabase,
+  SteeringRecord,
+  TaskDetail,
+  TaskEventRecord,
+  TaskRecord,
+  WorkerLeaseRecord
+} from '../db/database.js';
 import {
   buildFederationSummary,
   formatFederationPromptContext,
@@ -48,6 +57,32 @@ export interface DaemonStreamEvent {
   data: Record<string, unknown>;
 }
 
+export type DaemonLifecycleState = 'standby' | 'active' | 'draining' | 'drained';
+
+export interface DaemonLifecycleStatus {
+  state: DaemonLifecycleState;
+  instanceId: string;
+  slotPort: number;
+  activeTasks: number;
+  activeTaskIds: string[];
+  lease: WorkerLeaseRecord | null;
+  leaseHeldBySelf: boolean;
+}
+
+export interface ActivateWorkerResult {
+  activated: boolean;
+  state: DaemonLifecycleState;
+  recoveredTasks: number;
+  reason?: string;
+  lease: WorkerLeaseRecord | null;
+}
+
+export interface GracefulDrainResult {
+  drained: boolean;
+  pausedTaskIds: string[];
+  terminatedProcessGroups: number;
+}
+
 export interface QueueManagerOptions {
   db: DaemonDatabase;
   vault: RuntimeKeyVault;
@@ -74,6 +109,14 @@ export interface QueueManagerOptions {
   federationAuditPath?: string | null;
   /** Optional loopback single-writer InternalMcpGateway for CLI-agent subprocesses. */
   internalMcp?: InternalMcpGateway;
+  /** Optional deterministic owner identifier for SQLite single-writer worker lease. */
+  instanceId?: string;
+  /** Optional listening slot port (e.g. 9001 or 9002) recorded in worker lease diagnostics. */
+  slotPort?: number;
+  /** When true, boot in passive standby mode without acquiring the worker lease or running recovery until activate() is called. */
+  startInStandby?: boolean;
+  /** Worker lease TTL in milliseconds (default 30000ms). */
+  workerLeaseTtlMs?: number;
 }
 
 interface ActiveWorker {
@@ -111,12 +154,19 @@ export class QueueManager extends EventEmitter {
   private interSession: InterSessionCoordinator;
   private federationAuditPath: string | null;
   private internalMcp?: InternalMcpGateway;
+  private instanceId: string;
+  private slotPort: number;
+  private workerLeaseTtlMs: number;
+  private lifecycleState: DaemonLifecycleState = 'standby';
 
   private activeWorkers = new Map<string, ActiveWorker>();
   private pendingSteeringCounts = new Map<string, number>();
   private retryTimer: NodeJS.Timeout | null = null;
+  private leaseHeartbeatTimer: NodeJS.Timeout | null = null;
   private draining = false;
   private shuttingDownForRestart = false;
+  private drainPromise: Promise<GracefulDrainResult> | null = null;
+  private lastDrainResult: GracefulDrainResult | null = null;
   private idleResolvers: Array<() => void> = [];
 
   constructor(opts: QueueManagerOptions) {
@@ -149,8 +199,143 @@ export class QueueManager extends EventEmitter {
     this.defaultMaxTaskRetries = Math.max(0.0, Math.min(100.0, opts.defaultMaxTaskRetries ?? 20.0));
     this.federationAuditPath = opts.federationAuditPath ?? null;
     this.internalMcp = opts.internalMcp;
-    this.db.recoverInterruptedTasks();
+    this.slotPort = Math.trunc(opts.slotPort ?? 0);
+    this.workerLeaseTtlMs = Math.max(1000.0, Math.min(300_000.0, opts.workerLeaseTtlMs ?? 30_000.0));
+    this.instanceId =
+      opts.instanceId?.trim() ||
+      `inst_${this.slotPort}_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
+
+    if (opts.startInStandby) {
+      this.lifecycleState = 'standby';
+    } else {
+      const leaseRes = this.db.tryAcquireWorkerLease({
+        ownerId: this.instanceId,
+        pid: process.pid,
+        slotPort: this.slotPort,
+        ttlMs: this.workerLeaseTtlMs
+      });
+      if (leaseRes.acquired) {
+        this.lifecycleState = 'active';
+        this.startLeaseHeartbeat();
+        this.db.recoverInterruptedTasks();
+        this.scheduleRetryWakeup();
+      } else {
+        # Another live daemon instance holds the worker lease (e.g. during Blue-Green cutover):
+        # enter passive standby without touching running tasks so split-brain recovery never occurs.
+        this.lifecycleState = 'standby';
+      }
+    }
+  }
+
+  getInstanceId(): string {
+    return this.instanceId;
+  }
+
+  getLifecycleState(): DaemonLifecycleState {
+    return this.lifecycleState;
+  }
+
+  getLifecycleStatus(): DaemonLifecycleStatus {
+    const lease = this.db.getWorkerLease();
+    return {
+      state: this.lifecycleState,
+      instanceId: this.instanceId,
+      slotPort: this.slotPort,
+      activeTasks: this.activeWorkers.size,
+      activeTaskIds: this.getActiveTaskIds(),
+      lease,
+      leaseHeldBySelf: Boolean(lease && lease.ownerId === this.instanceId)
+    };
+  }
+
+  activate(opts?: { allowIdleTakeover?: boolean; triggerWork?: boolean }): ActivateWorkerResult {
+    if (this.lifecycleState === 'draining' || this.lifecycleState === 'drained') {
+      return {
+        activated: false,
+        state: this.lifecycleState,
+        recoveredTasks: 0,
+        reason: 'draining',
+        lease: this.db.getWorkerLease()
+      };
+    }
+
+    if (this.lifecycleState === 'active' && this.db.renewWorkerLease(this.instanceId, this.workerLeaseTtlMs)) {
+      this.startLeaseHeartbeat();
+      if (opts?.triggerWork !== false) {
+        this.triggerWorker();
+      }
+      return {
+        activated: true,
+        state: 'active',
+        recoveredTasks: 0,
+        lease: this.db.getWorkerLease()
+      };
+    }
+
+    const res = this.db.tryAcquireWorkerLease({
+      ownerId: this.instanceId,
+      pid: process.pid,
+      slotPort: this.slotPort,
+      ttlMs: this.workerLeaseTtlMs,
+      allowIdleTakeover: opts?.allowIdleTakeover ?? false
+    });
+    if (!res.acquired) {
+      this.lifecycleState = 'standby';
+      this.stopLeaseHeartbeat();
+      return {
+        activated: false,
+        state: 'standby',
+        recoveredTasks: 0,
+        reason: res.otherRunningTasks > 0 ? 'lease_busy' : 'lease_held',
+        lease: res.lease
+      };
+    }
+
+    this.lifecycleState = 'active';
+    this.startLeaseHeartbeat();
+    const recoveredTasks = this.db.recoverInterruptedTasks();
+    if (recoveredTasks > 0.0) {
+      this.broadcast('queue_updated', { tasks: this.db.listTasks() });
+      this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
+    }
     this.scheduleRetryWakeup();
+    if (opts?.triggerWork !== false) {
+      this.triggerWorker();
+    }
+    return {
+      activated: true,
+      state: 'active',
+      recoveredTasks,
+      lease: res.lease
+    };
+  }
+
+  private startLeaseHeartbeat(): void {
+    if (this.leaseHeartbeatTimer) return;
+    const intervalMs = Math.max(500.0, Math.min(10_000.0, Math.floor(this.workerLeaseTtlMs / 3.0)));
+    this.leaseHeartbeatTimer = setInterval(() => {
+      if (this.lifecycleState !== 'active' || this.draining) {
+        this.stopLeaseHeartbeat();
+        return;
+      }
+      try {
+        const renewed = this.db.renewWorkerLease(this.instanceId, this.workerLeaseTtlMs);
+        if (!renewed) {
+          this.lifecycleState = 'standby';
+          this.stopLeaseHeartbeat();
+        }
+      } catch {
+        # DB may be temporarily busy or closed during shutdown
+      }
+    }, intervalMs);
+    this.leaseHeartbeatTimer.unref?.();
+  }
+
+  private stopLeaseHeartbeat(): void {
+    if (this.leaseHeartbeatTimer) {
+      clearInterval(this.leaseHeartbeatTimer);
+      this.leaseHeartbeatTimer = null;
+    }
   }
 
   setInternalMcpGateway(gateway: InternalMcpGateway | undefined): void {
@@ -481,7 +666,7 @@ export class QueueManager extends EventEmitter {
 
   private scheduleRetryWakeup(): void {
     this.clearRetryTimer();
-    if (this.draining) return;
+    if (this.draining || this.lifecycleState !== 'active') return;
     const soonest = this.db.getSoonestRetryAt();
     if (!soonest) return;
     const targetMs = Date.parse(soonest);
@@ -495,13 +680,21 @@ export class QueueManager extends EventEmitter {
   }
 
   triggerWorker(): void {
-    if (this.draining || !this.vault.isUnlocked()) return;
+    if (this.draining || this.lifecycleState !== 'active' || !this.vault.isUnlocked()) return;
+    if (!this.db.renewWorkerLease(this.instanceId, this.workerLeaseTtlMs)) {
+      this.lifecycleState = 'standby';
+      this.stopLeaseHeartbeat();
+      return;
+    }
 
     while (this.activeWorkers.size < this.maxConcurrentSessions) {
       const busySessions = Array.from(this.activeWorkers.values(), (w) => w.sessionKey);
       const codexBusy = !this.allowConcurrentCodex && Array.from(this.activeWorkers.values()).some((w) => w.codex);
       const next = this.db.getNextQueuedTask(busySessions, codexBusy);
       if (!next) break;
+      if (!this.db.claimTaskForExecution(next.id, this.instanceId)) {
+        break;
+      }
 
       const sessionKey = next.sessionId ?? '__global__';
       const controller = new AbortController();
@@ -512,7 +705,6 @@ export class QueueManager extends EventEmitter {
         codex: isCodex(next.model)
       };
       this.activeWorkers.set(next.id, worker);
-      this.db.updateTaskStatus(next.id, 'running');
       this.emitTaskEvent(next.id, 'status', {
         status: 'running',
         ...(next.retryCount > 0 ? { resumedAttempt: next.retryCount + 1 } : {})
@@ -532,10 +724,25 @@ export class QueueManager extends EventEmitter {
     });
   }
 
-  async beginGracefulDrain(timeoutMs = 15_000): Promise<void> {
+  async beginGracefulDrain(timeoutMs = 15_000): Promise<GracefulDrainResult> {
+    if (this.lastDrainResult) {
+      return this.lastDrainResult;
+    }
+    if (this.drainPromise) {
+      return await this.drainPromise;
+    }
+    this.drainPromise = this.performGracefulDrain(timeoutMs);
+    return await this.drainPromise;
+  }
+
+  private async performGracefulDrain(timeoutMs: number): Promise<GracefulDrainResult> {
     this.draining = true;
     this.shuttingDownForRestart = true;
+    this.lifecycleState = 'draining';
     this.clearRetryTimer();
+    this.stopLeaseHeartbeat();
+
+    const ownedTaskIds = Array.from(this.activeWorkers.keys());
     for (const worker of this.activeWorkers.values()) {
       worker.controller.abort('DAEMON_SHUTDOWN');
     }
@@ -548,10 +755,33 @@ export class QueueManager extends EventEmitter {
         })
       ]);
     }
-    # Ensure any still-running tasks are cleanly returned to queued state before DB close
-    this.db.recoverInterruptedTasks();
+
+    const terminatedProcessGroups = await terminateAllTrackedProcessGroups(1000.0);
+    # Strictly re-queue ONLY tasks owned by this instance / activeWorkers so another live slot is never disrupted
+    const pausedFromDb = this.db.pauseTasksOwnedBy(this.instanceId, ownedTaskIds);
+    const pausedSet = new Set<string>();
+    for (const id of pausedFromDb) {
+      pausedSet.add(id);
+    }
+    for (const id of ownedTaskIds) {
+      const cur = this.db.getTask(id);
+      if (cur && cur.status === 'queued') {
+        pausedSet.add(id);
+      }
+    }
+
+    this.db.releaseWorkerLease(this.instanceId);
     this.db.checkpointWal();
     this.vault.lock();
+    this.lifecycleState = 'drained';
+
+    const result: GracefulDrainResult = {
+      drained: true,
+      pausedTaskIds: Array.from(pausedSet),
+      terminatedProcessGroups
+    };
+    this.lastDrainResult = result;
+    return result;
   }
 
   private async runWorker(task: TaskRecord, worker: ActiveWorker): Promise<void> {
@@ -743,7 +973,7 @@ export class QueueManager extends EventEmitter {
       const isCancelled = !isShutdownPause && (controller.signal.aborted || current?.status === 'cancelled');
       if (isShutdownPause) {
         if (current && current.status === 'running') {
-          this.db.pauseTaskForRestart(task.id);
+          this.db.pauseTaskForRestart(task.id, this.instanceId);
           this.emitTaskEvent(task.id, 'status', { status: 'queued', reason: 'paused_for_restart' });
         }
       } else if (isCancelled) {

@@ -53,7 +53,11 @@ jobs:
       - run: npm run test:coverage
       - run: npm run test:ios-core
       - name: Run infra/gcp Blue-Green deploy & rollback tests
-        run: bash infra/gcp/test-deploy-release.sh
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -x infra/gcp/common.sh infra/gcp/blue-green-reload.sh infra/gcp/deploy-release.sh infra/gcp/promote-staged-release.sh infra/gcp/self-heal.sh infra/gcp/test-deploy-release.sh
+          fi
+          bash infra/gcp/test-deploy-release.sh
       - name: Build milo.uplang.dev website
         working-directory: website
         run: |
@@ -74,9 +78,11 @@ jobs:
             daemon/dist \
             daemon/package.json \
             mobile/dist \
+            infra/gcp/common.sh \
             infra/gcp/blue-green-reload.sh \
             infra/gcp/deploy-release.sh \
-            infra/gcp/promote-staged-release.sh
+            infra/gcp/promote-staged-release.sh \
+            infra/gcp/self-heal.sh
           (cd /tmp/milo-release-bundle && sha256sum milo-update.tar.gz > milo-update.tar.gz.sha256)
           cp infra/gcp/deploy-release.sh /tmp/milo-release-bundle/deploy-release.sh
           chmod +x /tmp/milo-release-bundle/deploy-release.sh

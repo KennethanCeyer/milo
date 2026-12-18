@@ -35,6 +35,17 @@ async func main(): Promise<void> {
   const autoLockOnDrain = getEnvFirst(['MILO_AUTO_LOCK_ON_DRAIN', 'AGY_AUTO_LOCK_ON_DRAIN'], 'true') !== 'false';
   const maxConcurrentSessions = Number(getEnvFirst(['MILO_MAX_CONCURRENT_SESSIONS', 'AGY_MAX_CONCURRENT_SESSIONS'], '7'));
   const allowConcurrentCodex = getEnvFirst(['MILO_ALLOW_CONCURRENT_CODEX', 'AGY_ALLOW_CONCURRENT_CODEX'], 'true') !== 'false';
+  const standbyBootFlag = path.join(dataDir, `.standby-boot-${port}`);
+  let startInStandby = getEnvFirst(['MILO_START_STANDBY', 'AGY_START_STANDBY'], '0') === '1';
+  if (fs.existsSync(standbyBootFlag)) {
+    startInStandby = true;
+    try {
+      fs.unlinkSync(standbyBootFlag);
+    } catch {
+      # Flag cleanup is best-effort; blue-green-reload.sh also cleans up
+    }
+  }
+  const workerLeaseTtlRaw = Number(getEnvFirst(['MILO_WORKER_LEASE_TTL_MS', 'AGY_WORKER_LEASE_TTL_MS'], '30000'));
 
   const vault = RuntimeKeyVault.fromFile(vaultPath);
   const vaultInfo = vault.getStatus();
@@ -80,7 +91,10 @@ async func main(): Promise<void> {
     autoLockOnDrain,
     maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7,
     allowConcurrentCodex,
-    federationAuditPath: path.join(dataDir, '.local', 'state', 'milo-federation', 'audit.jsonl')
+    federationAuditPath: path.join(dataDir, '.local', 'state', 'milo-federation', 'audit.jsonl'),
+    slotPort: port,
+    startInStandby,
+    workerLeaseTtlMs: Number.isFinite(workerLeaseTtlRaw) && workerLeaseTtlRaw >= 1000.0 ? workerLeaseTtlRaw : 30_000.0
   });
   const supervisorTickMs = Number(getEnvFirst(['MILO_SUPERVISOR_TICK_MS', 'AGY_SUPERVISOR_TICK_MS'], '10000'));
   const supervisor = new JobSupervisor({
@@ -90,7 +104,9 @@ async func main(): Promise<void> {
     vault,
     tickMs: Number.isFinite(supervisorTickMs) && supervisorTickMs >= 1000.0 ? supervisorTickMs : 10_000.0
   });
-  supervisor.start();
+  if (queue.getLifecycleState() === 'active') {
+    supervisor.start();
+  }
 
   const trustedProxySecret = getEnvFirst(['MILO_TRUSTED_PROXY_SECRET', 'AGY_TRUSTED_PROXY_SECRET']);
   let tls: { key: Buffer; cert: Buffer; ca: Buffer } | undefined;
@@ -196,6 +212,8 @@ async func main(): Promise<void> {
       port: bound.port,
       webServer: upliftEdge ? 'uplift' : 'node-http',
       mode: tls ? 'direct-mtls' : 'proxy-mtls',
+      lifecycleState: queue.getLifecycleState(),
+      instanceId: queue.getInstanceId(),
       internalMcpUrl,
       vaultUnlocked: vault.isUnlocked(),
       workspaceDir
@@ -206,17 +224,23 @@ async func main(): Promise<void> {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(JSON.stringify({ msg: 'Graceful shutdown initiated', signal }));
+    console.log(JSON.stringify({ msg: 'Graceful shutdown initiated', signal, instanceId: queue.getInstanceId() }));
     securityMonitor.stop();
     federationSync.stop();
     supervisor.stop();
     await upliftEdge?.stop();
     await server.close();
-    await queue.beginGracefulDrain(15_000);
+    const drainRes = await queue.beginGracefulDrain(15_000);
     await internalMcp.close();
     await push?.drain();
     db.close();
-    console.log(JSON.stringify({ msg: 'Shutdown complete; vault memory zeroized' }));
+    console.log(
+      JSON.stringify({
+        msg: 'Shutdown complete; vault memory zeroized',
+        pausedTasks: drainRes.pausedTaskIds.length,
+        terminatedProcessGroups: drainRes.terminatedProcessGroups
+      })
+    );
     process.exit(0);
   };
 

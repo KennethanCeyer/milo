@@ -1,85 +1,76 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zero-downtime Blue-Green reload script for Milo Daemon on GCP VM.
-# Supports two safe modes:
-#   1. Idle Blue-Green swap (RUNNING_COUNT == 0):
-#      Exports AEAD-sealed RAM Vault handoff (if unlocked), starts standby slot (9001 <-> 9002),
-#      verifies /internal/health, imports RAM Vault into standby slot, atomically swaps Nginx
-#      upstream, reloads Nginx (0 dropped connections), then drains old slot.
-#   2. Zero-loss Checkpoint-Resume + RAM Vault Handoff swap (RUNNING_COUNT > 0 when live slot
-#      advertises supportsVaultHandoff=true and AGY_TRUSTED_PROXY_SECRET is available):
-#      Exports AEAD-sealed RAM Vault envelope into RAM (never disk), sends SIGTERM to old slot so
-#      beginGracefulDrain checkpoints all active tasks back to SQLite 'queued' with full turn
-#      history, boots new slot, verifies /internal/health, imports RAM Vault envelope so tasks
-#      immediately resume across all parallel slots, and atomically reloads Nginx.
-#   3. Legacy fallback (RUNNING_COUNT > 0 and live slot lacks supportsVaultHandoff or
-#      MILO_GRACEFUL_CHECKPOINT_SWAP=0): refuses swap (exit 2) unless MILO_FORCE_RELOAD=1.
+# Zero-downtime, zero-502 Blue-Green reload script for Milo Daemon on GCP VM.
+#
+# Cutover sequence (both idle and active-task checkpoint modes):
+#   1. Acquire .deploy.lock (if not already held by parent deploy-release.sh) so watchdog never races.
+#   2. Export AEAD-sealed RAM Vault handoff envelope from CURRENT_PORT into shell memory (never disk).
+#   3. Boot NEXT_PORT FIRST in automatic standby mode (CURRENT_PORT still holds SQLite worker lease,
+#      so NEXT_PORT serves HTTP/SSE without touching CURRENT_PORT's running tasks).
+#   4. Verify NEXT_PORT /internal/health (on failure, abort cleanly — CURRENT_PORT was never stopped).
+#   5. Pre-import RAM Vault into standby NEXT_PORT with activate=false (zero vault-locked UI flicker).
+#   6. Atomically swap Nginx upstream to NEXT_PORT and reload Nginx (ZERO 502 Bad Gateway window).
+#   7. Gracefully drain CURRENT_PORT (/internal/lifecycle/drain -> scoped checkpoint + process-group
+#      cleanup + worker lease release) and stop/disable CURRENT_PORT.
+#   8. Activate NEXT_PORT (/internal/lifecycle/activate) so it acquires the SQLite worker lease and
+#      immediately resumes all checkpointed and queued tasks across parallel slots.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OPT_DIR="${MILO_OPT_DIR:-/opt/antigravity-remote}"
+
+# shellcheck source=infra/gcp/common.sh
+if [ -f "${SCRIPT_DIR}/common.sh" ]; then
+  source "${SCRIPT_DIR}/common.sh"
+elif [ -f "${OPT_DIR}/infra/common.sh" ]; then
+  source "${OPT_DIR}/infra/common.sh"
+else
+  echo "ERROR: Missing Milo infra helper library common.sh" >&2
+  exit 1
+fi
 
 DB_PATH="${MILO_DB_PATH:-/var/lib/agy-daemon/daemon.sqlite}"
+DATA_DIR="${MILO_DATA_DIR:-$(dirname "$DB_PATH")}"
+UPSTREAM_INC="${MILO_UPSTREAM_INC:-/etc/nginx/conf.d/agy-upstream.inc}"
+DEPLOY_LOCK="${MILO_DEPLOY_LOCK:-${OPT_DIR}/.deploy.lock}"
 FORCE_RELOAD="${MILO_FORCE_RELOAD:-0}"
 IDLE_SETTLE_SEC="${MILO_IDLE_SETTLE_SEC:-3}"
 GRACEFUL_CHECKPOINT_SWAP="${MILO_GRACEFUL_CHECKPOINT_SWAP:-1}"
+HEALTH_ATTEMPTS="${MILO_HEALTH_ATTEMPTS:-30}"
+HEALTH_SLEEP_SEC="${MILO_HEALTH_SLEEP_SEC:-0.5}"
 
-query_task_counts() {
-  if [ ! -f "$DB_PATH" ]; then
-    echo "0 0"
-    return 0
-  fi
-  node --no-warnings -e '
-    const fs = require("node:fs");
-    const dbPath = process.argv[1];
-    if (!fs.existsSync(dbPath)) { console.log("0 0"); process.exit(0); }
-    const { DatabaseSync } = require("node:sqlite");
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type=\x27table\x27 AND name=\x27tasks\x27").get();
-    if (!has) { db.close(); console.log("0 0"); process.exit(0); }
-    const running = Number((db.prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status=\x27running\x27").get() || {}).cnt || 0);
-    const queued = Number((db.prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status=\x27queued\x27").get() || {}).cnt || 0);
-    db.close();
-    console.log(running + " " + queued);
-  ' "$DB_PATH"
+log() {
+  milo_log "milo-blue-green" "$*"
 }
 
-resolve_proxy_secret() {
-  if [ -n "${MILO_PROXY_SECRET:-}" ]; then
-    printf "%s" "$MILO_PROXY_SECRET"
-    return 0
+# Serialize standalone invocations against self-heal.sh and concurrent deploys
+if [ "${MILO_DEPLOY_LOCK_HELD:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
+  mkdir -p "$(dirname "$DEPLOY_LOCK")"
+  exec 9>"$DEPLOY_LOCK"
+  if ! flock -w 120 9; then
+    echo "ERROR: Timed out waiting for deploy lock ${DEPLOY_LOCK}" >&2
+    exit 1
   fi
-  local secret=""
-  secret="$(grep -hoE 'AGY_TRUSTED_PROXY_SECRET=[^[:space:]"'\'']+' \
-    /etc/systemd/system/agy-daemon@.service \
-    /etc/systemd/system/agy-daemon@.service.d/*.conf 2>/dev/null \
-    | tail -n1 | cut -d= -f2- || true)"
-  printf "%s" "$secret"
-}
-
-CURRENT_PORT="${MILO_CURRENT_PORT:-$(grep -oE '900[12]' /etc/nginx/conf.d/agy-upstream.inc 2>/dev/null | head -n1 || echo "9001")}"
-if [ "$CURRENT_PORT" = "9001" ]; then
-  NEXT_PORT="9002"
-else
-  NEXT_PORT="9001"
+  export MILO_DEPLOY_LOCK_HELD=1
 fi
 
-PROXY_SECRET="$(resolve_proxy_secret)"
+CURRENT_PORT="$(milo_detect_active_port "$UPSTREAM_INC")"
+NEXT_PORT="$(milo_other_port "$CURRENT_PORT")"
+PROXY_SECRET="$(milo_resolve_proxy_secret)"
+
 SUPPORTS_HANDOFF=0
-if [ -n "$PROXY_SECRET" ]; then
-  if curl -sf --max-time 2 "http://127.0.0.1:${CURRENT_PORT}/internal/health" 2>/dev/null | grep -q '"supportsVaultHandoff":true'; then
-    SUPPORTS_HANDOFF=1
-  fi
+if milo_slot_supports_handoff "$CURRENT_PORT" "$PROXY_SECRET" "$GRACEFUL_CHECKPOINT_SWAP"; then
+  SUPPORTS_HANDOFF=1
 fi
 
 CHECKPOINT_MODE=0
 if [ "$FORCE_RELOAD" != "1" ]; then
-  read -r RUNNING_COUNT QUEUED_COUNT <<< "$(query_task_counts)"
-  if [ "$RUNNING_COUNT" -eq 0 ] && [ "$QUEUED_COUNT" -gt 0 ] && [ "$IDLE_SETTLE_SEC" -gt 0 ]; then
-    sleep "$IDLE_SETTLE_SEC"
-    read -r RUNNING_COUNT QUEUED_COUNT <<< "$(query_task_counts)"
-  fi
+  COUNTS="$(milo_settle_task_counts "$DB_PATH" "$IDLE_SETTLE_SEC")"
+  read -r RUNNING_COUNT QUEUED_COUNT <<< "$COUNTS"
   if [ "$RUNNING_COUNT" -gt 0 ]; then
     if [ "$GRACEFUL_CHECKPOINT_SWAP" = "1" ] && [ "$SUPPORTS_HANDOFF" = "1" ]; then
       CHECKPOINT_MODE=1
-      echo "Zero-loss checkpoint-resume Blue-Green swap: ${RUNNING_COUNT} running (${QUEUED_COUNT} queued) with RAM Vault handoff."
+      log "Zero-502 checkpoint-resume Blue-Green swap: ${RUNNING_COUNT} running (${QUEUED_COUNT} queued) with RAM Vault handoff."
     else
       echo "ABORT: Refusing Blue-Green slot swap while ${RUNNING_COUNT} task(s) are running (${QUEUED_COUNT} queued)." >&2
       echo "       Use deploy-release.sh to stage for zero-kill automatic promotion, or set MILO_FORCE_RELOAD=1." >&2
@@ -88,95 +79,100 @@ if [ "$FORCE_RELOAD" != "1" ]; then
   fi
 fi
 
-# Export AEAD-sealed RAM Vault handoff envelope strictly in shell memory (never written to disk)
+# 1. Export AEAD-sealed RAM Vault handoff envelope strictly in shell memory (never written to disk)
 HANDOFF_JSON=""
 if [ "$SUPPORTS_HANDOFF" = "1" ] && [ -n "$PROXY_SECRET" ]; then
-  HANDOFF_JSON="$(curl -sf --max-time 5 -X POST \
-    -H "x-proxy-secret: ${PROXY_SECRET}" \
-    "http://127.0.0.1:${CURRENT_PORT}/internal/handoff/export" 2>/dev/null || true)"
-  if printf "%s" "$HANDOFF_JSON" | grep -q '"unlocked":true'; then
-    echo "Captured AEAD-sealed RAM Vault handoff envelope from slot ${CURRENT_PORT}."
+  if HANDOFF_JSON="$(milo_export_vault_handoff "$CURRENT_PORT" "$PROXY_SECRET")"; then
+    log "Captured AEAD-sealed RAM Vault handoff envelope from slot ${CURRENT_PORT}."
   else
     HANDOFF_JSON=""
   fi
 fi
 
-import_vault_handoff() {
-  local target_port="$1"
-  if [ -z "$HANDOFF_JSON" ] || [ -z "$PROXY_SECRET" ]; then
-    return 0
-  fi
-  if curl -sf --max-time 5 -X POST \
-    -H "content-type: application/json" \
-    -H "x-proxy-secret: ${PROXY_SECRET}" \
-    --data-binary "$HANDOFF_JSON" \
-    "http://127.0.0.1:${target_port}/internal/handoff/import" 2>/dev/null | grep -q '"imported":true'; then
-    echo "Restored RAM Vault unlock state into slot ${target_port} (tasks auto-resuming)."
-    return 0
-  fi
-  echo "WARNING: Failed to import RAM Vault handoff into slot ${target_port}." >&2
-  return 1
+log "Zero-502 Blue-Green deploy: active=${CURRENT_PORT} -> standby=${NEXT_PORT} (checkpoint_mode=${CHECKPOINT_MODE})"
+
+# 2. Boot NEXT_PORT FIRST in guaranteed standby mode (both via SQLite worker lease AND a one-shot
+#    boot flag for rolling upgrades from older daemons that did not write worker_leases yet).
+STANDBY_BOOT_FLAG="${DATA_DIR}/.standby-boot-${NEXT_PORT}"
+cleanup_standby_flag() {
+  rm -f "$STANDBY_BOOT_FLAG" 2>/dev/null || true
 }
-
-wait_slot_healthy() {
-  local port="$1"
-  local i
-  for i in $(seq 1 30); do
-    if curl -sf --max-time 3 "http://127.0.0.1:${port}/internal/health" | grep -q '"status":"ok"'; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  return 1
-}
-
-echo "Zero-downtime deploy: active=${CURRENT_PORT} -> next=${NEXT_PORT} (checkpoint_mode=${CHECKPOINT_MODE})"
-
-if [ "$CHECKPOINT_MODE" = "1" ]; then
-  # Stop outgoing slot first so SIGTERM runs queue.beginGracefulDrain() and writes clean checkpoints
-  # to SQLite before the new slot boots and claims checkpointed tasks (prevents dual-slot race).
-  echo "Gracefully checkpointing active tasks on slot ${CURRENT_PORT}..."
-  systemctl stop "agy-daemon@${CURRENT_PORT}.service" || true
+trap cleanup_standby_flag EXIT
+if [ -d "$DATA_DIR" ]; then
+  : > "$STANDBY_BOOT_FLAG" 2>/dev/null || true
+  chmod 644 "$STANDBY_BOOT_FLAG" 2>/dev/null || true
 fi
 
-systemctl enable --now "agy-daemon@${NEXT_PORT}.service"
-systemctl restart "agy-daemon@${NEXT_PORT}.service"
+"$MILO_SYSTEMCTL_CMD" enable --now "agy-daemon@${NEXT_PORT}.service"
+"$MILO_SYSTEMCTL_CMD" restart "agy-daemon@${NEXT_PORT}.service"
 
-if ! wait_slot_healthy "$NEXT_PORT"; then
-  echo "ERROR: Standby slot ${NEXT_PORT} failed health check; keeping ${CURRENT_PORT} live." >&2
-  systemctl stop "agy-daemon@${NEXT_PORT}.service" || true
-  if [ "$CHECKPOINT_MODE" = "1" ]; then
-    systemctl start "agy-daemon@${CURRENT_PORT}.service" || true
-    if wait_slot_healthy "$CURRENT_PORT"; then
-      import_vault_handoff "$CURRENT_PORT" || true
-    fi
-  fi
+if ! milo_wait_slot_healthy "$NEXT_PORT" "$HEALTH_ATTEMPTS" "$HEALTH_SLEEP_SEC"; then
+  echo "ERROR: Standby slot ${NEXT_PORT} failed health check; keeping ${CURRENT_PORT} live (zero downtime)." >&2
+  cleanup_standby_flag
+  "$MILO_SYSTEMCTL_CMD" stop "agy-daemon@${NEXT_PORT}.service" || true
+  "$MILO_SYSTEMCTL_CMD" disable "agy-daemon@${NEXT_PORT}.service" || true
+  HANDOFF_JSON=""
   exit 1
 fi
+cleanup_standby_flag
 
-# Restore unlocked RAM Vault into the healthy new slot before switching traffic
-import_vault_handoff "$NEXT_PORT" || true
+# 3. Pre-import RAM Vault into standby NEXT_PORT (activate=false) when supported so UI never flashes locked
+PRE_IMPORTED=0
+NEXT_SUPPORTS_LIFECYCLE=0
+if milo_slot_supports_lifecycle "$NEXT_PORT" "$PROXY_SECRET"; then
+  NEXT_SUPPORTS_LIFECYCLE=1
+fi
 
-# Atomic upstream swap + zero-downtime Nginx reload
-printf "server 127.0.0.1:%s;\n" "$NEXT_PORT" > /etc/nginx/conf.d/agy-upstream.inc.tmp
-mv /etc/nginx/conf.d/agy-upstream.inc.tmp /etc/nginx/conf.d/agy-upstream.inc
-nginx -t
-systemctl reload nginx
-
-if [ "$CHECKPOINT_MODE" != "1" ]; then
-  echo "Switched traffic to ${NEXT_PORT}. Gracefully draining old slot ${CURRENT_PORT}..."
-  sleep 2
-  if [ "$CURRENT_PORT" != "$NEXT_PORT" ]; then
-    systemctl stop "agy-daemon@${CURRENT_PORT}.service" || true
-    systemctl disable "agy-daemon@${CURRENT_PORT}.service" || true
+if [ -n "$HANDOFF_JSON" ] && [ "$NEXT_SUPPORTS_LIFECYCLE" = "1" ]; then
+  if milo_import_vault_handoff "$NEXT_PORT" "$PROXY_SECRET" "$HANDOFF_JSON" "false"; then
+    PRE_IMPORTED=1
+    log "Pre-loaded RAM Vault into standby slot ${NEXT_PORT} (workers paused until cutover drain completes)."
+  else
+    log "WARNING: Pre-import into standby slot ${NEXT_PORT} failed; will retry during activation."
   fi
-else
-  if [ "$CURRENT_PORT" != "$NEXT_PORT" ]; then
-    systemctl disable "agy-daemon@${CURRENT_PORT}.service" || true
+fi
+
+# 4. Atomic Nginx upstream swap + zero-downtime reload BEFORE stopping CURRENT_PORT (eliminates 502 gap)
+if ! milo_switch_nginx_upstream "$NEXT_PORT" "$UPSTREAM_INC"; then
+  echo "ERROR: Nginx upstream switch to ${NEXT_PORT} failed; restoring ${CURRENT_PORT} and aborting." >&2
+  milo_atomic_write_file "$UPSTREAM_INC" "$(printf "server 127.0.0.1:%s;\n" "$CURRENT_PORT")" || true
+  "$MILO_SYSTEMCTL_CMD" stop "agy-daemon@${NEXT_PORT}.service" || true
+  "$MILO_SYSTEMCTL_CMD" disable "agy-daemon@${NEXT_PORT}.service" || true
+  HANDOFF_JSON=""
+  exit 1
+fi
+log "Switched Nginx traffic cleanly to ${NEXT_PORT} (0 dropped connections)."
+
+# 5. Gracefully drain outgoing slot CURRENT_PORT, release its worker lease, and stop/disable it
+if [ "$CURRENT_PORT" != "$NEXT_PORT" ]; then
+  if [ -n "$PROXY_SECRET" ] && milo_drain_slot "$CURRENT_PORT" "$PROXY_SECRET" 15000; then
+    log "Gracefully drained slot ${CURRENT_PORT} via /internal/lifecycle/drain (checkpoints persisted, lease released)."
+  else
+    log "Draining slot ${CURRENT_PORT} via SIGTERM (legacy fallback)..."
+  fi
+  "$MILO_SYSTEMCTL_CMD" stop "agy-daemon@${CURRENT_PORT}.service" || true
+  "$MILO_SYSTEMCTL_CMD" disable "agy-daemon@${CURRENT_PORT}.service" || true
+  milo_wait_service_inactive "agy-daemon@${CURRENT_PORT}.service" 20 0.25 || true
+fi
+
+# 6. Complete RAM Vault handoff (if not pre-imported) and promote NEXT_PORT from standby -> active
+if [ -n "$HANDOFF_JSON" ] && [ "$PRE_IMPORTED" != "1" ]; then
+  if milo_import_vault_handoff "$NEXT_PORT" "$PROXY_SECRET" "$HANDOFF_JSON" "true"; then
+    log "Restored RAM Vault unlock state into slot ${NEXT_PORT}."
+  else
+    log "WARNING: Failed to import RAM Vault handoff into slot ${NEXT_PORT}."
+  fi
+fi
+
+if [ -n "$PROXY_SECRET" ] && [ "$NEXT_SUPPORTS_LIFECYCLE" = "1" ]; then
+  if milo_activate_slot "$NEXT_PORT" "$PROXY_SECRET" 5000 "true"; then
+    log "Activated worker lease on slot ${NEXT_PORT} (checkpointed and queued tasks resuming)."
+  else
+    echo "WARNING: /internal/lifecycle/activate did not confirm activation on slot ${NEXT_PORT}." >&2
   fi
 fi
 
 # Clear in-memory handoff variable explicitly
 HANDOFF_JSON=""
 
-echo "Zero-downtime reload complete! Live slot: ${NEXT_PORT}"
+log "Zero-502 Blue-Green reload complete! Live slot: ${NEXT_PORT}"

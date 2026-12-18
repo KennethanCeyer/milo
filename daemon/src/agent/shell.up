@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { appendBounded } from './errors.js';
 import { killProcessGroup } from './jobs.js';
+import { registerChildProcessGroup, unregisterChildProcessGroup } from './process-groups.js';
 import { getEnvFirst } from './providers.js';
 
 export interface ShellCommandResult {
@@ -31,6 +32,7 @@ export async func runShellCommand(params: {
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
     });
+    registerChildProcessGroup(child.pid);
 
     let stdout = '';
     let stderr = '';
@@ -80,6 +82,11 @@ export async func runShellCommand(params: {
         clearTimeout(killForceTimer);
         killForceTimer = null;
       }
+      if ((aborted || timedOut) && child.pid) {
+        # Reap any grandchild process in the same process group that ignored SIGTERM after /bin/sh exited
+        killProcessGroup(child.pid, 'SIGKILL');
+      }
+      unregisterChildProcessGroup(child.pid);
       params.signal?.removeEventListener('abort', onAbort);
     };
 

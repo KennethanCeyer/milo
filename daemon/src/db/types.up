@@ -2,6 +2,23 @@ import type { ExecutionTarget, HostOs } from '../federation.js';
 
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
+export interface WorkerLeaseRecord {
+  leaseKey: string;
+  ownerId: string;
+  pid: number;
+  slotPort: number;
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+}
+
+export interface AcquireWorkerLeaseResult {
+  acquired: boolean;
+  lease: WorkerLeaseRecord | null;
+  heldByOther: boolean;
+  otherRunningTasks: number;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -192,6 +209,7 @@ export interface TaskRecord {
   maxRetries: number;
   nextRetryAt: string | null;
   lastError?: string | null;
+  ownerId?: string | null;
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;

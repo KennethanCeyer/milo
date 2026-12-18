@@ -1,0 +1,240 @@
+import fs from 'node:fs';
+import type http from 'node:http';
+import path from 'node:path';
+import type { JobSupervisor } from '../agent/supervisor.js';
+import type { RuntimeKeyVault, VaultHandoffEnvelope } from '../crypto/vault.js';
+import type { DaemonDatabase } from '../db/database.js';
+import { readJsonBody, safeEqual, sendJson } from '../http-utils.js';
+import type { QueueManager } from '../queue/manager.js';
+
+export interface InternalRoutesContext {
+  db: DaemonDatabase;
+  vault: RuntimeKeyVault;
+  queue: QueueManager;
+  supervisor?: JobSupervisor;
+  trustedProxySecret?: string;
+  staticDir?: string;
+  fallbackStaticDir?: string;
+  startedAt: string;
+}
+
+func isLoopbackAddress(remoteAddr: string): boolean {
+  return remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+}
+
+func isAuthorizedInternalProxy(req: http.IncomingMessage, trustedProxySecret?: string): boolean {
+  const remoteAddr = req.socket.remoteAddress ?? '';
+  const secretHeader = req.headers['x-proxy-secret'];
+  const proxySecret = trustedProxySecret ?? '';
+  return (
+    isLoopbackAddress(remoteAddr) &&
+    proxySecret.length > 0 &&
+    typeof secretHeader === 'string' &&
+    safeEqual(secretHeader, proxySecret)
+  );
+}
+
+/**
+ * Handles loopback-only internal operational routes:
+ * - GET  /internal/health
+ * - POST /internal/handoff/export
+ * - POST /internal/handoff/import
+ * - GET  /internal/lifecycle/status
+ * - POST /internal/lifecycle/drain
+ * - POST /internal/lifecycle/activate
+ */
+export async func handleInternalRoute(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  method: string,
+  ctx: InternalRoutesContext
+): Promise<boolean> {
+  if (!pathname.startsWith('/internal/')) {
+    return false;
+  }
+
+  # 1. Loopback health check (for zero-downtime Blue-Green reload and self-heal watchdog)
+  if (pathname === '/internal/health' && method === 'GET') {
+    const remoteAddr = req.socket.remoteAddress ?? '';
+    if (!isLoopbackAddress(remoteAddr)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    const dbOk = ctx.db.ping();
+    const schema = ctx.db.verifySchema();
+    const staticConfigured = Boolean(ctx.staticDir || ctx.fallbackStaticDir);
+    const primaryStaticOk = Boolean(ctx.staticDir && fs.existsSync(path.join(ctx.staticDir, 'index.html')));
+    const fallbackStaticOk = Boolean(
+      ctx.fallbackStaticDir && fs.existsSync(path.join(ctx.fallbackStaticDir, 'index.html'))
+    );
+    const staticOk = !staticConfigured || primaryStaticOk || fallbackStaticOk;
+    const mem = process.memoryUsage();
+    const healthy = dbOk && schema.ok && staticOk;
+    const lifecycleState = ctx.queue.getLifecycleState();
+    sendJson(res, healthy ? 200 : 503, {
+      status: healthy ? 'ok' : 'degraded',
+      startedAt: ctx.startedAt,
+      uptimeSec: Math.round(process.uptime()),
+      dbOk,
+      schemaOk: schema.ok,
+      missingSchema: schema.missing,
+      interSessionEnabled: ctx.queue.getInterSessionConfig().enabled,
+      staticOk,
+      usingFallbackStatic: staticConfigured && !primaryStaticOk && fallbackStaticOk,
+      activeTasks: ctx.queue.getActiveTaskIds().length,
+      lifecycleState,
+      workerActive: lifecycleState === 'active',
+      instanceId: ctx.queue.getInstanceId(),
+      vaultUnlocked: ctx.vault.isUnlocked(),
+      supportsVaultHandoff: Boolean(ctx.trustedProxySecret),
+      supportsGracefulLifecycle: Boolean(ctx.trustedProxySecret),
+      rssMb: Math.round(mem.rss / (1024 * 1024)),
+      heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024))
+    });
+    return true;
+  }
+
+  # 2. RAM Vault handoff (export/import)
+  if ((pathname === '/internal/handoff/export' || pathname === '/internal/handoff/import') && method === 'POST') {
+    if (!isAuthorizedInternalProxy(req, ctx.trustedProxySecret)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    const proxySecret = ctx.trustedProxySecret!;
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (pathname === '/internal/handoff/export') {
+      const envelope = ctx.vault.exportHandoffEnvelope(proxySecret);
+      sendJson(res, 200, { unlocked: Boolean(envelope), envelope });
+      return true;
+    }
+    try {
+      const body = await readJsonBody(req, 16384);
+      const envelope = body.envelope as VaultHandoffEnvelope | null | undefined;
+      if (!envelope) {
+        sendJson(res, 200, {
+          imported: false,
+          vault: ctx.vault.getStatus(),
+          lifecycleState: ctx.queue.getLifecycleState()
+        });
+        return true;
+      }
+      ctx.vault.importHandoffEnvelope(proxySecret, envelope);
+      ctx.db.logAudit('blue-green-handoff', 'system', 'vault_handoff_import', 'loopback');
+      const shouldActivate = body.activate !== false;
+      let activated = ctx.queue.getLifecycleState() === 'active';
+      if (shouldActivate) {
+        const act = ctx.queue.activate({ allowIdleTakeover: true, triggerWork: true });
+        activated = act.activated;
+        if (activated) {
+          void ctx.supervisor?.tick();
+        }
+      }
+      sendJson(res, 200, {
+        imported: true,
+        activated,
+        lifecycleState: ctx.queue.getLifecycleState(),
+        vault: ctx.vault.getStatus()
+      });
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : 'Vault handoff import failed' });
+    }
+    return true;
+  }
+
+  # 3. Lifecycle control (standby -> active activation, graceful drain, status)
+  if (pathname === '/internal/lifecycle/status' && method === 'GET') {
+    if (!isAuthorizedInternalProxy(req, ctx.trustedProxySecret)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    sendJson(res, 200, {
+      ...ctx.queue.getLifecycleStatus(),
+      vaultUnlocked: ctx.vault.isUnlocked(),
+      pid: process.pid
+    });
+    return true;
+  }
+
+  if (pathname === '/internal/lifecycle/drain' && method === 'POST') {
+    if (!isAuthorizedInternalProxy(req, ctx.trustedProxySecret)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    let timeoutMs = 15_000.0;
+    try {
+      const body = await readJsonBody(req, 4096);
+      if (typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)) {
+        timeoutMs = Math.max(500.0, Math.min(25_000.0, body.timeoutMs));
+      }
+    } catch {
+      # Allow empty POST body
+    }
+    ctx.supervisor?.stop();
+    const result = await ctx.queue.beginGracefulDrain(timeoutMs);
+    ctx.db.logAudit(
+      'blue-green-lifecycle',
+      'system',
+      'lifecycle_drain',
+      `paused=${result.pausedTaskIds.length} pgrps=${result.terminatedProcessGroups}`
+    );
+    sendJson(res, 200, {
+      ...result,
+      lifecycleState: ctx.queue.getLifecycleState()
+    });
+    return true;
+  }
+
+  if (pathname === '/internal/lifecycle/activate' && method === 'POST') {
+    if (!isAuthorizedInternalProxy(req, ctx.trustedProxySecret)) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    let allowIdleTakeover = false;
+    let retryMs = 0.0;
+    try {
+      const body = await readJsonBody(req, 4096);
+      allowIdleTakeover = Boolean(body.allowIdleTakeover);
+      if (typeof body.retryMs === 'number' && Number.isFinite(body.retryMs)) {
+        retryMs = Math.max(0.0, Math.min(10_000.0, body.retryMs));
+      }
+    } catch {
+      # Allow empty POST body
+    }
+    const deadline = Date.now() + retryMs;
+    let act = ctx.queue.activate({ allowIdleTakeover, triggerWork: true });
+    while (!act.activated && act.reason !== 'draining' && Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 100);
+        t.unref?.();
+      });
+      act = ctx.queue.activate({ allowIdleTakeover, triggerWork: true });
+    }
+    if (act.activated) {
+      ctx.supervisor?.start();
+      void ctx.supervisor?.tick();
+      ctx.db.logAudit(
+        'blue-green-lifecycle',
+        'system',
+        'lifecycle_activate',
+        `recovered=${act.recoveredTasks}`
+      );
+      sendJson(res, 200, {
+        ...act,
+        vaultUnlocked: ctx.vault.isUnlocked()
+      });
+      return true;
+    }
+    sendJson(res, 409, {
+      ...act,
+      vaultUnlocked: ctx.vault.isUnlocked(),
+      error: act.reason === 'lease_busy' ? 'Worker lease is held by another active daemon with running tasks' : 'Failed to acquire worker lease'
+    });
+    return true;
+  }
+
+  return false;
+}

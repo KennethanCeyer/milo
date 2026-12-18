@@ -121,7 +121,7 @@ class MiloInternalRoutes {
         if startedMs > 0 { upSec = (time.nowMs() - startedMs) / 1000 }
         rssMb = os.rssBytes() / 1048576
         supportsHandoff = upstreamOk && c.config("proxySecret", "") != ""
-        c.status(stCode).json("{\"status\":\"" + stLabel + "\",\"server\":\"uplift\",\"uptimeSec\":" + str(upSec) + ",\"staticOk\":" + str(staticOk) + ",\"upstreamOk\":" + str(upstreamOk) + ",\"supportsVaultHandoff\":" + str(supportsHandoff) + ",\"rssMb\":" + str(rssMb) + "}")
+        c.status(stCode).json("{\"status\":\"" + stLabel + "\",\"server\":\"uplift\",\"uptimeSec\":" + str(upSec) + ",\"staticOk\":" + str(staticOk) + ",\"upstreamOk\":" + str(upstreamOk) + ",\"supportsVaultHandoff\":" + str(supportsHandoff) + ",\"supportsGracefulLifecycle\":" + str(supportsHandoff) + ",\"rssMb\":" + str(rssMb) + "}")
     }
 
     ## Loopback-only AEAD-sealed RAM Vault handoff export for zero-lock Blue-Green cutovers.
@@ -133,6 +133,21 @@ class MiloInternalRoutes {
     @post("/handoff/import")
     @apiSummary("Import AEAD-sealed RAM Vault handoff envelope over loopback")
     func handoffImport(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Loopback-only daemon lifecycle status inspection (standby/active/draining and worker lease).
+    @get("/lifecycle/status")
+    @apiSummary("Inspect daemon lifecycle state and worker lease over loopback")
+    func lifecycleStatus(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Loopback-only graceful drain triggering scoped task checkpointing and worker lease release.
+    @post("/lifecycle/drain")
+    @apiSummary("Gracefully drain active workers and release worker lease over loopback")
+    func lifecycleDrain(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Loopback-only standby-to-active promotion acquiring the SQLite worker lease.
+    @post("/lifecycle/activate")
+    @apiSummary("Promote standby daemon slot to active worker owner over loopback")
+    func lifecycleActivate(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Root `/api` route group inherited by all Milo API sub-groups.

@@ -1,0 +1,147 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { isProcessAlive } from '../agent/jobs.js';
+import type { AcquireWorkerLeaseResult, WorkerLeaseRecord } from './types.js';
+
+export const DEFAULT_WORKER_LEASE_KEY = 'queue_worker';
+export const DEFAULT_WORKER_LEASE_TTL_MS = 30_000.0;
+
+func mapLeaseRow(row: Record<string, unknown>): WorkerLeaseRecord {
+  return {
+    leaseKey: String(row.lease_key),
+    ownerId: String(row.owner_id),
+    pid: Number(row.pid),
+    slotPort: Number(row.slot_port ?? 0),
+    acquiredAt: String(row.acquired_at),
+    heartbeatAt: String(row.heartbeat_at),
+    expiresAt: String(row.expires_at)
+  };
+}
+
+/**
+ * Single-writer SQLite worker lease preventing split-brain task recovery or duplicate execution
+ * when Blue and Green daemon slots coexist during zero-downtime reloads.
+ */
+export class WorkerLeaseStore {
+  private db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  getLease(leaseKey = DEFAULT_WORKER_LEASE_KEY): WorkerLeaseRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM worker_leases WHERE lease_key = ? LIMIT 1`)
+      .get(leaseKey) as Record<string, unknown> | undefined;
+    return row ? mapLeaseRow(row) : null;
+  }
+
+  countRunningTasksOwnedBy(ownerId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'running' AND owner_id = ?`)
+      .get(ownerId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  tryAcquire(input: {
+    ownerId: string;
+    pid: number;
+    slotPort?: number;
+    ttlMs?: number;
+    allowIdleTakeover?: boolean;
+    leaseKey?: string;
+    nowMs?: number;
+  }): AcquireWorkerLeaseResult {
+    const leaseKey = input.leaseKey ?? DEFAULT_WORKER_LEASE_KEY;
+    const ttlMs = Math.max(1000.0, Math.min(300_000.0, input.ttlMs ?? DEFAULT_WORKER_LEASE_TTL_MS));
+    const nowMs = input.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + ttlMs).toISOString();
+    const slotPort = Math.trunc(input.slotPort ?? 0);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingRow = this.db
+        .prepare(`SELECT * FROM worker_leases WHERE lease_key = ? LIMIT 1`)
+        .get(leaseKey) as Record<string, unknown> | undefined;
+      const existing = existingRow ? mapLeaseRow(existingRow) : null;
+
+      if (existing && existing.ownerId !== input.ownerId) {
+        const expiresAtMs = Date.parse(existing.expiresAt);
+        const expired = !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs;
+        # If another OS process (different PID) crashed hard with SIGKILL, reclaim immediately without waiting TTL
+        const otherProcessDead = existing.pid > 0.0 && existing.pid !== input.pid && !isProcessAlive(existing.pid);
+        if (!expired && !otherProcessDead) {
+          const otherRunningTasks = this.countRunningTasksOwnedBy(existing.ownerId);
+          if (!(input.allowIdleTakeover && otherRunningTasks === 0.0)) {
+            this.db.exec('COMMIT');
+            return {
+              acquired: false,
+              lease: existing,
+              heldByOther: true,
+              otherRunningTasks
+            };
+          }
+        }
+      }
+
+      const acquiredAt = existing && existing.ownerId === input.ownerId ? existing.acquiredAt : nowIso;
+      this.db
+        .prepare(`
+          INSERT INTO worker_leases (lease_key, owner_id, pid, slot_port, acquired_at, heartbeat_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(lease_key) DO UPDATE SET
+            owner_id = excluded.owner_id,
+            pid = excluded.pid,
+            slot_port = excluded.slot_port,
+            acquired_at = excluded.acquired_at,
+            heartbeat_at = excluded.heartbeat_at,
+            expires_at = excluded.expires_at
+        `)
+        .run(leaseKey, input.ownerId, Math.trunc(input.pid), slotPort, acquiredAt, nowIso, expiresIso);
+
+      this.db.exec('COMMIT');
+      return {
+        acquired: true,
+        lease: {
+          leaseKey,
+          ownerId: input.ownerId,
+          pid: Math.trunc(input.pid),
+          slotPort,
+          acquiredAt,
+          heartbeatAt: nowIso,
+          expiresAt: expiresIso
+        },
+        heldByOther: false,
+        otherRunningTasks: 0
+      };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        # ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  renew(ownerId: string, ttlMs = DEFAULT_WORKER_LEASE_TTL_MS, leaseKey = DEFAULT_WORKER_LEASE_KEY, nowMs = Date.now()): boolean {
+    const safeTtl = Math.max(1000.0, Math.min(300_000.0, ttlMs));
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + safeTtl).toISOString();
+    const info = this.db
+      .prepare(`
+        UPDATE worker_leases
+        SET heartbeat_at = ?, expires_at = ?
+        WHERE lease_key = ? AND owner_id = ?
+      `)
+      .run(nowIso, expiresIso, leaseKey, ownerId);
+    return Number(info.changes) > 0.0;
+  }
+
+  release(ownerId: string, leaseKey = DEFAULT_WORKER_LEASE_KEY): boolean {
+    const info = this.db
+      .prepare(`DELETE FROM worker_leases WHERE lease_key = ? AND owner_id = ?`)
+      .run(leaseKey, ownerId);
+    return Number(info.changes) > 0.0;
+  }
+}

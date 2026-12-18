@@ -1,6 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-export func initializeDatabaseSchema(db: DatabaseSync): void {
+export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 10_000.0;
+
+export func applyDatabasePragmas(db: DatabaseSync, busyTimeoutMs = DEFAULT_SQLITE_BUSY_TIMEOUT_MS): void {
+  const clamped = Math.max(100.0, Math.min(60_000.0, Math.trunc(busyTimeoutMs)));
+  # Apply busy_timeout BEFORE WAL/DDL so concurrent standby/active slots wait cleanly instead of failing with SQLITE_BUSY
+  db.exec(`PRAGMA busy_timeout = ${clamped};`);
+}
+
+export func initializeDatabaseSchema(db: DatabaseSync, busyTimeoutMs = DEFAULT_SQLITE_BUSY_TIMEOUT_MS): void {
+  applyDatabasePragmas(db, busyTimeoutMs);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -276,6 +285,16 @@ export func initializeDatabaseSchema(db: DatabaseSync): void {
       last_seen_at TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS worker_leases (
+      lease_key TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      slot_port INTEGER NOT NULL DEFAULT 0,
+      acquired_at TEXT NOT NULL,
+      heartbeat_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
   `);
 
   # Safe migration: allow project_id NULL on sessions created by older schemas
@@ -382,10 +401,14 @@ export func initializeDatabaseSchema(db: DatabaseSync): void {
   if (!cols.some((c) => c.name === 'injection_source_session_id')) {
     db.exec(`ALTER TABLE tasks ADD COLUMN injection_source_session_id TEXT`);
   }
+  if (!cols.some((c) => c.name === 'owner_id')) {
+    db.exec(`ALTER TABLE tasks ADD COLUMN owner_id TEXT`);
+  }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at)`);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_req ON tasks(client_request_id) WHERE client_request_id IS NOT NULL`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_retry_due ON tasks(status, next_retry_at)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_execution_target ON tasks(execution_target, status)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_status_owner ON tasks(status, owner_id)`);
 
   const steerCols = db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>;
   if (!steerCols.some((c) => c.name === 'client_request_id')) {
@@ -415,8 +438,14 @@ export func verifyDatabaseSchema(db: DatabaseSync): { ok: boolean; missing: stri
     const tCols = new Set(
       (db.prepare(`PRAGMA table_info(tasks)`).all() as Array<{ name: string }>).map((c) => c.name)
     );
-    for (const req of ['injection_depth', 'injection_source_session_id']) {
+    for (const req of ['injection_depth', 'injection_source_session_id', 'owner_id']) {
       if (!tCols.has(req)) missing.push(`tasks.${req}`);
+    }
+    const leaseTable = db
+      .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'worker_leases'`)
+      .get() as { ok?: number } | undefined;
+    if (!leaseTable?.ok) {
+      missing.push('table.worker_leases');
     }
     const stCols = new Set(
       (db.prepare(`PRAGMA table_info(steering_messages)`).all() as Array<{ name: string }>).map((c) => c.name)

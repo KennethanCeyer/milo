@@ -5,11 +5,21 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "=== 1. Bash syntax check for all infra/gcp/*.sh scripts ==="
+echo "=== 1. Bash syntax check (and shellcheck when available) for all infra/gcp/*.sh scripts ==="
 for f in "${SCRIPT_DIR}"/*.sh; do
   bash -n "$f"
   echo "  OK syntax: $(basename "$f")"
 done
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -x \
+    "${SCRIPT_DIR}/common.sh" \
+    "${SCRIPT_DIR}/blue-green-reload.sh" \
+    "${SCRIPT_DIR}/deploy-release.sh" \
+    "${SCRIPT_DIR}/promote-staged-release.sh" \
+    "${SCRIPT_DIR}/self-heal.sh" \
+    "${SCRIPT_DIR}/test-deploy-release.sh"
+  echo "  OK shellcheck: 0 warnings"
+fi
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/milo-deploy-release-test.XXXXXX")"
 cleanup() {
@@ -37,6 +47,10 @@ make_release_bundle() {
     printf '<!doctype html><title>milo %s</title>\n' "$version" > "${src}/mobile/dist/index.html"
   fi
   printf '#!/usr/bin/env bash\nexit 0\n' > "${src}/infra/gcp/blue-green-reload.sh"
+  printf '#!/usr/bin/env bash\n# self-heal %s\nexit 0\n' "$version" > "${src}/infra/gcp/self-heal.sh"
+  cp -a "${SCRIPT_DIR}/common.sh" "${src}/infra/gcp/common.sh"
+  cp -a "${SCRIPT_DIR}/deploy-release.sh" "${src}/infra/gcp/deploy-release.sh"
+  cp -a "${SCRIPT_DIR}/promote-staged-release.sh" "${src}/infra/gcp/promote-staged-release.sh"
   tar -czf "$out_tar" -C "$src" .
   sha256sum "$out_tar" > "${out_tar}.sha256"
 }
@@ -178,7 +192,7 @@ assert_contains "${STATIC_DIR}/index.html" "milo v1.0.0"
 echo "  PASS active-task deferral (live slot untouched, release staged)"
 
 # Direct blue-green-reload.sh must also refuse while tasks are running
-if MILO_DB_PATH="$TEST_DB" MILO_IDLE_SETTLE_SEC=0 bash "${SCRIPT_DIR}/blue-green-reload.sh" >/dev/null 2>&1; then
+if MILO_DB_PATH="$TEST_DB" MILO_IDLE_SETTLE_SEC=0 MILO_GRACEFUL_CHECKPOINT_SWAP=0 MILO_DISABLE_HOST_SECRET_DISCOVERY=1 MILO_DEPLOY_LOCK="${TMP_ROOT}/busy.lock" bash "${SCRIPT_DIR}/blue-green-reload.sh" >/dev/null 2>&1; then
   echo "ASSERTION FAILED: blue-green-reload.sh must refuse swap while tasks are running" >&2
   exit 1
 fi
@@ -338,4 +352,336 @@ CALL_COUNT_2="$(wc -l < "$NPM_LOG" | tr -d ' ')"
 test "$CALL_COUNT_2" -eq 1
 echo "  PASS daemon/package.json production dependency sync & idempotent caching"
 
-echo "All infra/gcp deploy & rollback tests passed!"
+echo "=== 10. deploy-release.sh atomically updates all infra helpers including common.sh and self-heal.sh ==="
+V6_TAR="${TMP_ROOT}/v6.tar.gz"
+make_release_bundle "v6.0.0" "$V6_TAR"
+
+MILO_OPT_DIR="$OPT_DIR" MILO_STATIC_DIR="$STATIC_DIR" MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_RELOAD_CMD="$RELOAD_TRACK" MILO_DB_PATH="$TEST_DB" MILO_STAGED_DIR="$STAGED_DIR" \
+MILO_IDLE_SETTLE_SEC=0 MILO_SKIP_CHOWN=1 \
+  bash "${SCRIPT_DIR}/deploy-release.sh" "$V6_TAR" "${V6_TAR}.sha256" "v6helpers"
+
+for helper in common.sh blue-green-reload.sh deploy-release.sh promote-staged-release.sh self-heal.sh; do
+  test -x "${OPT_DIR}/infra/${helper}"
+done
+assert_contains "${OPT_DIR}/infra/self-heal.sh" "self-heal v6.0.0"
+echo "  PASS atomic refresh of all 5 infra helpers (including self-heal.sh and common.sh)"
+
+echo "=== 11. self-heal.sh skips immediately when .deploy.lock is held ==="
+LOCK_TEST_DIR="${TMP_ROOT}/lock-test"
+mkdir -p "$LOCK_TEST_DIR"
+LOCK_FILE="${LOCK_TEST_DIR}/.deploy.lock"
+LOCK_UPSTREAM="${LOCK_TEST_DIR}/agy-upstream.inc"
+printf "server 127.0.0.1:9001;\n" > "$LOCK_UPSTREAM"
+LOCK_SYS_LOG="${LOCK_TEST_DIR}/systemctl.log"
+MOCK_SYS_LOCK="${LOCK_TEST_DIR}/mock-systemctl.sh"
+cat > "$MOCK_SYS_LOCK" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${LOCK_SYS_LOG}"
+exit 0
+EOF
+chmod +x "$MOCK_SYS_LOCK"
+
+LOCK_HOLDER_READY="${LOCK_TEST_DIR}/lock-ready.flag"
+(
+  exec 9>"$LOCK_FILE"
+  flock -x 9
+  touch "$LOCK_HOLDER_READY"
+  sleep 10
+) &
+LOCK_HOLDER_PID=$!
+for _ in $(seq 1 30); do
+  [ -f "$LOCK_HOLDER_READY" ] && break
+  sleep 0.05
+done
+
+MILO_OPT_DIR="$LOCK_TEST_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$LOCK_UPSTREAM" \
+MILO_DEPLOY_LOCK="$LOCK_FILE" \
+MILO_SYSTEMCTL_CMD="$MOCK_SYS_LOCK" \
+MILO_DISABLE_HOST_SECRET_DISCOVERY=1 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh" > "${LOCK_TEST_DIR}/out.log"
+
+kill "$LOCK_HOLDER_PID" 2>/dev/null || true
+wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+
+assert_contains "${LOCK_TEST_DIR}/out.log" "skipping watchdog run during Blue-Green deploy"
+test ! -f "$LOCK_SYS_LOG"
+echo "  PASS self-heal.sh respects .deploy.lock without touching any slot"
+
+echo "=== 12. Checkpoint-mode blue-green-reload.sh enforces zero-502 ordering and safe rollback ==="
+BG_DIR="${TMP_ROOT}/bg-test"
+mkdir -p "${BG_DIR}/state"
+BG_UPSTREAM="${BG_DIR}/agy-upstream.inc"
+BG_EVENTS="${BG_DIR}/events.log"
+printf "server 127.0.0.1:9001;\n" > "$BG_UPSTREAM"
+touch "${BG_DIR}/state/active-9001"
+
+# Mark a running task in SQLite to trigger CHECKPOINT_MODE=1
+node -e '
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(process.argv[1]);
+  db.prepare("UPDATE tasks SET status=? WHERE id=?").run("running", "tsk_live_1");
+  db.close();
+' "$TEST_DB"
+
+MOCK_BG_SYS="${BG_DIR}/mock-systemctl.sh"
+cat > "$MOCK_BG_SYS" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="\${1:-}"
+unit="\${2:-}"
+case "\$cmd" in
+  enable)
+    unit="\${3:-\${2:-}}"
+    echo "systemctl:enable:\${unit}" >> "${BG_EVENTS}"
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    if [ -n "\$port" ]; then touch "${BG_DIR}/state/active-\${port}"; fi
+    ;;
+  restart)
+    echo "systemctl:restart:\${unit}" >> "${BG_EVENTS}"
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    if [ -n "\$port" ]; then touch "${BG_DIR}/state/active-\${port}"; fi
+    ;;
+  stop)
+    echo "systemctl:stop:\${unit}" >> "${BG_EVENTS}"
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    if [ -n "\$port" ]; then rm -f "${BG_DIR}/state/active-\${port}"; fi
+    ;;
+  disable)
+    echo "systemctl:disable:\${unit}" >> "${BG_EVENTS}"
+    ;;
+  reload)
+    echo "systemctl:reload:\${unit}" >> "${BG_EVENTS}"
+    ;;
+  is-active)
+    unit="\${3:-\${2:-}}"
+    if [ "\$unit" = "nginx.service" ]; then exit 0; fi
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    [ -n "\$port" ] && [ -f "${BG_DIR}/state/active-\${port}" ]
+    ;;
+esac
+EOF
+chmod +x "$MOCK_BG_SYS"
+
+MOCK_BG_NGINX="${BG_DIR}/mock-nginx.sh"
+cat > "$MOCK_BG_NGINX" <<EOF
+#!/usr/bin/env bash
+echo "nginx:\$*" >> "${BG_EVENTS}"
+exit 0
+EOF
+chmod +x "$MOCK_BG_NGINX"
+
+MOCK_BG_CURL="${BG_DIR}/mock-curl.sh"
+cat > "$MOCK_BG_CURL" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+url=""
+body=""
+next_is_data=0
+for arg in "\$@"; do
+  if [ "\$next_is_data" -eq 1 ]; then
+    if [ "\$arg" = "@-" ]; then
+      body="\$(cat)"
+    else
+      body="\$arg"
+    fi
+    next_is_data=0
+  elif [ "\$arg" = "--data-binary" ]; then
+    next_is_data=1
+  elif [[ "\$arg" == http://* || "\$arg" == https://* ]]; then
+    url="\$arg"
+  fi
+done
+port="\$(printf '%s' "\$url" | sed -E 's|^https?://[^:]+:([0-9]+).*|\1|')"
+path="\$(printf '%s' "\$url" | sed -E 's|^https?://[^/]+||')"
+if [ ! -f "${BG_DIR}/state/active-\${port}" ]; then
+  exit 7
+fi
+if [ -f "${BG_DIR}/state/fail-health-\${port}" ] && [ "\$path" = "/internal/health" ]; then
+  exit 22
+fi
+case "\$path" in
+  /internal/health)
+    echo "http:health:\${port}" >> "${BG_EVENTS}"
+    printf '{"status":"ok","supportsVaultHandoff":true,"supportsGracefulLifecycle":true,"vaultUnlocked":true,"activeTasks":1}'
+    ;;
+  /internal/handoff/export)
+    echo "http:export:\${port}" >> "${BG_EVENTS}"
+    printf '{"unlocked":true,"envelope":{"version":1,"ciphertext":"sealed"}}'
+    ;;
+  /internal/handoff/import)
+    if printf '%s' "\$body" | grep -q '"activate":false'; then
+      echo "http:import-standby:\${port}" >> "${BG_EVENTS}"
+      printf '{"imported":true,"activated":false,"lifecycleState":"standby"}'
+    else
+      echo "http:import-active:\${port}" >> "${BG_EVENTS}"
+      printf '{"imported":true,"activated":true,"lifecycleState":"active"}'
+    fi
+    ;;
+  /internal/lifecycle/drain)
+    echo "http:drain:\${port}" >> "${BG_EVENTS}"
+    printf '{"drained":true,"pausedTaskIds":["tsk_live_1"],"lifecycleState":"drained"}'
+    ;;
+  /internal/lifecycle/activate)
+    echo "http:activate:\${port}" >> "${BG_EVENTS}"
+    printf '{"activated":true,"state":"active","vaultUnlocked":true}'
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+EOF
+chmod +x "$MOCK_BG_CURL"
+
+MILO_OPT_DIR="$BG_DIR" \
+MILO_DB_PATH="$TEST_DB" \
+MILO_UPSTREAM_INC="$BG_UPSTREAM" \
+MILO_DEPLOY_LOCK="${BG_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_BG_SYS" \
+MILO_NGINX_CMD="$MOCK_BG_NGINX" \
+MILO_CURL_CMD="$MOCK_BG_CURL" \
+MILO_IDLE_SETTLE_SEC=0 \
+MILO_HEALTH_ATTEMPTS=3 \
+MILO_HEALTH_SLEEP_SEC=0.05 \
+  bash "${SCRIPT_DIR}/blue-green-reload.sh"
+
+assert_contains "$BG_UPSTREAM" "server 127.0.0.1:9002;"
+test -f "${BG_DIR}/state/active-9002"
+test ! -f "${BG_DIR}/state/active-9001"
+
+# Verify strict zero-502 ordering:
+# export(9001) < restart(9002) < health(9002) < import-standby(9002) < nginx reload < drain(9001) < stop(9001) < activate(9002)
+line_of() {
+  grep -nF "$1" "$BG_EVENTS" | head -n1 | cut -d: -f1
+}
+L_EXPORT="$(line_of 'http:export:9001')"
+L_START_NEXT="$(line_of 'systemctl:restart:agy-daemon@9002.service')"
+L_HEALTH_NEXT="$(line_of 'http:health:9002')"
+L_IMPORT_STANDBY="$(line_of 'http:import-standby:9002')"
+L_NGINX_RELOAD="$(line_of 'systemctl:reload:nginx')"
+L_DRAIN_OLD="$(line_of 'http:drain:9001')"
+L_STOP_OLD="$(line_of 'systemctl:stop:agy-daemon@9001.service')"
+L_ACTIVATE_NEXT="$(line_of 'http:activate:9002')"
+
+test "$L_EXPORT" -lt "$L_START_NEXT"
+test "$L_START_NEXT" -lt "$L_HEALTH_NEXT"
+test "$L_HEALTH_NEXT" -lt "$L_IMPORT_STANDBY"
+test "$L_IMPORT_STANDBY" -lt "$L_NGINX_RELOAD"
+test "$L_NGINX_RELOAD" -lt "$L_DRAIN_OLD"
+test "$L_DRAIN_OLD" -lt "$L_STOP_OLD"
+test "$L_STOP_OLD" -lt "$L_ACTIVATE_NEXT"
+echo "  PASS zero-502 checkpoint Blue-Green sequence verified (strict monotonic order)"
+
+# Rollback safety: if next slot (9001) fails health check, live slot (9002) is NEVER stopped or switched
+: > "$BG_EVENTS"
+touch "${BG_DIR}/state/fail-health-9001"
+if MILO_OPT_DIR="$BG_DIR" \
+   MILO_DB_PATH="$TEST_DB" \
+   MILO_UPSTREAM_INC="$BG_UPSTREAM" \
+   MILO_DEPLOY_LOCK="${BG_DIR}/.deploy.lock" \
+   MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+   MILO_SYSTEMCTL_CMD="$MOCK_BG_SYS" \
+   MILO_NGINX_CMD="$MOCK_BG_NGINX" \
+   MILO_CURL_CMD="$MOCK_BG_CURL" \
+   MILO_IDLE_SETTLE_SEC=0 \
+   MILO_HEALTH_ATTEMPTS=2 \
+   MILO_HEALTH_SLEEP_SEC=0.05 \
+   bash "${SCRIPT_DIR}/blue-green-reload.sh" >/dev/null 2>&1; then
+  echo "ASSERTION FAILED: expected unhealthy standby slot to abort cutover" >&2
+  exit 1
+fi
+rm -f "${BG_DIR}/state/fail-health-9001"
+assert_contains "$BG_UPSTREAM" "server 127.0.0.1:9002;"
+test -f "${BG_DIR}/state/active-9002"
+test ! -f "${BG_DIR}/state/active-9001"
+if grep -qF "systemctl:stop:agy-daemon@9002.service" "$BG_EVENTS"; then
+  echo "ASSERTION FAILED: live slot 9002 must never be stopped when standby slot 9001 fails health check" >&2
+  exit 1
+fi
+echo "  PASS unhealthy standby abort preserves live slot with 0ms downtime"
+
+echo "=== 13. self-heal.sh split-brain duplicate-slot cleanup and pre-restart active-slot recheck ==="
+# Case A: Both 9002 (active) and 9001 (duplicate standby) running outside deploy -> safely drains & stops 9001, activates 9002
+: > "$BG_EVENTS"
+touch "${BG_DIR}/state/active-9002" "${BG_DIR}/state/active-9001"
+MILO_OPT_DIR="$BG_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$BG_UPSTREAM" \
+MILO_DEPLOY_LOCK="${BG_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_BG_SYS" \
+MILO_NGINX_CMD="$MOCK_BG_NGINX" \
+MILO_CURL_CMD="$MOCK_BG_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh"
+
+test -f "${BG_DIR}/state/active-9002"
+test ! -f "${BG_DIR}/state/active-9001"
+assert_contains "$BG_EVENTS" "http:drain:9001"
+assert_contains "$BG_EVENTS" "systemctl:stop:agy-daemon@9001.service"
+assert_contains "$BG_EVENTS" "http:activate:9002"
+echo "  PASS split-brain cleanup drains and stops duplicate inactive slot safely"
+
+# Case B: Duplicate slot has activeTasks > 0 and no proxy secret -> defer kill to avoid losing running worker
+: > "$BG_EVENTS"
+touch "${BG_DIR}/state/active-9002" "${BG_DIR}/state/active-9001"
+MILO_OPT_DIR="$BG_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$BG_UPSTREAM" \
+MILO_DEPLOY_LOCK="${BG_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="" \
+MILO_DISABLE_HOST_SECRET_DISCOVERY=1 \
+MILO_SYSTEMCTL_CMD="$MOCK_BG_SYS" \
+MILO_NGINX_CMD="$MOCK_BG_NGINX" \
+MILO_CURL_CMD="$MOCK_BG_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh"
+
+test -f "${BG_DIR}/state/active-9001"
+echo "  PASS split-brain guard refuses blind kill when standby has activeTasks and no proxy secret"
+
+# Case C: Upstream switches from unhealthy 9001 to healthy 9002 during retry sleep -> self-heal re-checks and does NOT restart 9001
+: > "$BG_EVENTS"
+printf "server 127.0.0.1:9001;\n" > "$BG_UPSTREAM"
+rm -f "${BG_DIR}/state/active-9001"
+touch "${BG_DIR}/state/active-9002"
+(sleep 0.2; printf "server 127.0.0.1:9002;\n" > "$BG_UPSTREAM") &
+FLIP_PID=$!
+
+MILO_OPT_DIR="$BG_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$BG_UPSTREAM" \
+MILO_DEPLOY_LOCK="${BG_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_BG_SYS" \
+MILO_NGINX_CMD="$MOCK_BG_NGINX" \
+MILO_CURL_CMD="$MOCK_BG_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0.5 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh"
+
+wait "$FLIP_PID" || true
+if grep -qF "systemctl:restart:agy-daemon@9001.service" "$BG_EVENTS"; then
+  echo "ASSERTION FAILED: self-heal must re-read active upstream before restarting old slot 9001" >&2
+  exit 1
+fi
+echo "  PASS self-heal re-verifies active upstream before restarting"
+
+echo "All infra/gcp deploy, zero-502 Blue-Green, and anti-split-brain tests passed!"
