@@ -155,6 +155,12 @@ async function runStaticChecks() {
   assert.ok(demoAssetCount >= 12, `Expected >= 12 Light/Dark screenshot assets, got ${demoAssetCount}`);
   assert.ok(widgetCount >= 3, `Expected >= 3 embedded interactive widgets, got ${widgetCount}`);
 
+  // Verify UpLight token inheritance (no legacy #8250df/#d2a8ff overrides in global.css)
+  const globalCss = fs.readFileSync(path.join(rootDir, 'src/styles/global.css'), 'utf8');
+  assert.ok(!globalCss.includes('--code-kw:'), 'global.css must inherit --code-kw from wrapup/styles.css UpLight');
+  assert.ok(!globalCss.includes('--bg-code:'), 'global.css must inherit --bg-code from wrapup/styles.css UpLight');
+  assert.ok(!/^\.tok-kw\s*\{/m.test(globalCss), 'global.css must inherit .tok-* classes from wrapup/styles.css UpLight');
+
   console.log(
     `[verify-docs] Static SSR PASS: ${DOC_CHAPTERS.length} chapters, ${DOC_GROUPS.length} groups, ${codeBlockCount} code blocks, ${outputBlockCount} paired outputs, ${demoAssetCount} screenshot refs, ${widgetCount} interactive widgets`
   );
@@ -238,8 +244,28 @@ async function runBrowserChecks(chapters) {
           assert.ok(audit.relatedCount >= 2, `[${vp.name}/${theme}${r}] expected >= 2 related doc cards`);
         }
 
-        // Interactive checks
+        // Interactive checks + UpLight computed token verification
         await page.goto(`${baseUrl}/docs/quick-start`, { waitUntil: 'networkidle' });
+        await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme);
+        const uplightTokens = await page.evaluate(() => {
+          const st = window.getComputedStyle(document.documentElement);
+          return {
+            codeKw: st.getPropertyValue('--code-kw').trim().toUpperCase(),
+            bgCode: st.getPropertyValue('--bg-code').trim().toUpperCase(),
+            ulSynKw: st.getPropertyValue('--ul-syn-keyword').trim().toUpperCase()
+          };
+        });
+        assert.equal(
+          uplightTokens.codeKw,
+          theme === 'dark' ? '#6EB8FF' : '#1864CF',
+          `[${vp.name}/${theme}] expected --code-kw to inherit UpLight, got ${uplightTokens.codeKw}`
+        );
+        assert.equal(
+          uplightTokens.bgCode,
+          theme === 'dark' ? '#0A0C10' : '#F3F4F6',
+          `[${vp.name}/${theme}] expected --bg-code to inherit UpLight, got ${uplightTokens.bgCode}`
+        );
+        assert.equal(uplightTokens.codeKw, uplightTokens.ulSynKw);
         if (vp.width <= 768) {
           await page.click('.docs-mobile-toggle');
           await page.waitForSelector('#docs-mobile-drawer');

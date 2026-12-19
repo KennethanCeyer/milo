@@ -12,7 +12,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Milo" />
-    <meta name="theme-color" content="#0C0D10" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#0B0B0C" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=2" />
     <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?v=2" />
@@ -21,9 +21,12 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2" />
     <title>Milo</title>
     <style>
-      html, body { margin: 0; padding: 0; height: 100%; background: #0C0D10; color: #F5F5F7; font-family: -apple-system, BlinkMacSystemFont, "Pretendard", sans-serif; }
+      html, body { margin: 0; padding: 0; height: 100%; background: #0B0B0C; color: #F4F4F5; font-family: -apple-system, BlinkMacSystemFont, "Pretendard", sans-serif; }
       html[data-theme="light"], html[data-theme="light"] body { background: #FFFFFF; color: #0A0A0A; }
-      .milo-boot-splash {
+      #milo-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -32,6 +35,19 @@
         min-height: 100dvh;
         padding: 24px;
         box-sizing: border-box;
+        background: #0B0B0C;
+        color: #F4F4F5;
+        opacity: 1;
+        transition: opacity 180ms ease-out;
+        pointer-events: auto;
+      }
+      html[data-theme="light"] #milo-splash {
+        background: #FFFFFF;
+        color: #0A0A0A;
+      }
+      #milo-splash.is-hiding {
+        opacity: 0;
+        pointer-events: none;
       }
       .milo-boot-mark {
         width: 44px;
@@ -39,7 +55,7 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        border: 1px solid rgba(255, 255, 255, 0.14);
+        border: 1px solid rgba(244, 244, 245, 0.14);
         border-radius: 12px;
       }
       html[data-theme="light"] .milo-boot-mark {
@@ -56,7 +72,7 @@
         width: 96px;
         height: 2px;
         border-radius: 999px;
-        background: rgba(255, 255, 255, 0.12);
+        background: rgba(244, 244, 245, 0.12);
         overflow: hidden;
       }
       html[data-theme="light"] .milo-boot-bar {
@@ -73,6 +89,7 @@
         to { transform: translateX(138%); }
       }
       @media (prefers-reduced-motion: reduce) {
+        #milo-splash { transition: none; }
         .milo-boot-bar-fill { animation: none; width: 100%; opacity: 0.5; }
       }
     </style>
@@ -89,17 +106,16 @@
     </script>
   </head>
   <body>
-    <div id="root">
-      <div class="milo-boot-splash" role="status" aria-label="Loading Milo">
-        <div class="milo-boot-mark" aria-hidden="true">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-            <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" stroke="currentColor" stroke-width="1.8" />
-            <path d="M6.8 16.5V7.8L12 12.6L17.2 7.8V16.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" stroke-linejoin="miter" />
-          </svg>
-        </div>
-        <span class="milo-boot-label">Milo</span>
-        <div class="milo-boot-bar" aria-hidden="true"><div class="milo-boot-bar-fill"></div></div>
+    <div id="root"></div>
+    <div id="milo-splash" class="milo-boot-splash" role="status" aria-label="Loading Milo">
+      <div class="milo-boot-mark" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+          <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" stroke="currentColor" stroke-width="1.8" />
+          <path d="M6.8 16.5V7.8L12 12.6L17.2 7.8V16.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" stroke-linejoin="miter" />
+        </svg>
       </div>
+      <span class="milo-boot-label">Milo</span>
+      <div class="milo-boot-bar" aria-hidden="true"><div class="milo-boot-bar-fill"></div></div>
     </div>
     <script type="module" src="/src/main.upx"></script>
   </body>

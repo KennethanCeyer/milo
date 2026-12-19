@@ -185,7 +185,7 @@ self.addEventListener('fetch', event => {
         const fallback = await cache.match(APP_SHELL_KEY);
         if (fallback) return fallback;
         return new Response(
-          '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Milo — Offline</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0C0D10;color:#EAECEF;font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:24px}h1{font-size:18px;margin:0 0 8px}p{font-size:14px;color:#9CA3AF;margin:0 0 16px}button{background:#2563EB;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div><h1>Milo is offline</h1><p>Check your connection and try again.</p><button onclick="location.reload()">Retry</button></div></body></html>',
+          '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Milo — Offline</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0B0B0C;color:#F4F4F5;font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:24px}h1{font-size:18px;margin:0 0 8px}p{font-size:14px;color:#9CA3AF;margin:0 0 16px}button{background:#2563EB;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div><h1>Milo is offline</h1><p>Check your connection and try again.</p><button onclick="location.reload()">Retry</button></div></body></html>',
           { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
         );
       }

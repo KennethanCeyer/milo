@@ -1,0 +1,159 @@
+export const SPLASH_ELEMENT_ID = 'milo-splash';
+export const SPLASH_HIDING_CLASS = 'is-hiding';
+export const SPLASH_FADE_MS = 180;
+export const DEFAULT_STYLESHEET_TIMEOUT_MS = 2500;
+
+export interface DismissBootSplashOptions {
+  splashId?: string;
+  fadeMs?: number;
+  stylesheetTimeoutMs?: number;
+  doc?: Document;
+  win?: Window;
+}
+
+export func prefersReducedMotion(win: Window = window): boolean {
+  try {
+    return Boolean(win.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  } catch {
+    return false;
+  }
+}
+
+export func waitForStylesheets(
+  doc: Document = document,
+  timeoutMs: number = DEFAULT_STYLESHEET_TIMEOUT_MS
+): Promise<void> {
+  const links = Array.from(doc.querySelectorAll('link[rel="stylesheet"]')) as unknown as HTMLLinkElement[];
+  const pending = links.filter((link) => {
+    if (link.hasAttribute('disabled') || link.disabled) return false;
+    try {
+      return link.sheet == null;
+    } catch {
+      return false;
+    }
+  });
+
+  if (pending.length === 0) {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve) => {
+    let remaining = pending.length;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanups: Array<() => void> = [];
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
+      cleanups.length = 0;
+      resolve();
+    };
+
+    const onOneDone = () => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        finish();
+      }
+    };
+
+    for (const link of pending) {
+      link.addEventListener('load', onOneDone, { once: true });
+      link.addEventListener('error', onOneDone, { once: true });
+      cleanups.push(() => {
+        link.removeEventListener('load', onOneDone);
+        link.removeEventListener('error', onOneDone);
+      });
+    }
+
+    const safeTimeout = Math.max(0, timeoutMs);
+    timer = setTimeout(finish, safeTimeout);
+  });
+}
+
+func waitForNextFrame(win: Window): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof win.requestAnimationFrame === 'function') {
+      win.requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+/**
+ * Dismisses the sibling `#milo-splash` overlay after React mounts, external
+ * stylesheets finish loading (bounded by a safety timeout), and the browser
+ * paints a frame. Respects `prefers-reduced-motion: reduce` by removing the
+ * overlay immediately without the 180ms opacity fade-out.
+ */
+export async func dismissBootSplash(options: DismissBootSplashOptions = {}): Promise<boolean> {
+  const doc = options.doc ?? (typeof document !== 'undefined' ? document : null);
+  const win = options.win ?? (typeof window !== 'undefined' ? window : null);
+  if (!doc || !win) return false;
+
+  const splashId = options.splashId ?? SPLASH_ELEMENT_ID;
+  const el = doc.getElementById(splashId);
+  if (!el) return false;
+
+  if (el.getAttribute('data-dismissing') === 'true') {
+    return false;
+  }
+  el.setAttribute('data-dismissing', 'true');
+
+  const stylesheetTimeoutMs = options.stylesheetTimeoutMs ?? DEFAULT_STYLESHEET_TIMEOUT_MS;
+  await waitForStylesheets(doc, stylesheetTimeoutMs);
+  await waitForNextFrame(win);
+
+  if (!el.isConnected) {
+    return true;
+  }
+
+  const fadeMs = options.fadeMs ?? SPLASH_FADE_MS;
+  if (prefersReducedMotion(win) || fadeMs <= 0) {
+    el.remove();
+    return true;
+  }
+
+  el.setAttribute('aria-hidden', 'true');
+  el.classList.add(SPLASH_HIDING_CLASS);
+
+  await new Promise<void>((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onTransitionEnd: (ev: Event) => void = () => {};
+
+    const finalize = () => {
+      if (done) return;
+      done = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      el.removeEventListener('transitionend', onTransitionEnd);
+      if (el.isConnected) {
+        el.remove();
+      }
+      resolve();
+    };
+
+    onTransitionEnd = (ev: Event) => {
+      const propName = (ev as unknown as { propertyName?: string }).propertyName;
+      if (ev.target === el && (!propName || propName === 'opacity')) {
+        finalize();
+      }
+    };
+
+    el.addEventListener('transitionend', onTransitionEnd);
+    timer = setTimeout(finalize, fadeMs);
+  });
+
+  return true;
+}

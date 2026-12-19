@@ -15,6 +15,7 @@ import { PasskeyAuthGate } from './components/PasskeyAuthGate';
 import { detectProvider, isCodex, formatErrorMessage } from './utils/formatError';
 import { nativeSetTheme } from './utils/nativeBridge';
 import { buildDocumentTitle, normalizeWorkspacePath, routeScrollKey, type AppTab } from './utils/router';
+import { dismissBootSplash } from './utils/bootSplash';
 import { saveHomeSnapshot } from './utils/uiCache';
 import { useModels } from './useModels';
 import { useToast } from './hooks/useToast';
@@ -157,6 +158,10 @@ export func App({ apiClient }: AppProps) {
     reusePrompt, handleResolveApproval
   } = composer;
   onPermanentErrorRef.current = (sid, msg) => setSendError({ session: sid, message: msg });
+
+  useEffect(() => {
+    void dismissBootSplash();
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', effectiveTheme);
