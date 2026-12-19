@@ -1,16 +1,42 @@
 import { useEffect, useState } from 'react'
-import { HeadingAnchor, scrollToCurrentHash, scrollToElementById } from 'wrapup'
-import { DOC_CHAPTERS, findDocChapter } from '../data/docs.upx'
+import { Callout, HeadingAnchor, renderInline, scrollToCurrentHash, scrollToElementById } from 'wrapup'
+import { DEFAULT_DOC_SLUG, DOC_CHAPTERS, DOC_GROUPS, findDocChapter, getRelatedChapters } from '../data/docs.upx'
 import { CodeBlock } from '../components/CodeBlock.upx'
+import { DocsEmbeddedWidget } from '../components/DocsEmbeddedWidgets.upx'
 
-export func DocsPage({ slug, navigate }) {
+func filterChapters(chapters, rawQuery) {
+    const q = String(rawQuery || "").trim().toLowerCase()
+    if q === "" { return chapters }
+    return chapters.filter((ch) => {
+        if String(ch.title || "").toLowerCase().indexOf(q) >= 0 { return true }
+        if String(ch.subtitle || "").toLowerCase().indexOf(q) >= 0 { return true }
+        if String(ch.description || "").toLowerCase().indexOf(q) >= 0 { return true }
+        if String(ch.group || "").toLowerCase().indexOf(q) >= 0 { return true }
+        if ch.keywords {
+            for (let k = 0; k < ch.keywords.length; k = k + 1) {
+                if String(ch.keywords[k]).toLowerCase().indexOf(q) >= 0 { return true }
+            }
+        }
+        const secs = ch.sections || []
+        for (let i = 0; i < secs.length; i = i + 1) {
+            if String(secs[i].heading || "").toLowerCase().indexOf(q) >= 0 { return true }
+        }
+        return false
+    })
+}
+
+export func DocsPage({ slug, navigate, theme }) {
     const [query, setQuery] = useState("")
-    const chapter = findDocChapter(slug || "architecture")
-    const firstSecId = chapter && chapter.sections && chapter.sections.length > 0 ? chapter.sections[0].id : ""
+    const [mobileOpen, setMobileOpen] = useState(false)
+    const [lightbox, setLightbox] = useState(null)
+
+    const chapter = findDocChapter(slug || DEFAULT_DOC_SLUG)
+    const sections = chapter && chapter.sections ? chapter.sections : []
+    const firstSecId = sections.length > 0 ? sections[0].id : ""
     const [activeSectionId, setActiveSectionId] = useState(firstSecId)
 
     useEffect(() => {
-        if typeof window === "undefined" || !chapter || !chapter.sections || chapter.sections.length === 0 {
+        if typeof window === "undefined" || sections.length === 0 {
             setActiveSectionId(firstSecId)
             return
         }
@@ -22,11 +48,11 @@ export func DocsPage({ slug, navigate }) {
             setActiveSectionId(firstSecId)
         }
         const onScroll = () => {
-            let current = chapter.sections[0].id
-            for (let i = 0; i < chapter.sections.length; i = i + 1) {
-                const el = document.getElementById(chapter.sections[i].id)
+            let current = sections[0].id
+            for (let i = 0; i < sections.length; i = i + 1) {
+                const el = document.getElementById(sections[i].id)
                 if el && el.getBoundingClientRect && el.getBoundingClientRect().top <= 140 {
-                    current = chapter.sections[i].id
+                    current = sections[i].id
                 }
             }
             setActiveSectionId(current)
@@ -35,18 +61,19 @@ export func DocsPage({ slug, navigate }) {
         return () => window.removeEventListener("scroll", onScroll)
     }, [chapter.slug, firstSecId])
 
-    const q = query.trim().toLowerCase()
-    const filtered = DOC_CHAPTERS.filter((ch) => {
-        if q === "" { return true }
-        if ch.title.toLowerCase().indexOf(q) >= 0 { return true }
-        if ch.description.toLowerCase().indexOf(q) >= 0 { return true }
-        for (let i = 0; i < ch.sections.length; i = i + 1) {
-            if ch.sections[i].heading.toLowerCase().indexOf(q) >= 0 { return true }
+    useEffect(() => {
+        if typeof window === "undefined" || (!mobileOpen && !lightbox) { return }
+        const onKey = (e) => {
+            if e.key === "Escape" {
+                setMobileOpen(false)
+                setLightbox(null)
+            }
         }
-        return false
-    })
+        window.addEventListener("keydown", onKey)
+        return () => window.removeEventListener("keydown", onKey)
+    }, [mobileOpen, lightbox])
 
-    const groups = ["Core System", "Security", "Agent Runtime", "Clients"]
+    const filtered = filterChapters(DOC_CHAPTERS, query)
     let curIdx = 0
     for (let i = 0; i < DOC_CHAPTERS.length; i = i + 1) {
         if DOC_CHAPTERS[i].slug === chapter.slug {
@@ -56,56 +83,221 @@ export func DocsPage({ slug, navigate }) {
     }
     const prevCh = curIdx > 0 ? DOC_CHAPTERS[curIdx - 1] : null
     const nextCh = curIdx + 1 < DOC_CHAPTERS.length ? DOC_CHAPTERS[curIdx + 1] : null
+    const relatedChapters = getRelatedChapters(chapter)
 
     const goDoc = (targetSlug) => {
+        setMobileOpen(false)
         navigate("/docs/" + targetSlug)
     }
 
+    const renderNavGroups = (list) => {
+        if list.length === 0 {
+            return <p className="docs-empty-search">No chapters match "{query}".</p>
+        }
+        return DOC_GROUPS.map((grp) => {
+            const items = list.filter((c) => c.group === grp)
+            if items.length === 0 { return null }
+            return <div key={grp} className="docs-group">
+                <p className="docs-group-label">{grp}</p>
+                {items.map((item) => <button
+                    key={item.slug}
+                    type="button"
+                    className={item.slug === chapter.slug ? "docs-nav-btn is-active" : "docs-nav-btn"}
+                    aria-current={item.slug === chapter.slug ? "page" : undefined}
+                    onClick={() => goDoc(item.slug)}
+                >
+                    {item.icon && <i className={item.icon + " docs-nav-icon"} aria-hidden="true" />}
+                    <span>{item.title}</span>
+                </button>)}
+            </div>
+        })
+    }
+
+    const isDark = theme === "dark"
+
     return <div className="docs-shell">
+        <div className="docs-mobile-bar">
+            <button
+                type="button"
+                className="docs-mobile-toggle"
+                aria-expanded={mobileOpen}
+                aria-controls="docs-mobile-drawer"
+                onClick={() => setMobileOpen(!mobileOpen)}
+            >
+                <span className="docs-mobile-toggle-left">
+                    <i className={mobileOpen ? "ri-close-line" : "ri-menu-2-line"} aria-hidden="true" />
+                    <span>{chapter.title}</span>
+                </span>
+                <span className="docs-mobile-toggle-right">
+                    <span className="tnum">{curIdx + 1}/{DOC_CHAPTERS.length}</span>
+                    <i className={mobileOpen ? "ri-arrow-up-s-line" : "ri-arrow-down-s-line"} aria-hidden="true" />
+                </span>
+            </button>
+
+            {mobileOpen && <div id="docs-mobile-drawer" className="docs-mobile-drawer" role="region" aria-label="Documentation chapters">
+                <div className="docs-search-box">
+                    <i className="ri-search-line" aria-hidden="true" />
+                    <input
+                        type="search"
+                        className="docs-search-input"
+                        placeholder={"Search " + DOC_CHAPTERS.length + " chapters..."}
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        aria-label="Filter documentation chapters"
+                    />
+                </div>
+                {renderNavGroups(filtered)}
+            </div>}
+        </div>
+
         <aside className="docs-sidebar" aria-label="Documentation chapters">
             <div className="docs-search-box">
                 <i className="ri-search-line" aria-hidden="true" />
                 <input
                     type="search"
                     className="docs-search-input"
-                    placeholder="Filter chapters..."
+                    placeholder={"Search " + DOC_CHAPTERS.length + " chapters..."}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     aria-label="Filter documentation chapters"
                 />
             </div>
 
-            {groups.map((grp) => {
-                const items = filtered.filter((c) => c.group === grp)
-                if items.length === 0 { return null }
-                return <div key={grp} className="docs-group">
-                    <p className="docs-group-label">{grp}</p>
-                    {items.map((item) => <button
-                        key={item.slug}
-                        type="button"
-                        className={item.slug === chapter.slug ? "docs-nav-btn is-active" : "docs-nav-btn"}
-                        onClick={() => goDoc(item.slug)}
-                    >
-                        {item.title}
-                    </button>)}
-                </div>
-            })}
+            {renderNavGroups(filtered)}
         </aside>
 
         <article className="docs-article">
-            <p className="section-eyebrow">{chapter.group}</p>
+            <div className="docs-article-meta">
+                <span className="section-eyebrow" style={{ margin: 0 }}>{chapter.group}</span>
+                <span className="docs-meta-sep" aria-hidden="true">/</span>
+                <span className="docs-meta-pill tnum">Chapter {curIdx + 1} of {DOC_CHAPTERS.length}</span>
+                {chapter.readTime && <span className="docs-meta-pill">{chapter.readTime}</span>}
+            </div>
             <h1>{chapter.title}</h1>
-            <p>{chapter.description}</p>
+            <p className="docs-lead">{renderInline(chapter.description, navigate)}</p>
 
-            {chapter.sections.map((sec) => <section key={sec.id}>
+            {sections.map((sec) => <section key={sec.id} className="docs-section">
                 <HeadingAnchor id={sec.id} as="h2" title={sec.heading}>{sec.heading}</HeadingAnchor>
-                <p>{sec.body}</p>
+
+                {sec.callout && <Callout
+                    tone={sec.callout.tone || "info"}
+                    title={sec.callout.title}
+                    body={sec.callout.body}
+                    href={sec.callout.href}
+                    linkLabel={sec.callout.linkLabel}
+                    navigate={navigate}
+                />}
+
+                {sec.body && <p>{renderInline(sec.body, navigate)}</p>}
+
+                {sec.paragraphs && sec.paragraphs.map((para, pIdx) => <p key={pIdx}>
+                    {renderInline(para, navigate)}
+                </p>)}
+
+                {sec.steps && <ol className="docs-steps">
+                    {sec.steps.map((st, sIdx) => <li key={sIdx} className="docs-step-item">
+                        <span className="docs-step-num tnum">{sIdx + 1}</span>
+                        <div className="docs-step-body">
+                            <strong>{st.title}</strong>
+                            <p>{renderInline(st.text, navigate)}</p>
+                        </div>
+                    </li>)}
+                </ol>}
+
+                {sec.bullets && <ul className="docs-list">
+                    {sec.bullets.map((b, bIdx) => <li key={bIdx}>{renderInline(b, navigate)}</li>)}
+                </ul>}
+
+                {sec.comparison && <div className="docs-compare-grid">
+                    {sec.comparison.map((col, cIdx) => <div key={cIdx} className="docs-compare-card">
+                        <div className="docs-compare-head">
+                            <strong>{col.title}</strong>
+                            {col.badge && <span className="docs-compare-badge">{col.badge}</span>}
+                        </div>
+                        <ul className="docs-compare-list">
+                            {col.points.map((pt, ptIdx) => <li key={ptIdx}>{renderInline(pt, navigate)}</li>)}
+                        </ul>
+                    </div>)}
+                </div>}
+
+                {sec.widget && <div className="docs-widget-slot">
+                    <DocsEmbeddedWidget kind={sec.widget} theme={theme} navigate={navigate} />
+                </div>}
+
+                {sec.demo && <figure className="docs-demo">
+                    <button
+                        type="button"
+                        className="docs-demo-trigger"
+                        onClick={() => setLightbox({
+                            src: isDark ? sec.demo.dark : sec.demo.light,
+                            alt: sec.demo.alt || sec.heading,
+                            caption: sec.demo.caption || sec.heading
+                        })}
+                        aria-label={"Zoom screenshot: " + (sec.demo.alt || sec.heading)}
+                    >
+                        <div className="docs-demo-phone-stage">
+                            <img
+                                src={sec.demo.light}
+                                alt={sec.demo.alt || sec.heading}
+                                className="docs-demo-img theme-img-light"
+                            />
+                            <img
+                                src={sec.demo.dark}
+                                alt={sec.demo.alt || sec.heading}
+                                className="docs-demo-img theme-img-dark"
+                            />
+                        </div>
+                        <span className="docs-zoom-hint">
+                            <i className="ri-zoom-in-line" aria-hidden="true" />
+                            <span>Inspect full size</span>
+                        </span>
+                    </button>
+                    {sec.demo.caption && <figcaption className="docs-demo-caption">
+                        {renderInline(sec.demo.caption, navigate)}
+                    </figcaption>}
+                </figure>}
+
+                {sec.gallery && <div className="docs-gallery-grid">
+                    {sec.gallery.map((item, gIdx) => <figure key={gIdx} className="docs-gallery-card">
+                        <button
+                            type="button"
+                            className="docs-demo-trigger"
+                            onClick={() => setLightbox({
+                                src: isDark ? item.dark : item.light,
+                                alt: item.alt || item.title,
+                                caption: item.title
+                            })}
+                            aria-label={"Zoom screenshot: " + (item.alt || item.title)}
+                        >
+                            <div className="docs-gallery-frame">
+                                <img src={item.light} alt={item.alt || item.title} className="docs-gallery-img theme-img-light" />
+                                <img src={item.dark} alt={item.alt || item.title} className="docs-gallery-img theme-img-dark" />
+                            </div>
+                        </button>
+                        <figcaption className="docs-demo-caption">{item.title}</figcaption>
+                    </figure>)}
+                </div>}
+
                 {sec.code && <CodeBlock
                     title={sec.codeTitle}
                     lang={sec.codeLang || "text"}
                     code={sec.code}
+                    output={sec.output}
+                    outputTitle={sec.outputTitle}
+                    outputLang={sec.outputLang}
                 />}
-                {sec.table && <div style={{ overflowX: "auto" }}>
+
+                {sec.snippets && sec.snippets.map((snip, snIdx) => <CodeBlock
+                    key={snIdx}
+                    title={snip.title}
+                    lang={snip.lang || "text"}
+                    code={snip.code}
+                    output={snip.output}
+                    outputTitle={snip.outputTitle}
+                    outputLang={snip.outputLang}
+                />)}
+
+                {sec.table && <div className="docs-table-wrap">
                     <table className="docs-table">
                         <thead>
                             <tr>
@@ -115,20 +307,41 @@ export func DocsPage({ slug, navigate }) {
                         <tbody>
                             {sec.table.rows.map((r, rIdx) => <tr key={rIdx}>
                                 {r.map((cell, cIdx) => <td key={cIdx}>
-                                    {cIdx === 0 ? <code>{cell}</code> : cell}
+                                    {cIdx === 0 ? <code>{cell}</code> : renderInline(cell, navigate)}
                                 </td>)}
                             </tr>)}
                         </tbody>
                     </table>
                 </div>}
+
+                {sec.note && <Callout tone="note" body={sec.note} navigate={navigate} />}
             </section>)}
+
+            {relatedChapters.length > 0 && <section className="docs-related" aria-label="Related documentation">
+                <p className="docs-related-label">Related Docs</p>
+                <div className="docs-related-grid">
+                    {relatedChapters.map((rel) => <button
+                        key={rel.slug}
+                        type="button"
+                        className="docs-related-card"
+                        onClick={() => goDoc(rel.slug)}
+                    >
+                        <div className="docs-related-head">
+                            {rel.icon && <i className={rel.icon} aria-hidden="true" />}
+                            <span className="docs-related-group">{rel.group}</span>
+                        </div>
+                        <strong className="docs-related-title">{rel.title}</strong>
+                        <span className="docs-related-sub">{rel.subtitle || rel.description}</span>
+                    </button>)}
+                </div>
+            </section>}
 
             <nav className="docs-pager" aria-label="Chapter pagination">
                 {prevCh ? <button type="button" className="docs-pager-btn" onClick={() => goDoc(prevCh.slug)}>
                     <span className="docs-pager-dir">Previous</span>
                     <span className="docs-pager-title">{prevCh.title}</span>
                 </button> : <span />}
-                {nextCh ? <button type="button" className="docs-pager-btn" style={{ textAlign: "right" }} onClick={() => goDoc(nextCh.slug)}>
+                {nextCh ? <button type="button" className="docs-pager-btn is-next" onClick={() => goDoc(nextCh.slug)}>
                     <span className="docs-pager-dir">Next</span>
                     <span className="docs-pager-title">{nextCh.title}</span>
                 </button> : <span />}
@@ -137,9 +350,58 @@ export func DocsPage({ slug, navigate }) {
 
         <aside className="docs-toc" aria-label="On this page">
             <p className="docs-toc-title">On this page</p>
-            {chapter.sections.map((sec) => <a key={sec.id} href={"#" + sec.id} className={activeSectionId === sec.id ? "docs-toc-link is-active" : "docs-toc-link"} onClick={(e) => { e.preventDefault(); setActiveSectionId(sec.id); if typeof window !== "undefined" { if window.history && window.history.pushState { window.history.pushState(null, "", "#" + sec.id) } scrollToElementById(sec.id, 88) } }}>
+            {sections.map((sec) => <a
+                key={sec.id}
+                href={"#" + sec.id}
+                className={activeSectionId === sec.id ? "docs-toc-link is-active" : "docs-toc-link"}
+                aria-current={activeSectionId === sec.id ? "location" : undefined}
+                onClick={(e) => {
+                    e.preventDefault()
+                    setActiveSectionId(sec.id)
+                    if typeof window !== "undefined" {
+                        if window.history && window.history.pushState {
+                            window.history.pushState(null, "", "#" + sec.id)
+                        }
+                        scrollToElementById(sec.id, 88)
+                    }
+                }}
+            >
                 {sec.heading}
             </a>)}
+
+            <div className="docs-toc-links-extra">
+                <button type="button" className="docs-toc-action" onClick={() => navigate("/playground")}>
+                    <i className="ri-shield-check-line" aria-hidden="true" />
+                    <span>Open Inspector</span>
+                </button>
+                <a
+                    href="https://github.com/KennethanCeyer/milo/tree/main/website/src/data"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="docs-toc-action"
+                >
+                    <i className="ri-edit-line" aria-hidden="true" />
+                    <span>Edit on GitHub</span>
+                </a>
+            </div>
         </aside>
+
+        {lightbox && <div
+            className="docs-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={lightbox.alt}
+            onClick={() => setLightbox(null)}
+        >
+            <div className="docs-lightbox-panel" onClick={(e) => e.stopPropagation()}>
+                <div className="docs-lightbox-head">
+                    <span>{lightbox.caption}</span>
+                    <button type="button" className="icon-btn" onClick={() => setLightbox(null)} aria-label="Close image preview">
+                        <i className="ri-close-line" aria-hidden="true" />
+                    </button>
+                </div>
+                <img src={lightbox.src} alt={lightbox.alt} className="docs-lightbox-img" />
+            </div>
+        </div>}
     </div>
 }

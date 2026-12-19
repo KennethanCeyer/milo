@@ -1,0 +1,420 @@
+// Agent Runtime chapters (7-12): Multi-Agent Model Routing, Cross-OS Federation Mesh,
+// Background Jobs & Sleep-and-Wake Watchdog, Observability/Step Replay/Diff, Workspace Explorer, KTEX & Media Previewers.
+
+export const DOCS_RUNTIME = [
+    {
+        slug: "model-routing",
+        group: "Agent Runtime",
+        icon: "ri-cpu-line",
+        readTime: "6 min read",
+        title: "Multi-Agent Model Routing",
+        subtitle: "Switch seamlessly mid-session across Claude Code, Codex, Gemini, OpenCode, and Aider with shared context and per-model effort memory.",
+        description: "Route every turn to the best coding agent for the job without losing conversation history, attachments, or single-writer MCP tool access.",
+        keywords: ["claude code", "codex", "gemini", "opencode", "aider", "model", "effort", "live search", "sandbox"],
+        related: ["single-writer-queue", "federation", "observability-replay", "mcp-bridge"],
+        sections: [
+            {
+                id: "dynamic-provider-discovery",
+                heading: "Dynamic Discovery & Unified Model Prefixes",
+                callout: {
+                    tone: "info",
+                    title: "One conversation thread, five coding agents",
+                    body: "Ask Claude Code to architect a refactor, switch to Codex for deep compiler diagnostics, and hand off to Gemini or OpenCode for documentation—all inside the same session sharing the last 8 completed turns and project working directory."
+                },
+                body: "Authenticated clients query `GET /api/providers` and `GET /api/models` to inspect live CLI installation status, OAuth/API-key readiness, and supported reasoning effort levels. Each task persists its exact `model` and `effort`, while the mobile client remembers your last chosen effort per model.",
+                table: {
+                    headers: ["Model Prefix / ID", "Provider", "Execution Adapter & Capabilities"],
+                    rows: [
+                        ["claude:claude-sonnet-4-6", "Claude Code", "Spawns Anthropic Claude Code CLI with stream-json thinking trace, tool calls, session resume, and ephemeral 0600 --mcp-config."],
+                        ["codex:gpt-6.3-astra", "Codex", "Runs ephemeral Codex app-server inside a tmpfs CODEX_HOME with per-project sandbox rules and internal [mcp_servers.milo] lease."],
+                        ["gemini-4-neon", "Gemini", "Native streaming API runner with full in-process tool dispatcher, thinking budget, live web search, and direct QueueManager access."],
+                        ["opencode:anthropic/claude-sonnet-4-5", "OpenCode", "Runs OpenCode CLI across 75+ LLM providers with live JSON event streaming and OPENCODE_CONFIG_CONTENT MCP injection."],
+                        ["aider:claude-sonnet-4-5", "Aider", "Runs Aider CLI for Git-native pair programming with automated commit diffs."]
+                    ]
+                }
+            },
+            {
+                id: "providers-api-output",
+                heading: "Inspecting Live Provider Readiness",
+                body: "Query `GET /api/providers` (or call MCP `agent_list_providers`) to verify which CLIs and API credentials are currently available on the daemon.",
+                codeTitle: "REST | Query installed and ready agent providers",
+                codeLang: "bash",
+                code: `curl -sS -H "Authorization: Bearer milo_tok_demo_secret" \\
+  "https://milo.example.com/api/providers" | jq`,
+                outputTitle: "HTTP 200 OK",
+                outputLang: "json",
+                output: `{
+  "providers": [
+    { "id": "claude", "name": "Claude Code", "installed": true, "ready": true, "authMode": "oauth_or_key" },
+    { "id": "codex", "name": "Codex CLI", "installed": true, "ready": true, "authMode": "vault_tmpfs" },
+    { "id": "gemini", "name": "Gemini API", "installed": true, "ready": true, "authMode": "vault_api_key" },
+    { "id": "opencode", "name": "OpenCode", "installed": true, "ready": true, "authMode": "provider_env" },
+    { "id": "aider", "name": "Aider", "installed": false, "ready": false, "authMode": "not_installed" }
+  ]
+}`
+            },
+            {
+                id: "codex-sandbox-and-uploads",
+                heading: "Attachments, Live Web Search & Codex Network Isolation",
+                body: "The composer accepts up to 6 non-empty file attachments totaling 10 MiB per request under the active project's `milo-uploads/` folder. Enabling **Settings -> Live web search** passes `liveSearch: true` on supported models and records real search queries inside the Think Fold.",
+                bullets: [
+                    "**Codex Sandbox**: Allows writes strictly inside the active project root; `.git/config` and `.git/hooks` stay read-only to prevent hook injection.",
+                    "**Scoped Network Proxy**: Projects with an HTTPS `github.com` remote enable the Codex proxy solely for `github.com`; non-GitHub projects stay completely offline inside the sandbox.",
+                    "**Internal Ephemeral MCP Lease**: External CLIs receive a short-lived, RAM-only 256-bit Bearer token (`InternalMcpLease`) bound to loopback `127.0.0.1` and revoked immediately in `finally`."
+                ]
+            }
+        ]
+    },
+    {
+        slug: "federation",
+        group: "Agent Runtime",
+        icon: "ri-global-line",
+        readTime: "7 min read",
+        title: "Cross-OS Federation Mesh",
+        subtitle: "Delegate native GPU, Xcode/Metal, Vulkan/D3D12, GUI, and packaging jobs across mac-runner, win-runner, and milo-runner.",
+        description: "Orchestrate a 4-OS fleet from one monochrome mobile client. Keep your lightweight Linux Cloud VM as the always-on brain while delegating native OS tasks to live macOS, Windows, and Linux peers.",
+        keywords: ["federation", "mac-runner", "win-runner", "milo-runner", "os icons", "macos", "windows", "linux", "gpu", "xcode"],
+        related: ["model-routing", "single-writer-queue", "tunnel-iap-deployment", "mcp-bridge"],
+        sections: [
+            {
+                id: "why-federation-mesh",
+                heading: "Mental Model: Cloud Brain + Native OS Hands",
+                callout: {
+                    tone: "info",
+                    title: "Never simulate macOS Metal or Windows Direct3D on a Linux e2-micro",
+                    body: "Instead of paying for oversized cloud GPU VMs or hitting Linux sandbox walls when signing DMGs, running Xcode builds, or verifying Vulkan/Win32 rendering, Milo delegates those steps to your live home/office peers over authenticated outbound tunnels."
+                },
+                body: "Every session and queued task in Milo carries explicit execution host metadata: `executionTarget` (`local` or `federated`), `hostName`, `hostOs` (`windows`, `macos`, `linux`, `cloud`), and `peerId`. Local Cloud VM runs default cleanly to `local / Cloud VM / cloud`, while delegated work renders OS-specific Remix Icons (`ri-apple-fill`, `ri-windows-fill`, `ri-ubuntu-line`, `ri-cloud-line`) across the Home list, Queue sheet, live Session Header, and Task Turn cards.",
+                widget: "federation-live"
+            },
+            {
+                id: "peer-capabilities-and-cli",
+                heading: "Peer Roles & Live Delegation CLI / MCP",
+                body: "Check connected peers via `GET /api/federation`, MCP `federation_status`, or the `milo-fed` CLI, then delegate autonomous build, GPU rendering, or GUI sessions directly to the target OS.",
+                table: {
+                    headers: ["Peer ID", "OS / Arch", "Typical Delegated Workloads"],
+                    rows: [
+                        ["mac-runner", "macOS / arm64", "Apple Silicon Aqua GUI session, Metal GPU shaders, Xcode builds, iOS Capacitor IPA signing, DMG packaging."],
+                        ["win-runner", "Windows / x86_64", "Interactive Session 1 desktop with native Vulkan/D3D12 GPU, PowerShell bridge, Win32/DWM/ConPTY tests, MSI verification."],
+                        ["milo-runner", "Linux / x86_64", "High-CPU native Linux builds, Docker/Playwright suites, CUDA/GPU compute benchmarks, Linux distribution packaging."]
+                    ]
+                },
+                codeTitle: "CLI | Inspect online peers and delegate a native macOS build session",
+                codeLang: "bash",
+                code: `# 1. List online peers and live delegated load
+milo-fed peers
+
+# 2. Delegate an autonomous Metal shader & DMG verification task to mac-runner
+milo-fed session mac-runner upterm \\
+  "Build release binary with Metal renderer enabled, run visual check, and report summary." \\
+  --agent auto --mode auto --timeout 600`,
+                outputTitle: "Terminal output",
+                outputLang: "text",
+                output: `PEER         OS             STATUS  AGENTS
+mac-runner   macos/arm64    online  codex, agy, gemini
+win-runner   windows/x86_64 online  agy, gemini
+milo-runner  linux/x86_64   online  codex
+
+[fed] started session fed_ses_9c41a2 on mac-runner (project=upterm, agent=codex)
+[fed] completed exit=0 in 42.8s -> Metal frame test PASS, DMG verified (14.2 MB)`
+            },
+            {
+                id: "federation-ui-visualization",
+                heading: "Visualizing Execution Targets in Mobile & Web UI",
+                body: "The Queue sheet and Home screen pair a live **Federation Summary Bar** with non-wrapping monochrome OS pills (`white-space: nowrap; flex-shrink: 0`) tested down to 320px iPhone SE screens so you always know which computer is running each queued job.",
+                demo: {
+                    light: "/assets/docs/queue-federated-light.webp",
+                    dark: "/assets/docs/queue-federated-dark.webp",
+                    alt: "Milo Queue sheet showing connected Cloud VM, Mac Studio, Windows PC, and Linux GPU nodes with OS icons and active delegated task",
+                    caption: "Queue sheet in Light and Dark themes showing inverted active Federated Mac Studio pill and queued Windows PC / Linux GPU tasks."
+                },
+                note: "Security boundary: never request private keys, OS keychains, raw credentials, or PII over federation calls. Federation is strictly scoped to build, test, render, and workspace verification."
+            }
+        ]
+    },
+    {
+        slug: "background-jobs",
+        group: "Agent Runtime",
+        icon: "ri-time-line",
+        readTime: "6 min read",
+        title: "Background Jobs & Sleep-and-Wake Watchdog",
+        subtitle: "Supervise multi-hour or multi-day training, builds, benchmarks, and servers autonomously without bloating LLM context.",
+        description: "Detach long-running shell commands into persistent log files and hand monitoring to Milo's Sleep-and-Wake daemon watchdog with automatic stall detection, error pattern triggers, and bounded auto-restarts.",
+        keywords: ["background job", "sleep and wake", "watchdog", "schedule_job_watch", "stall", "restart", "long-running", "supervisor"],
+        related: ["single-writer-queue", "observability-replay", "operations", "mcp-bridge"],
+        sections: [
+            {
+                id: "why-sleep-and-wake",
+                heading: "Mental Model: Why Sleep-and-Wake Beats Polling Loops?",
+                callout: {
+                    tone: "tip",
+                    title: "Zero context bloat for 6-hour or 7-day runs",
+                    body: "If an agent calls `sleep 60` inside a single turn for 12 hours, the LLM context window explodes with repetitive logs and blocks your session. Sleep-and-Wake frees the session immediately and wakes Milo only on your chosen cadence—or the instant a failure or stall occurs."
+                },
+                body: "Milo separates **process execution** (`start_background_job`, detached into its own process group writing to a persistent log file) from **autonomous supervision** (`schedule_job_watch`, persisted in SQLite `job_watches` and ticked by `JobSupervisor` strictly while the daemon holds the active worker lease).",
+                steps: [
+                    { title: "Launch & Verify Startup", text: "Call `start_background_job` for any command running longer than a few minutes (ML training, full LLVM rebuilds, fuzzers, benchmarks) and inspect the initial tail with `check_background_job`." },
+                    { title: "Register Watch & End Turn", text: "Call `schedule_job_watch` with `nextCheckSeconds` (e.g., 120s early, scaling to 1800s once steady, or 7200-21600s for multi-day runs), `stallThresholdSeconds`, `errorPatterns`, and a compact `handoffNote`—then end the turn so the chat stays responsive." },
+                    { title: "Automatic Wake on Schedule or Anomaly", text: "The daemon watchdog wakes Milo automatically at `nextCheckAt`, OR immediately when the process exits, matches a fatal `errorPattern` in new log lines, or goes silent for `stallThresholdSeconds`." },
+                    { title: "Adapt, Restart, or Complete", text: "On wake, Milo inspects recent logs and either widens `nextCheckSeconds` via `update_job_watch`, diagnoses and restarts (`stop_background_job` -> `start_background_job` -> `update_job_watch(incrementRestart=true)`), or closes the watch with `complete_job_watch`." }
+                ]
+            },
+            {
+                id: "watch-api-and-telemetry",
+                heading: "Supervision Lifecycle, Telemetry & Manual Wake",
+                body: "Inspect live watches anytime via `GET /api/watches` or MCP `job_watches_list`, trigger an early inspection with `job_watch_check_now`, or pause/adjust intervals via `job_watch_update`.",
+                codeTitle: "MCP | Schedule a multi-hour benchmark watch with stall & OOM triggers",
+                codeLang: "json",
+                code: `{
+  "tool": "schedule_job_watch",
+  "arguments": {
+    "jobId": "job_48c91a2e",
+    "label": "LLVM full bootstrap",
+    "goal": "Compile stage-2 LLVM release toolchain and pass full regression suite",
+    "nextCheckSeconds": 300,
+    "stallThresholdSeconds": 1800,
+    "maxRestarts": 3,
+    "errorPatterns": ["OUT OF MEMORY", "fatal error:", "SIGKILL"],
+    "handoffNote": "Stage 1 complete (38%). Next check verify stage 2 link + test count."
+  }
+}`,
+                outputTitle: "Watch telemetry | GET /api/watches",
+                outputLang: "json",
+                output: `{
+  "watches": [
+    {
+      "id": "wat_7a2f109e",
+      "jobId": "job_48c91a2e",
+      "label": "LLVM full bootstrap",
+      "status": "active",
+      "alive": true,
+      "elapsedSec": 1842,
+      "silentSec": 4,
+      "restartCount": 0,
+      "maxRestarts": 3,
+      "nextCheckAt": "2026-12-19T07:35:00.000Z"
+    }
+  ]
+}`
+            },
+            {
+                id: "orphan-process-group-cleanup",
+                heading: "Process Group Isolation & Clean Shutdown",
+                body: "Every background job and foreground shell tool spawns in a dedicated POSIX process group tracked by `daemon/src/agent/process-groups.up`. When cancelled or timed out, Milo sends `SIGTERM` followed by a process-group `SIGKILL` (`kill(-pgid, SIGKILL)`) so stubborn grandchild test binaries never become zombies or delay systemd Blue-Green drain.",
+                note: "During Blue-Green reloads, `JobSupervisor.tick()` runs strictly on the `active` slot holding `worker_leases`, preventing duplicate wake tasks from a `standby` instance."
+            }
+        ]
+    },
+    {
+        slug: "observability-replay",
+        group: "Agent Runtime",
+        icon: "ri-bar-chart-grouped-line",
+        readTime: "7 min read",
+        title: "Observability, Step Replay & Live Diff",
+        subtitle: "Token and cost rollups, tool latency p95 timelines, step-level fork/replay, FTS5 full-text search, and live Git Diff review.",
+        description: "Gain Temporal- and OpenHands-grade visibility into every agent turn: track spend and tool latency, fork sessions from any intermediate step, search Korean and English history with FTS5, and review live Git diffs inline.",
+        keywords: ["observability", "tokens", "cost", "latency", "p95", "replay", "fork", "live diff", "fts5", "search"],
+        related: ["single-writer-queue", "model-routing", "workspace", "two-factor-security"],
+        sections: [
+            {
+                id: "cost-and-tool-observability",
+                heading: "Token Usage, Estimated Cost & Tool Latency Rollups",
+                body: "Every completed turn records input, output, thinking, and cached tokens alongside estimated API cost (`GET /api/usage`), while every tool invocation logs its category (`read`, `write`, `shell`, `push`), status (`ok`, `error`, `denied`), and wall-clock latency into `tool_executions`. `GET /api/observability` aggregates task success rates, average/p95 tool latency, daily rollups, and per-task timelines.",
+                demo: {
+                    light: "/assets/docs/usage-observability-light.webp",
+                    dark: "/assets/docs/usage-observability-dark.webp",
+                    alt: "Milo Usage and Observability sheet showing token totals, estimated USD spend, flat monochrome donut chart, and expandable model breakdowns",
+                    caption: "Usage & Observability sheet in Light and Dark themes with interactive flat SVG donut chart and per-model breakdowns."
+                },
+                codeTitle: "REST | Fetch 7-day observability rollups (cost, success rate, p95 latency)",
+                codeLang: "bash",
+                code: `curl -sS -H "Authorization: Bearer milo_tok_demo_secret" \\
+  "https://milo.example.com/api/observability?range=7d" | jq`,
+                outputTitle: "HTTP 200 OK",
+                outputLang: "json",
+                output: `{
+  "range": "7d",
+  "summary": {
+    "taskSuccessRate": 0.964,
+    "toolSuccessRate": 0.988,
+    "avgToolLatencyMs": 148,
+    "p95ToolLatencyMs": 890,
+    "totalTokens": 1509000,
+    "estimatedCostUsd": 4.70
+  },
+  "tools": [
+    { "toolName": "read_file", "calls": 312, "okRate": 1.0, "avgMs": 19, "p95Ms": 44 },
+    { "toolName": "run_command", "calls": 94, "okRate": 0.96, "avgMs": 412, "p95Ms": 1120 }
+  ]
+}`
+            },
+            {
+                id: "step-fork-replay-and-diff",
+                heading: "Step Checkpoints, Diagnostic Replay & Live Git Diff Review",
+                body: "Milo persists snapshots at each tool step (`task_step_snapshots`). From any turn, you can fork a brand-new branch starting cleanly at step `N` (`POST /api/sessions/:id/branch` with `fromStepIndex`), or replay a failed task with structured root-cause diagnosis (`auth`, `rate_limit`, `network`, `tool_error`, `policy_denied`, `timeout`, `cancelled`) via `POST /api/queue/:id/replay`.",
+                snippets: [
+                    {
+                        title: "REST | Review live Git diff and send an inline Approve / Steer comment",
+                        lang: "bash",
+                        code: `# 1. Inspect staged, unstaged, and untracked changes in the active session repo
+curl -sS -H "Authorization: Bearer milo_tok_demo_secret" \\
+  "https://milo.example.com/api/sessions/ses_core_01/diff" | jq '{branch, totalAdded, totalRemoved, files: [.files[].path]}'
+
+# 2. Approve or steer directly from the Diff sheet
+curl -sS -X POST "https://milo.example.com/api/sessions/ses_core_01/diff/comment" \\
+  -H "Authorization: Bearer milo_tok_demo_secret" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "action": "steer", "path": "daemon/src/db/lease-store.up", "comment": "Add a unit test for expired lease takeover." }' | jq`,
+                        outputTitle: "HTTP 200 OK",
+                        outputLang: "json",
+                        output: `{
+  "branch": "main",
+  "totalAdded": 64,
+  "totalRemoved": 12,
+  "files": ["daemon/src/db/lease-store.up", "daemon/test/lifecycle-splitbrain.test.ts"]
+}
+{
+  "ok": true,
+  "delivery": "steered",
+  "taskId": "tsk_91f2a4c0b812"
+}`
+                    },
+                    {
+                        title: "REST | FTS5 Korean & English full-text search (Cmd/Ctrl+K)",
+                        lang: "bash",
+                        code: `curl -sS -H "Authorization: Bearer milo_tok_demo_secret" \\
+  "https://milo.example.com/api/search?q=blue-green&status=completed&limit=5" | jq`,
+                        outputTitle: "HTTP 200 OK (FTS5 unicode61 + CJK fallback)",
+                        outputLang: "json",
+                        output: `{
+  "query": "blue-green",
+  "total": 2,
+  "results": [
+    {
+      "sessionId": "ses_core_01",
+      "title": "Single-writer queue and Passkey audit",
+      "snippet": "...zero-502 <mark>Blue-Green</mark> standby slot swap verified...",
+      "status": "completed"
+    }
+  ]
+}`
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "workspace",
+        group: "Agent Runtime",
+        icon: "ri-folder-open-line",
+        readTime: "5 min read",
+        title: "Workspace Explorer & Code Viewer",
+        subtitle: "Canonical-path sandboxed browsing, CodeMirror 6 mobile editing, URL-routed navigation, and built-in Git PR tools.",
+        description: "Browse repositories safely from mobile or desktop, edit syntax-highlighted code with CodeMirror 6, jump straight from chat citations via workspace:// links, and pull or open GitHub PRs.",
+        keywords: ["workspace", "explorer", "codemirror", "editor", "sandbox", "symlink", "git_pull", "git_create_pr"],
+        related: ["ktex-media", "observability-replay", "mobile", "mcp-bridge"],
+        sections: [
+            {
+                id: "canonical-sandbox",
+                heading: "Canonical Path Sandbox & Symlink Protection",
+                body: "Every file route (`/api/files/*`) and MCP workspace tool (`workspace_list_files`, `workspace_read_file`, `workspace_write_file`) resolves paths via `fs.realpathSync` against the configured workspace root (`/var/lib/agy-daemon/workspace`). Relative `..` escapes and symlinks pointing outside the root are unconditionally rejected with HTTP `403`.",
+                codeTitle: "REST | Read a file inside the sandboxed workspace",
+                codeLang: "bash",
+                code: `curl -sS -H "Authorization: Bearer milo_tok_demo_secret" \\
+  "https://milo.example.com/api/files/content?path=repos/milo/upkg.toml" | jq`,
+                outputTitle: "HTTP 200 OK",
+                outputLang: "json",
+                output: `{
+  "entry": {
+    "path": "repos/milo/upkg.toml",
+    "size": 148,
+    "kind": "text",
+    "language": "toml"
+  },
+  "content": "[package]\\nname = \\"milo\\"\\nversion = \\"1.0.0\\"\\n\\n[toolchain]\\nup = \\"0.4.2\\"\\n"
+}`
+            },
+            {
+                id: "codemirror-and-navigation",
+                heading: "CodeMirror 6 Mobile Editor & Session Back Navigation",
+                body: "Text files up to 2 MiB open in an embedded **CodeMirror 6** editor supporting TypeScript, Up (`.up`/`.upx`), LLVM IR (`.ll`), Go, Rust, Python, Lua, Shell, PowerShell, YAML, TOML, XML, JSON, Markdown, and automatic UTF-8 detection. Opening a file from a session routes to `/sessions/<id>/files/<path>` with a top-left **Back to session** button that restores your exact chat scroll position.",
+                demo: {
+                    light: "/assets/docs/explorer-editor-light.webp",
+                    dark: "/assets/docs/explorer-editor-dark.webp",
+                    alt: "Milo Workspace Explorer and CodeMirror 6 syntax-highlighted code editor on mobile",
+                    caption: "Embedded CodeMirror 6 editor in Light and Dark themes reached directly by tapping a workspace:// citation in chat."
+                }
+            },
+            {
+                id: "git-and-repo-sync",
+                heading: "Built-In Git Delivery & Auto Project Sync",
+                body: "Cloned repositories live under `workspace/repos/` with daemon-scoped `HOME` and `GH_CONFIG_DIR` (`0600`). Agents expose `git_pull` and `git_create_pr` directly, while MCP `workspace_add_repo` and `project_auto_sync` clone repositories and register Milo projects automatically with instant SSE refresh.",
+                bullets: [
+                    "`workspace_add_repo({ url: \"owner/repo\", autoAddProject: true })` clones into `repos/<name>` and creates the Milo project in one call.",
+                    "`project_auto_sync({ scanDir: \"repos\", maxDepth: 2 })` discovers all untracked Git repos and adds them idempotently.",
+                    "Clicking any `[file.up](workspace://repos/milo/file.up)` markdown link in an agent reply jumps straight to the file viewer."
+                ]
+            }
+        ]
+    },
+    {
+        slug: "ktex-media",
+        group: "Agent Runtime",
+        icon: "ri-image-2-line",
+        readTime: "5 min read",
+        title: "KTEX & Media Previewers",
+        subtitle: "On-the-fly Klei .tex (KTEX) to PNG texture decoding, HTTP 206 byte-range audio/video streaming, and inline asset previews.",
+        description: "Inspect game texture atlases, scrub large audio/video captures over cellular networks, and preview images directly inside the mobile Workspace Explorer with zero external plugins.",
+        keywords: ["ktex", "tex", "klei", "dst", "png", "http 206", "byte range", "audio", "video", "media"],
+        related: ["workspace", "mobile", "web-push", "quick-start"],
+        sections: [
+            {
+                id: "ktex-on-the-fly",
+                heading: "On-the-Fly Klei .tex (KTEX) Texture Decoder",
+                callout: {
+                    tone: "info",
+                    title: "Built for real game-modding workflows",
+                    body: "Don't Starve Together and Klei engine projects store sprite atlases in binary `.tex` (KTEX) containers using DXT1/DXT3/DXT5 or RGBA mipmaps. Milo decodes mipmap level 0 straight to PNG in memory so you can inspect generated sprites on your phone immediately."
+                },
+                body: "When the Workspace Explorer requests a `.tex` file via `GET /api/files/preview?path=...`, `daemon/src/files/ktex.up` validates the `KTEX` 4-byte magic header, reads the platform/pixel-format/mipmap descriptor, decompresses BC1/BC2/BC3 (DXT1/DXT3/DXT5) or raw RGBA blocks, flips scanlines to standard top-down orientation, and streams a standard `image/png` response with cacheable `ETag` headers.",
+                table: {
+                    headers: ["KTEX Format / Feature", "Support", "Notes"],
+                    rows: [
+                        ["DXT1 (BC1) / DXT3 (BC2) / DXT5 (BC3)", "Native decoder", "Pure JS block decompression with full alpha channel preservation."],
+                        ["RGBA / Uncompressed", "Native decoder", "Direct scanline extraction with vertical flip normalization."],
+                        ["Mipmap Level Selection", "Level 0 (full res)", "Extracts the highest-resolution mipmap and exposes dimensions in response headers."],
+                        ["Invalid / Truncated Header", "Safe 415 / 400 error", "Validates magic bytes and buffer bounds before allocation."]
+                    ]
+                }
+            },
+            {
+                id: "http-206-media-streaming",
+                heading: "HTTP 206 Partial Content Audio & Video Streaming",
+                body: "Mobile Safari and iOS Web Clips refuse to play or scrub `<video>` and `<audio>` elements unless the server honors RFC 9110 `Range` headers accurately. Milo's `GET /api/files/raw` endpoint parses byte ranges, sets `Accept-Ranges: bytes`, `Content-Range`, and `Content-Length`, and streams strictly the requested slice via `fs.createReadStream({ start, end })`.",
+                codeTitle: "REST | Verify HTTP 206 Partial Content range response",
+                codeLang: "bash",
+                code: `curl -i -sS -H "Authorization: Bearer milo_tok_demo_secret" \\
+  -H "Range: bytes=0-65535" \\
+  "https://milo.example.com/api/files/raw?path=repos/demo/preview.mp4" | head -n 12`,
+                outputTitle: "HTTP 206 Partial Content headers",
+                outputLang: "http",
+                output: `HTTP/2 206
+content-type: video/mp4
+accept-ranges: bytes
+content-range: bytes 0-65535/2481920
+content-length: 65536
+cache-control: private, max-age=60
+etag: "9f2a1c4b8e70"`
+            },
+            {
+                id: "supported-preview-types",
+                heading: "Supported Inline Previewers & Attachments",
+                bullets: [
+                    "**Raster & Vector Images**: PNG, WebP, JPEG, GIF, AVIF, SVG, and decoded Klei `.tex` (KTEX) textures.",
+                    "**Audio & Video**: MP4, WebM, MOV, MP3, WAV, OGG, M4A with native scrub bars over HTTP 206.",
+                    "**Chat Media Previews**: File references returned in agent responses and Web Push completion payloads can attach preview thumbnails or audio/video links straight to the asset."
+                ]
+            }
+        ]
+    }
+]

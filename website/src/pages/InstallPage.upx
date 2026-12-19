@@ -123,7 +123,7 @@ export func InstallPage({ navigate, theme }) {
 
             <h2 style={{ fontSize: "20px", marginTop: "36px" }}>4. Local Stdio MCP Bridge Configuration</h2>
             <p style={{ color: "var(--text-secondary)" }}>
-                Register <code>mcp-bridge/dist/index.js</code> in any MCP-compatible desktop agent (Claude Code, Codex, OpenCode, Cursor, or Windsurf) to expose all 25 Milo tools over Scoped Device Tokens (<code>MILO_DEVICE_TOKEN</code>) or TLS 1.3 mTLS without exposing raw credentials to the host environment.
+                Register <code>mcp-bridge/dist/index.js</code> in any MCP-compatible desktop agent (Claude Code, Codex, OpenCode, Cursor, or Windsurf) to expose all 42 Milo tools over Scoped Device Tokens (<code>MILO_DEVICE_TOKEN</code>) or TLS 1.3 mTLS without exposing raw credentials to the host environment.
             </p>
             <CodeBlock
                 title="mcp_config.json (placeholders)"

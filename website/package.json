@@ -6,6 +6,7 @@
   "description": "Documentation and interactive playground for the milo agent daemon, built in .upx with static SSR pre-rendering.",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "test": "node scripts/verify-docs.mjs && node node_modules/wrapup/scripts/verify-entities.mjs dist",
     "dev": "node scripts/build.mjs && node scripts/serve.mjs",
     "preview": "node scripts/serve.mjs"
   },

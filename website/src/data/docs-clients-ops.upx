@@ -1,0 +1,431 @@
+// Clients & Operations chapters (13-17): Mobile iOS PWA & Haptics, Web Push Notifications,
+// MCP Bridge Specification, Tunnel & IAP Deployment Guide, Operations & Troubleshooting.
+
+export const DOCS_CLIENTS_OPS = [
+    {
+        slug: "mobile",
+        group: "Clients & Integrations",
+        icon: "ri-smartphone-line",
+        readTime: "7 min read",
+        title: "Mobile iOS PWA Installation & Haptics",
+        subtitle: "Install Milo as a standalone iOS PWA or native Capacitor app with Taptic Engine haptics, URL routing, and safe-area keyboard UX.",
+        description: "Turn your iPhone into a calm, zero-shadow monochrome command center for all your coding agents—either as an instant iOS Home Screen PWA (with Passkey Face ID) or via the native Capacitor iOS shell.",
+        keywords: ["ios", "pwa", "capacitor", "haptics", "taptic", "mobile", "qr pairing", "altstore", "routing", "scroll"],
+        related: ["web-push", "passkey-auth", "workspace", "two-factor-security"],
+        sections: [
+            {
+                id: "pwa-vs-capacitor",
+                heading: "Choosing Between iOS PWA and Native Capacitor App",
+                body: "Both modes load the exact same compiled `mobile/dist` bundle served by Milo with `gzip` and `ETag` (`304`) caching, so UI updates appear instantly after every server deployment without reinstalling.",
+                comparison: [
+                    {
+                        title: "iOS Home Screen PWA (Zero-.p12)",
+                        badge: "Recommended",
+                        points: [
+                            "Open `https://milo.example.com` in Safari -> Share -> Add to Home Screen.",
+                            "Sign in with Face ID / iCloud Keychain Passkey (no AltServer or 7-day resigning).",
+                            "Supports Web Push notifications on iOS 16.4+ and WebKit switch haptics.",
+                            "Full History API routing (`/`, `/sessions/<id>`, `/sessions/<id>/files/<path>`)."
+                        ]
+                    },
+                    {
+                        title: "Native Capacitor iOS App (.ipa)",
+                        badge: "mTLS + Taptic Engine",
+                        points: [
+                            "Sideload `Milo-unsigned.ipa` with AltServer / AltStore in ~10 seconds.",
+                            "One-scan encrypted QR pairing (`npm run pair:iphone`) stores mTLS cert & unlock key straight in iOS Keychain.",
+                            "Native Taptic Engine impact/selection haptics on navigation, effort slider, and stream events.",
+                            "Ideal when operating strict direct mTLS (`:8443`) without Cloudflare Tunnel."
+                        ]
+                    }
+                ]
+            },
+            {
+                id: "qr-pairing-and-sideload",
+                heading: "3-Minute Native iOS QR Pairing",
+                body: "When using the Capacitor iOS build with mTLS, `npm run pair:iphone` encrypts your `.mobileconfig` in RAM with an ephemeral 256-bit AES-256-GCM key printed only inside the terminal QR code. As soon as your iPhone downloads the ciphertext once, the pairing server scrubs memory and exits.",
+                codeTitle: "workstation | start one-time encrypted Wi-Fi QR pairing server",
+                codeLang: "bash",
+                code: `# Start one-time pairing server (auto-expires after 3 minutes or 1 download)
+npm run pair:iphone
+
+# Or point to a custom profile path:
+npm run pair:iphone -- "$HOME/.milo/clients/milo-iphone.mobileconfig"`,
+                outputTitle: "Terminal output",
+                outputLang: "text",
+                output: `[pair] loaded profile: ~/.milo/clients/milo-iphone.mobileconfig (4.8 KB)
+[pair] encrypted in RAM with ephemeral AES-256-GCM key (never sent over network)
+[pair] listening on http://192.168.1.42:49210 (expires in 180s)
+[pair] scan QR with iPhone Camera or Milo -> Pair via QR Code
+[pair] ciphertext delivered once -> scrubbed memory & exited cleanly`
+            },
+            {
+                id: "mobile-ergonomics-and-haptics",
+                heading: "Haptics, Keyboard Safe-Area & Scroll Restoration",
+                body: "Milo's mobile client is engineered around thumb ergonomics on 320px through 430px iPhones: `useVisualViewport` tracks the iOS virtual keyboard height (`--milo-keyboard-inset`) to prevent composer clipping, `ScrollPositionStore` preserves your exact scroll offset when pressing Back between Home, Sessions, and Explorer, and `localStorage` drafts + offline outbox preserve unsent messages across subway signal drops.",
+                gallery: [
+                    {
+                        title: "Sessions & Federation",
+                        light: "/assets/docs/home-federation-light.webp",
+                        dark: "/assets/docs/home-federation-dark.webp",
+                        alt: "Milo mobile home screen showing Federation Node Bar and sessions"
+                    },
+                    {
+                        title: "Live Stream & Think Fold",
+                        light: "/assets/docs/chat-stream-light.webp",
+                        dark: "/assets/docs/chat-stream-dark.webp",
+                        alt: "Milo mobile chat stream with collapsible Think trace"
+                    }
+                ],
+                bullets: [
+                    "**Native Capacitor Haptics**: Uses `Haptics.impact` and `Haptics.selectionChanged` on tab switches, effort slider ticks, and task completions.",
+                    "**iOS WebKit Switch Haptics**: In Home Screen Web Clips with Tap Haptics enabled, buttons and the effort slider trigger subtle WebKit switch feedback (hold briefly on the slider before dragging).",
+                    "**Zero Wrapping on 320px**: Every status tag, OS badge, and queued count pill enforces `white-space: nowrap; flex-shrink: 0`."
+                ]
+            }
+        ]
+    },
+    {
+        slug: "web-push",
+        group: "Clients & Integrations",
+        icon: "ri-notification-3-line",
+        readTime: "6 min read",
+        title: "Web Push Notifications",
+        subtitle: "Minimal-metadata VAPID push alerts per enrolled device with completion summaries, media previews, and deep links.",
+        description: "Get notified on your iPhone, macOS Safari, or desktop browser the moment a long-running agent task completes or fails—without leaking full prompts or code to push relays.",
+        keywords: ["web push", "vapid", "notifications", "service worker", "ios 16.4", "push-vapid.json", "deep link"],
+        related: ["mobile", "background-jobs", "operations", "passkey-auth"],
+        sections: [
+            {
+                id: "minimal-metadata-model",
+                heading: "Mental Model: Minimal-Metadata Push Architecture",
+                callout: {
+                    tone: "info",
+                    title: "Alerts fire on terminal states only—never on raw thinking traces",
+                    body: "Push relays (APNs / FCM / Mozilla Autopush) route encrypted payloads, and Milo further minimizes metadata by sending only a concise task title, short status summary, optional preview link, and deep-link route `/sessions/<sessionId>` when a task transitions to `completed` or `failed`."
+                },
+                body: "Subscriptions are bound in SQLite to each authenticated client principal/certificate. Under **Settings -> Response notifications**, tapping **Enable** requests browser permission, fetches the daemon's VAPID public key (`GET /api/push`), registers the service worker (`mobile/public/milo-push.js`), and posts the endpoint + `p256dh`/`auth` keys to `POST /api/push/subscribe`."
+            },
+            {
+                id: "vapid-config-and-api",
+                heading: "VAPID Key Persistence & Subscription API",
+                body: "On first startup, the daemon generates a P-256 VAPID keypair and stores it at `/var/lib/agy-daemon/push-vapid.json` (mode `0600`). Set `MILO_VAPID_SUBJECT` (e.g., `mailto:ops@example.com` or `https://milo.example.com`) in `/etc/agy-daemon/daemon.env` and **preserve `push-vapid.json` across upgrades** so existing iPhone subscriptions stay valid.",
+                codeTitle: "REST | Check VAPID status & trigger a self-test push notification",
+                codeLang: "bash",
+                code: `# 1. Inspect VAPID public key and current device subscription state
+curl -sS -H "Authorization: Bearer milo_tok_demo_secret" \\
+  "https://milo.example.com/api/push" | jq
+
+# 2. Send a diagnostic test push to the currently authenticated device
+curl -sS -X POST -H "Authorization: Bearer milo_tok_demo_secret" \\
+  "https://milo.example.com/api/push/test" | jq`,
+                outputTitle: "HTTP 200 OK",
+                outputLang: "json",
+                output: `{
+  "configured": true,
+  "subscribed": true,
+  "subscriptionCount": 2,
+  "publicKey": "BNx9vQ2mK7pR4sT8uW1yZ3aB6cD0eF5gH2jK9lM4nP7qR..."
+}
+{
+  "ok": true,
+  "delivered": 1,
+  "pruned": 0
+}`
+            },
+            {
+                id: "push-troubleshooting",
+                heading: "iOS & Browser Push Troubleshooting",
+                table: {
+                    headers: ["Symptom", "Root Cause & Fix"],
+                    rows: [
+                        ["Notification permission button disabled on iOS", "iOS 16.4+ requires installing the site via Safari -> Share -> Add to Home Screen first; normal Safari tabs cannot subscribe to Web Push."],
+                        ["410 Gone / 404 Not Found in daemon logs", "Browser rotated or revoked the subscription. Milo automatically prunes stale endpoints; toggle Response notifications Off then On to re-subscribe."],
+                        ["All subscriptions stop working after VM rebuild", "`push-vapid.json` was regenerated with a new VAPID keypair. Restore the backed-up `push-vapid.json` or re-enable notifications on each device."],
+                        ["Tapping notification opens root `/` instead of session", "Verify `milo-push.js` service worker is updated (force-refresh once); it matches open `/sessions/*` windows and navigates straight to `/sessions/<sessionId>`."]
+                    ]
+                }
+            }
+        ]
+    },
+    {
+        slug: "mcp-bridge",
+        group: "Clients & Integrations",
+        icon: "ri-plug-line",
+        readTime: "8 min read",
+        title: "MCP Bridge Specification",
+        subtitle: "Streamable HTTP POST /mcp (protocol 2025-03-26), 42 single-writer tools, dual-mode stdio bridge, and ephemeral CLI gateway.",
+        description: "Connect Claude Code, Codex, OpenCode, Cursor, or Windsurf directly to your remote Milo daemon over Scoped Device Tokens or TLS 1.3 mTLS to orchestrate queues, sessions, federation peers, and workspace repos.",
+        keywords: ["mcp", "json-rpc", "2025-03-26", "stdio", "mcp-bridge", "42 tools", "device token", "mtls", "internal gateway"],
+        related: ["passkey-auth", "single-writer-queue", "federation", "observability-replay"],
+        sections: [
+            {
+                id: "protocol-and-methods",
+                heading: "Streamable HTTP Protocol (2025-03-26) & JSON-RPC 2.0",
+                body: "Milo exposes a compliant Streamable HTTP MCP endpoint at `POST /mcp` implementing protocol version `2025-03-26`. Every request authenticates via a **Scoped Device Token** (`Authorization: Bearer milo_tok_...`) or **TLS 1.3 mTLS**; `agent_enqueue_task` additionally accepts `X-Client-Unlock-Key` if the RAM vault is locked.",
+                table: {
+                    headers: ["Method", "Kind", "Behavior"],
+                    rows: [
+                        ["initialize", "Request", "Returns protocolVersion `2025-03-26`, capabilities `{ tools: { listChanged: false } }`, serverInfo `milo 1.0.0`."],
+                        ["notifications/initialized", "Notification", "Returns HTTP `202 Accepted` with empty body (no stdout line emitted by stdio bridge)."],
+                        ["ping", "Request", "Returns empty JSON-RPC result `{}`."],
+                        ["tools/list", "Request", "Returns all **42** tool descriptors and strict JSON Schemas."],
+                        ["tools/call", "Request", "Executes `params.name` with `params.arguments`; returns pretty-printed JSON in `content[0].text` plus `isError`."]
+                    ]
+                },
+                widget: "inspector-mcp"
+            },
+            {
+                id: "all-42-mcp-tools",
+                heading: "Complete 42-Tool Surface by Domain",
+                body: "All 42 tools execute through the single-writer daemon (`McpHandler` -> `QueueManager` / `DaemonDatabase`), guaranteeing live SSE updates and zero SQLite write contention.",
+                table: {
+                    headers: ["Domain", "Count", "Tools"],
+                    rows: [
+                        ["Queue & Session Orchestration", "11", "agent_enqueue_task, agent_list_queue, agent_get_task, agent_reorder_queue, agent_steer_task, agent_cancel_task, agent_requeue_task, session_list, session_create, session_branch, session_inject_message"],
+                        ["Cross-OS Federation", "6", "federation_status, federation_register_peer, federation_call, federation_session, federation_session_status, federation_session_stop"],
+                        ["Workspace & Project Sync", "7", "workspace_list_files, workspace_read_file, workspace_write_file, workspace_add_repo, project_list, project_add, project_auto_sync"],
+                        ["Observability, Search & Policies", "7", "search_sessions, get_observability, get_session_diff, tool_policy_get, tool_policy_set, tool_approval_list, tool_approval_resolve"],
+                        ["Sleep-and-Wake & Host Ops", "8", "daemon_status, agent_list_providers, job_watches_list, job_watch_check_now, job_watch_update, host_actions_list, host_actions_record, host_actions_update"],
+                        ["Steamworks Distribution", "3", "steam_status, steam_list_runs, steam_trigger_deploy"]
+                    ]
+                }
+            },
+            {
+                id: "dual-mode-stdio-bridge",
+                heading: "Dual-Mode Stdio Bridge Configuration & Verification",
+                body: "Desktop AI tools communicate over newline-delimited JSON-RPC on `stdin`/`stdout`. `mcp-bridge/dist/index.js` runs in either **Scoped Device Token mode** (recommended over Cloudflare Tunnel—no `.crt`/`.key` files required) or **Legacy mTLS mode** (`:8443`). Set `MILO_SESSION_ID` to attach `X-Milo-Session-Id` provenance headers automatically.",
+                snippets: [
+                    {
+                        title: "mcp_config.json | Scoped Device Token mode (zero .p12)",
+                        lang: "json",
+                        code: `{
+  "mcpServers": {
+    "milo": {
+      "command": "/usr/local/bin/node",
+      "args": ["/path/to/milo/mcp-bridge/dist/index.js"],
+      "env": {
+        "MILO_REMOTE_URL": "https://milo.example.com",
+        "MILO_TOKEN_FILE": "/home/<user>/.milo/token",
+        "MILO_UNLOCK_KEY_FILE": "/home/<user>/.milo/unlock.key"
+      }
+    }
+  }
+}`
+                    },
+                    {
+                        title: "terminal | Smoke-test stdio bridge initialize & tools/list",
+                        lang: "bash",
+                        code: `printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\\n' | \\
+  MILO_REMOTE_URL="https://milo.example.com" \\
+  MILO_TOKEN_FILE="$HOME/.milo/token" \\
+  node mcp-bridge/dist/index.js`,
+                        outputTitle: "stdout (newline-delimited JSON-RPC 2.0)",
+                        outputLang: "json",
+                        output: `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"milo","version":"1.0.0"}}}`
+                    }
+                ],
+                note: "Malformed JSON lines on stdin return JSON-RPC `-32700` (Parse error); non-2xx HTTP responses such as revoked tokens (`401`/`403`) map cleanly to `-32000` with status details."
+            }
+        ]
+    },
+    {
+        slug: "tunnel-iap-deployment",
+        group: "Deployment & Operations",
+        icon: "ri-cloud-line",
+        readTime: "8 min read",
+        title: "Tunnel & IAP Deployment Guide",
+        subtitle: "Zero-inbound-port Cloudflare Tunnel, GCP IAP-only SSH, keyless WIF GitHub Actions CD, and Zero-502 Blue-Green reloads.",
+        description: "Deploy Milo onto a hardened Shielded Ubuntu 24.04 GCP e2-micro VM with zero public inbound ports, automated keyless Workload Identity Federation CD, and atomic Blue-Green slot swaps.",
+        keywords: ["cloudflare tunnel", "cloudflared", "iap", "gcp", "wif", "blue-green", "deploy", "systemd", "nginx"],
+        related: ["architecture", "passkey-auth", "operations", "quick-start"],
+        sections: [
+            {
+                id: "tunnel-vs-mtls-topology",
+                heading: "Deployment Topologies: Zero-Port Tunnel vs Direct mTLS",
+                body: "Milo supports both a modern zero-inbound-port **Cloudflare Tunnel + Passkey/Device Token** topology and a direct **GCP Static IP `:8443` strict mTLS** topology—and can run both side by side during zero-downtime migration.",
+                comparison: [
+                    {
+                        title: "Cloudflare Tunnel (Zero Inbound Ports)",
+                        badge: "Recommended",
+                        points: [
+                            "Outbound-only `cloudflared` tunnel forwards to loopback Nginx `127.0.0.1:8088`.",
+                            "Zero public TCP ports open in GCP VPC firewall (SSH restricted to IAP `35.235.240.0/20`).",
+                            "Loopback Nginx injects `X-Proxy-Secret` and strips all `X-Client-Cert-*` headers.",
+                            "Clients authenticate with WebAuthn Passkeys + Scoped Device Tokens (no `.p12` profiles)."
+                        ]
+                    },
+                    {
+                        title: "Direct Nginx TLS 1.3 Strict mTLS (:8443)",
+                        badge: "Air-gapped / Direct IP",
+                        points: [
+                            "Exposes only TCP `:8443` publicly; Nginx enforces `ssl_verify_client on` against private Root CA.",
+                            "Zero dependency on third-party edge networks or DNS proxies.",
+                            "Requires offline PKI provisioning (`provision.js`) and client cert/profile enrollment.",
+                            "Pairs with iOS Capacitor QR pairing (`npm run pair:iphone`) or USB `.mobileconfig`."
+                        ]
+                    }
+                ]
+            },
+            {
+                id: "gcp-vm-and-wif-bootstrap",
+                heading: "1. Hardened GCP VM & Keyless WIF CD Bootstrap",
+                body: "Never store static GCP service account JSON keys in GitHub Actions. Bootstrap **Workload Identity Federation (WIF)** scoped strictly to `refs/heads/main` and least-privilege IAP/OS Login roles in a single command.",
+                snippets: [
+                    {
+                        title: "terminal | Create Shielded e2-micro VM with IAP-only SSH",
+                        lang: "bash",
+                        code: `gcloud compute instances create milo-daemon \\
+  --project="<your-gcp-project>" --zone="<your-gcp-zone>" \\
+  --machine-type=e2-micro \\
+  --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \\
+  --boot-disk-size=30GB --boot-disk-type=pd-standard \\
+  --tags=milo-daemon \\
+  --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \\
+  --metadata=enable-oslogin=TRUE
+
+gcloud compute firewall-rules create milo-allow-iap-ssh \\
+  --project="<your-gcp-project>" --target-tags=milo-daemon \\
+  --allow=tcp:22 --source-ranges=35.235.240.0/20`,
+                        outputTitle: "Terminal output",
+                        outputLang: "text",
+                        output: `Created [https://www.googleapis.com/compute/v1/projects/.../instances/milo-daemon].
+NAME         ZONE           MACHINE_TYPE  STATUS
+milo-daemon  us-central1-a  e2-micro      RUNNING
+Created firewall rule [milo-allow-iap-ssh] (sourceRanges: 35.235.240.0/20).`
+                    },
+                    {
+                        title: "terminal | Bootstrap keyless WIF CD & masked GitHub secrets",
+                        lang: "bash",
+                        code: `./infra/gcp/setup-wif-cd.sh \\
+  --project "<your-gcp-project>" \\
+  --zone "<your-gcp-zone>" \\
+  --vm milo-daemon \\
+  --repo "<owner>/milo"`,
+                        outputTitle: "Terminal output",
+                        outputLang: "text",
+                        output: `[wif] created Workload Identity Pool + GitHub OIDC provider (branch=main)
+[wif] granted roles/iap.tunnelResourceAccessor and roles/compute.osLogin
+[gh]  configured masked secrets: MILO_GCP_WIF_PROVIDER, MILO_GCP_SERVICE_ACCOUNT, MILO_GCP_VM
+[gh]  set repository variable MILO_CD_ENABLED=true`
+                    }
+                ]
+            },
+            {
+                id: "loopback-tunnel-nginx",
+                heading: "2. Fail-Closed Loopback Nginx Config for cloudflared",
+                body: "Point your Cloudflare Tunnel ingress (`milo.example.com` -> `http://127.0.0.1:8088`) to a loopback-only Nginx server block that disables buffering on `/api/events` (SSE), injects the internal proxy secret, and clears every client-certificate header.",
+                codeTitle: "/etc/nginx/sites-available/milo-tunnel-loopback",
+                codeLang: "nginx",
+                code: `server {
+    listen 127.0.0.1:8088;
+    server_name milo.example.com;
+
+    location / {
+        proxy_pass http://agy_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Proxy-Secret $milo_proxy_secret;
+        proxy_set_header X-Milo-Tunnel "cloudflare";
+        proxy_set_header X-Forwarded-Proto "https";
+        # Fail-closed invariant: strip all mTLS headers on tunnel traffic
+        proxy_set_header X-Client-Cert-Verify "";
+        proxy_set_header X-Client-Cert-Pem "";
+        proxy_set_header X-Client-Cert-Fingerprint "";
+        proxy_set_header X-Client-Cert-CN "";
+    }
+
+    location = /api/events {
+        proxy_pass http://agy_backend;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        gzip off;
+        proxy_read_timeout 3600s;
+    }
+}`,
+                outputTitle: "Verification | unauthenticated tunnel request must fail closed",
+                outputLang: "bash",
+                output: `$ curl -i -sS -H "X-Client-Cert-Verify: SUCCESS" https://milo.example.com/api/status | head -n 4
+HTTP/2 401
+content-type: application/json
+{"error":"Authentication required"}`
+            }
+        ]
+    },
+    {
+        slug: "operations",
+        group: "Deployment & Operations",
+        icon: "ri-tools-line",
+        readTime: "7 min read",
+        title: "Operations & Troubleshooting",
+        subtitle: "Runbook for Blue-Green slots, .deploy.lock watchdog self-healing, Codex tmpfs reauthorization, cert rotation, and diagnostics.",
+        description: "Keep your 24/7 Milo daemon healthy across unattended deployments, watchdog checks, token rotations, and incident recovery with copy-pasteable verification commands.",
+        keywords: ["operations", "troubleshooting", "watchdog", "self-heal", "deploy.lock", "codex", "rotation", "systemd", "split-brain"],
+        related: ["tunnel-iap-deployment", "vault", "two-factor-security", "background-jobs"],
+        sections: [
+            {
+                id: "single-slot-and-watchdog",
+                heading: "Verifying Single Active Slot & Watchdog Health",
+                callout: {
+                    tone: "warning",
+                    title: "Split-brain protection via .deploy.lock + worker_leases",
+                    body: "`infra/gcp/self-heal.sh` acquires `flock -n /opt/antigravity-remote/.deploy.lock` before taking any action. During a Blue-Green deploy, the watchdog cleanly skips in ~25 ms instead of restarting the outgoing slot. In normal operation, if an inactive slot is ever found running, `self-heal.sh` rescues vault state, calls `/internal/lifecycle/drain`, and stops the duplicate slot safely."
+                },
+                body: "After any automated CD run or manual maintenance, run this one-liner over IAP SSH to confirm exactly one systemd slot (`9001` or `9002`) is active, the vault is unlocked, and `milo-watchdog.service` exited cleanly.",
+                codeTitle: "VM | Single-slot, health, release commit, and watchdog audit",
+                codeLang: "bash",
+                code: `cat /opt/antigravity-remote/.last-release
+systemctl is-active agy-daemon@9001.service agy-daemon@9002.service || true
+curl -sS http://127.0.0.1:9001/internal/health || curl -sS http://127.0.0.1:9002/internal/health
+systemctl status milo-watchdog.service --no-pager -n 5`,
+                outputTitle: "Healthy single-slot output",
+                outputLang: "text",
+                output: `commit=4be8fd92f53fe4cb7a7c07843ee774a16cad0c51
+deployedAt=2026-12-18T22:25:25Z
+active
+inactive
+{"status":"ok","lifecycleState":"active","workerActive":true,"vaultUnlocked":true,"schemaOk":true}
+milo-watchdog.service: Deactivated successfully (code=exited, status=0/SUCCESS)`
+            },
+            {
+                id: "codex-reauth-runbook",
+                heading: "Codex Server Login Reauthorization on tmpfs",
+                body: "If Codex CLI OAuth expires on the VM, reauthorize strictly inside a private Linux `tmpfs` directory under the daemon user and pipe your workstation unlock key via SSH stdin (never write the unlock key to disk or pass it in `argv`).",
+                codeTitle: "workstation + VM | rebind Codex session into live vault.json",
+                codeLang: "bash",
+                code: `# 1. On VM: run device auth inside private tmpfs directory
+TMP_HOME=$(sudo -u agy-daemon mktemp -d /run/user/milo-daemon/codex-reauth.XXXXXX)
+sudo -u agy-daemon env HOME="$TMP_HOME" CODEX_HOME="$TMP_HOME" codex login --device-auth
+
+# 2. From workstation: pipe unlock key over IAP SSH stdin into bind-codex.js
+cat "$HOME/.milo/clients/pc-mcp.unlock" | \\
+  gcloud compute ssh --tunnel-through-iap --project="<your-gcp-project>" --zone="<your-gcp-zone>" \\
+  milo-daemon --command="sudo -u agy-daemon node /opt/antigravity-remote/daemon/dist/cli/bind-codex.js /var/lib/agy-daemon/vault.json '$TMP_HOME'"
+
+# 3. Clean up tmpfs dir and reload gracefully
+sudo rm -rf "$TMP_HOME"
+sudo /opt/antigravity-remote/infra/blue-green-reload.sh`,
+                outputTitle: "Terminal output",
+                outputLang: "text",
+                output: `[bind-codex] verified tmpfs magic 0x01021994
+[bind-codex] encrypted Codex session under HKDF domain milo:codex-session:v1
+[bind-codex] atomically replaced /var/lib/agy-daemon/vault.json (mode 0600)
+[blue-green] swapped 9001 -> 9002 with RAM Vault handoff (0 dropped connections)`
+            },
+            {
+                id: "troubleshooting-matrix",
+                heading: "Common Incident Troubleshooting Matrix",
+                table: {
+                    headers: ["Issue", "Diagnosis & Resolution"],
+                    rows: [
+                        ["502 Bad Gateway during deploy", "Check `journalctl -u agy-daemon@9001 -u agy-daemon@9002 -n 60`. Verify `blue-green-reload.sh` is the latest release (starts standby slot and reloads Nginx before stopping old slot)."],
+                        ["SQLite `database is locked`", "Confirm only one `agy-daemon@*` unit is active (`ss -tlnp | grep 900`). Never run manual `sqlite3` write queries against live `daemon.sqlite`."],
+                        ["Vault shows `unlocked: false` after reboot", "Expected after cold boot because the DEK is RAM-only. Sign in once with Passkey PRF, submit the Vault Passphrase, or call MCP with `X-Client-Unlock-Key`."],
+                        ["Revoked device or leaked token", "Call `DELETE /api/auth/devices/token/<id>` or revoke the cert in `vault.json`—both authentication and its `wrappedDeksV2` entry are invalidated immediately."],
+                        ["SSE stream stalls behind reverse proxy", "Ensure `proxy_buffering off; gzip off; proxy_read_timeout 3600s;` are set on `location = /api/events` and Cloudflare proxy does not compress `text/event-stream`."]
+                    ]
+                }
+            }
+        ]
+    }
+]

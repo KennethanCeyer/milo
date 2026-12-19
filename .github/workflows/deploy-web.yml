@@ -43,10 +43,11 @@ jobs:
           echo "UPX_BIN=$HOME/.local/bin/uptrans" >> "$GITHUB_ENV"
           "$HOME/.local/bin/uptrans" version
 
-      - name: Build static milo.uplang.dev site
+      - name: Build and verify static milo.uplang.dev site
         working-directory: website
         run: |
           npm run build
+          npm test
           test -f dist/index.html
           test -f dist/favicon.png
           test -f dist/favicon.ico
@@ -97,7 +98,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for path in "/" "/playground" "/install" "/docs" "/favicon.png" "/logo.png" "/apple-touch-icon.png" "/og-image.png"; do
+          for path in "/" "/playground" "/install" "/docs" "/docs/quick-start" "/docs/single-writer-queue" "/docs/passkey-auth" "/docs/federation" "/docs/background-jobs" "/docs/mcp-bridge" "/docs/tunnel-iap-deployment" "/favicon.png" "/logo.png" "/apple-touch-icon.png" "/og-image.png"; do
             curl -sfL --max-time 20 -o /dev/null -w "https://milo.uplang.dev${path} -> HTTP %{http_code} (%{time_total}s)\n" "https://milo.uplang.dev${path}"
           done
           HOME_HTML="$(curl -sfL --max-time 20 "https://milo.uplang.dev/")"

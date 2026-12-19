@@ -3,9 +3,11 @@ import { highlightLine, highlightCode } from 'wrapup'
 
 export { highlightLine, highlightCode }
 
-export func CodeBlock({ code, title, lang }) {
+export func CodeBlock({ code, title, lang, output, outputTitle, outputLang }) {
     const [copied, setCopied] = useState(false)
-    const lines = code.split("\n")
+    const [copiedOut, setCopiedOut] = useState(false)
+    const lines = String(code || "").split("\n")
+    const outLines = output ? String(output).split("\n") : []
 
     const handleCopy = () => {
         if typeof navigator !== "undefined" && navigator.clipboard {
@@ -15,7 +17,16 @@ export func CodeBlock({ code, title, lang }) {
         setTimeout(() => setCopied(false), 1600)
     }
 
-    const iconClass = lang === "bash" ? "ri-terminal-line" : lang === "json" ? "ri-braces-line" : "ri-file-code-line"
+    const handleCopyOutput = () => {
+        if typeof navigator !== "undefined" && navigator.clipboard && output {
+            navigator.clipboard.writeText(output).catch(() => {})
+        }
+        setCopiedOut(true)
+        setTimeout(() => setCopiedOut(false), 1600)
+    }
+
+    const iconClass = lang === "bash" || lang === "sh" ? "ri-terminal-line" : lang === "json" ? "ri-braces-line" : lang === "http" ? "ri-exchange-line" : "ri-file-code-line"
+    const outLangResolved = outputLang || (output && String(output).trim().startsWith("{") ? "json" : "text")
 
     return <div className="code-block">
         <div className="code-header">
@@ -31,5 +42,18 @@ export func CodeBlock({ code, title, lang }) {
             </div>
         </div>
         <pre className="code-pre"><code>{lines.map((ln, idx) => <span key={idx}>{highlightLine(ln, lang || "text", idx)}{idx < lines.length - 1 ? "\n" : ""}</span>)}</code></pre>
+        {output && <div className="code-output-wrap">
+            <div className="code-output-head">
+                <span className="code-output-label">
+                    <i className="ri-corner-down-right-line" aria-hidden="true" />
+                    <span>{outputTitle || "Output"}</span>
+                </span>
+                <button type="button" className="code-action-btn" onClick={handleCopyOutput} aria-label="Copy output">
+                    <i className={copiedOut ? "ri-check-line" : "ri-file-copy-line"} aria-hidden="true" />
+                    <span>{copiedOut ? "Copied" : "Copy"}</span>
+                </button>
+            </div>
+            <pre className="code-pre code-output-pre"><code>{outLines.map((ln, idx) => <span key={idx}>{highlightLine(ln, outLangResolved, idx)}{idx < outLines.length - 1 ? "\n" : ""}</span>)}</code></pre>
+        </div>}
     </div>
 }

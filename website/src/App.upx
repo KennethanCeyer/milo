@@ -6,7 +6,7 @@ import { HomePage } from './pages/HomePage.upx'
 import { PlaygroundPage } from './pages/PlaygroundPage.upx'
 import { InstallPage } from './pages/InstallPage.upx'
 import { DocsPage } from './pages/DocsPage.upx'
-import { DOC_CHAPTERS } from './data/docs.upx'
+import { DEFAULT_DOC_SLUG, DOC_CHAPTERS } from './data/docs.upx'
 
 func normalizePath(p) {
     if !p || p === "" { return "/" }
@@ -32,7 +32,7 @@ export func getRouteMeta(route) {
         }
     }
     if p === "/docs" || p.startsWith("/docs/") {
-        const slug = p === "/docs" ? "architecture" : p.slice(6)
+        const slug = p === "/docs" ? DEFAULT_DOC_SLUG : p.slice(6)
         for (let i = 0; i < DOC_CHAPTERS.length; i = i + 1) {
             if DOC_CHAPTERS[i].slug === slug {
                 return {
@@ -105,8 +105,8 @@ export func App({ initialPath }) {
     } else if route === "/install" {
         page = <InstallPage navigate={navigate} theme={theme} />
     } else if route === "/docs" || route.startsWith("/docs/") {
-        const slug = route === "/docs" ? "architecture" : route.slice(6)
-        page = <DocsPage slug={slug} navigate={navigate} />
+        const slug = route === "/docs" ? DEFAULT_DOC_SLUG : route.slice(6)
+        page = <DocsPage slug={slug} navigate={navigate} theme={theme} />
     }
 
     return <div>

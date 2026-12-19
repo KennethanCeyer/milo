@@ -1,225 +1,51 @@
-// Reference documentation chapters for the milo web portal.
-// All endpoints, hosts, and paths use generic placeholders.
+// Aggregated reference documentation chapters for the milo web portal (17 single-concept guides).
+// All endpoints, hosts, keys, and paths use generic placeholders.
 
-export const DOC_CHAPTERS = [
-    {
-        slug: "architecture",
-        group: "Core System",
-        title: "System Architecture",
-        description: "End-to-end request topology across Nginx TLS 1.3 mTLS, the native LLVM 18 Uplift web server, and the Node.js 24 SQLite WAL agent daemon.",
-        sections: [
-            {
-                id: "six-layer-topology",
-                heading: "6 Layer Topology",
-                body: "Milo splits responsibilities cleanly across 6 focused workspaces so edge authentication, persistent queue execution, cryptographic vault management, workspace rendering, desktop MCP bridging, and iOS interaction remain isolated and auditable.",
-                table: {
-                    headers: ["Layer", "Path", "Runtime & Responsibility"],
-                    rows: [
-                        ["Uplift Web Server", "server/", "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT upflow + asyncio workers). Constant-time mTLS proxy auth, OpenAPI 3.1.0 (/openapi.json, /docs), fixed-window rate limiting, zero-copy sendfile(2) SPA delivery, and SSE/HTTP/MCP proxying."],
-                        ["Multi-Agent Daemon", "daemon/", "Written in .up and emitted via uptrans (uptrans emit-js) on Node.js 24, backed by SQLite WAL. Runs 1 to 16 parallel sessions (ordered per thread) across Claude Code, Codex, OpenCode, Gemini, and Aider, even after clients disconnect."],
-                        ["Key Vault", "daemon/src/crypto/", "Certificate-bound AES-256-GCM vault with per-client HKDF-SHA256 DEK wrapping, isolated Codex session sub-keys, Linux tmpfs enforcement, and Buffer.fill(0) RAM zeroization."],
-                        ["Workspace & Viewers", "daemon/src/files/", "Sandboxed workspace browsing, HTTP 206 Partial Content audio/video streaming, on-the-fly Klei .tex (KTEX) to PNG decoding, and CodeMirror 6 editing."],
-                        ["Monochrome iOS Client", "mobile/", "Adaptive Light/Dark React + Vite + Capacitor iOS app with stepped Thinking Effort slider, collapsible live Think trace, haptics, and Web Push."],
-                        ["Local MCP Bridge", "mcp-bridge/", "Desktop stdio JSON-RPC 2.0 bridge forwarding newline-delimited MCP frames to remote POST /mcp over TLS 1.3 mTLS."]
-                    ]
-                }
-            },
-            {
-                id: "uplift-edge-server",
-                heading: "Uplift Edge Server & Self-Healing SPA",
-                body: "The native server/dist/milo-server binary fronts the backend daemon on loopback slots 9001 and 9002. A global @before middleware (miloAuthGuard) protects every route except GET /internal/health, verifying X-Proxy-Secret with crypto.constEq and checking X-Client-Cert-Verify == SUCCESS. Static mobile assets are served with zero-copy sendfile(2) and primary-to-fallback directory self-healing.",
-                codeTitle: "server/src/auth.up | trusted proxy guard",
-                codeLang: "up",
-                code: `@before
-func miloAuthGuard(c: Context) -> nil {
-    if c.path() == "/internal/health" && c.method() == "GET" {
-        return
-    }
-    secret = c.config("proxySecret", "")
-    secretHdr = c.header("x-proxy-secret")
-    verifyHdr = c.header("x-client-cert-verify")
-    if secret == "" || !crypto.constEq(secretHdr, secret) || verifyHdr != "SUCCESS" {
-        c.abort(403, "{\\"error\\":\\"Authorized client certificate required\\"}")
-        return
-    }
-    // Normalizes SHA-256 fingerprint and populates auth.* request locals
-}`
-            },
-            {
-                id: "sqlite-wal-daemon",
-                heading: "SQLite WAL Parallel Queue",
-                body: "Tasks are persisted in SQLite WAL mode inside the private daemon data directory. The worker executes 1 to 16 parallel sessions concurrently while preserving strict FIFO ordering per session thread, broadcasting live thought_delta, tool_call, tool_result, content_delta, file_ref, steering, and status events over GET /api/events. Clients can drag-and-drop reorder queued tasks, branch sessions, inject live steerings between tool turns, or cancel an active stream without corrupting queue state."
-            }
-        ]
-    },
-    {
-        slug: "vault",
-        group: "Security",
-        title: "Certificate-Bound Key Vault",
-        description: "Zero-plaintext-on-disk credential encryption binding multi-agent provider API keys (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek) and CLI sessions to individual client certificate SHA-256 fingerprints.",
-        sections: [
-            {
-                id: "offline-pki-boundary",
-                heading: "Offline Root CA & Trust Separation",
-                body: "The private Root CA key (ca.key) never leaves the provisioning workstation. The GCP VM receives only ca.crt, server TLS key/cert, and encrypted vault.json (mode 0600). Client unlock keys (*.unlock) stay strictly on enrolled client devices and are transmitted only in the X-Client-Unlock-Key request header over TLS 1.3 mTLS."
-            },
-            {
-                id: "hkdf-aes-gcm",
-                heading: "HKDF-SHA256 DEK Wrap & AES-256-GCM AADs",
-                body: "Offline provisioning generates a random 32 byte DEK, encrypts optional multi-agent provider secrets with AES-256-GCM (12 byte IV, 16 byte authentication tag), and wraps that DEK independently for each authorized certificate using a KEK derived from the client unlock key and SHA-256 fingerprint.",
-                table: {
-                    headers: ["Primitive / Domain", "Parameter", "Purpose"],
-                    rows: [
-                        ["KEK Derivation", "HKDF-SHA256, info=agy-vault:dek-wrap:v1", "Derives a 32 byte KEK from the 32 byte unlock key salted with the 32 byte SHA-256 cert fingerprint."],
-                        ["Wrapped DEK", "AES-256-GCM, AAD=<64-hex-fp>", "Binds each wrapped DEK cryptographically to one non-revoked client certificate."],
-                        ["Provider API Keys", "AES-256-GCM, AAD=milo:provider-keys:v1", "Encrypts optional Anthropic, OpenAI, OpenRouter, DeepSeek, and other provider keys at rest inside vault.json."],
-                        ["Primary API Slot", "AES-256-GCM, AAD=agy-vault:gemini-api-key:v1", "Optional backwards-compatible Gemini API key slot (may be empty for CLI-only or non-Gemini setups)."],
-                        ["Codex Server Session", "HKDF info & AAD=milo:codex-session:v1", "Derives an isolated 32 byte session sub-key separated from other provider credentials."]
-                    ]
-                }
-            },
-            {
-                id: "codex-tmpfs-zeroization",
-                heading: "Tmpfs Isolation & Buffer.fill(0) Zeroization",
-                body: "When running a Codex server login job, requireTmpfs() verifies Linux filesystem magic 0x01021994 before writing auth.json (flag wx, mode 0600) into an ephemeral per-job CODEX_HOME. Token refreshes are caught by watchSession() and atomically re-encrypted into vault.json via write-temp-and-rename. Immediately after unwrap and when the task queue drains, every sensitive Buffer is scrubbed with Buffer.fill(0).",
-                codeTitle: "daemon/src/crypto/vault.up | deterministic zeroization",
-                codeLang: "up",
-                code: `// Every temporary key buffer is zeroed inside finally blocks
-try {
-    dek = aesGcmDecrypt(kek, wrappedEntry, fp)
-    use(dek)
-} finally {
-    unlockKeyRaw.fill(0)
-    kek.fill(0)
-    if (dek) dek.fill(0)
-}
-// On queue drain, RuntimeKeyVault.lock() zeroes activeKeyBuf, codexBuf, and sessionKeyBuf`
-            }
-        ]
-    },
-    {
-        slug: "model-routing",
-        group: "Agent Runtime",
-        title: "Multi-Agent Model Routing",
-        description: "Unified multi-provider execution supporting Gemini, Codex, Claude Code, OpenCode, and Aider with dynamic model discovery, per-model effort memory, shared session context, and live cost tracking.",
-        sections: [
-            {
-                id: "model-discovery",
-                heading: "Dynamic Discovery & Effort Persistence",
-                body: "The authenticated GET /api/models and GET /api/providers endpoints discover live models and readiness across Gemini, Codex, Claude Code, OpenCode, and Aider. Each task stores its exact model and effort level, while the client remembers the last selected effort per model on each device.",
-                table: {
-                    headers: ["Model Value", "Provider", "Behavior"],
-                    rows: [
-                        ["gemini-4-neon", "Gemini", "Routes to the Gemini API runner with thinking effort and workspace/Git tools."],
-                        ["codex:gpt-6.3-astra", "Codex", "Routes to Codex CLI app-server using the specified versioned model and effort."],
-                        ["claude:claude-sonnet-4-6", "Claude Code", "Routes to Anthropic Claude Code CLI with stream-json thoughts, tools, and session resume."],
-                        ["opencode:anthropic/claude-sonnet-4-5", "OpenCode", "Routes to OpenCode CLI supporting 75+ LLM providers with live JSON event streaming."],
-                        ["aider:claude-sonnet-4-5", "Aider", "Routes to Aider CLI for Git-native pair programming."]
-                    ]
-                }
-            },
-            {
-                id: "shared-context-attachments",
-                heading: "Shared Context, Attachments & Live Web Search",
-                body: "Switching between Gemini, Codex, Claude Code, OpenCode, and Aider inside a session shares the same project working directory and the last 8 completed turns. The composer accepts up to 6 nonempty attachments totaling 10 MiB per request under the active project's milo-uploads directory. Enabling Settings -> Live web search opts supported agents into live web search, logging real search events in the activity fold."
-            },
-            {
-                id: "codex-app-server-sandbox",
-                heading: "Ephemeral Codex App-Server Sandbox",
-                body: "Every Codex task runs inside an ephemeral app-server thread with project write access and minimal system reads. At regular Git checkout roots (excluding linked worktrees and symlinked metadata), local Git index and ref writes are allowed while .git/config and .git/hooks remain read-only. Projects with an HTTPS github.com origin enable the Codex network proxy for github.com only; all other projects remain offline."
-            }
-        ]
-    },
-    {
-        slug: "workspace",
-        group: "Agent Runtime",
-        title: "Workspace Explorer & KTEX Viewer",
-        description: "Sandboxed project filesystem access, HTTP 206 media streaming, on-the-fly Klei .tex texture decoding, mobile code editing, and repository Git tools.",
-        sections: [
-            {
-                id: "sandboxed-browsing",
-                heading: "Sandboxed File Access & HTTP 206 Media",
-                body: "All file explorer routes and MCP workspace tools enforce strict canonical path checks against the configured workspace root. Relative traversals (..) and symlinks pointing outside the root are rejected. Audio and video assets stream via HTTP 206 Partial Content byte ranges so mobile browsers scrub media without downloading full files."
-            },
-            {
-                id: "ktex-decoder",
-                heading: "On-the-Fly Klei .tex (KTEX) Decoder",
-                body: "Milo decodes Klei Entertainment .tex (KTEX) textures used in Don't Starve Together projects on the fly into PNG previews, allowing direct inspection of game atlas and sprite assets from the mobile workspace explorer without external conversion tools."
-            },
-            {
-                id: "codemirror-and-git",
-                heading: "CodeMirror 6 Editor & Repository Tools",
-                body: "Text files up to 2 MB open in an embedded CodeMirror 6 mobile editor with syntax highlighting for TypeScript, Go, Lua, up, LLVM IR (.ll), Rust, Python, PowerShell, Shell, YAML, TOML, XML, and automatic UTF-8 detection for unregistered extensions. For cloned repositories under workspace/repos/, the agent also exposes built-in git_pull and git_create_pr tools backed by daemon-scoped HOME and GH_CONFIG_DIR."
-            }
-        ]
-    },
-    {
-        slug: "mobile",
-        group: "Clients",
-        title: "Mobile iOS Client (Haptics & Web Push)",
-        description: "Monochrome React + Capacitor iOS client featuring adaptive Light/Dark themes, tactile feedback, per-certificate Web Push alerts, and zero-click USB profile installation.",
-        sections: [
-            {
-                id: "ios-ergonomics",
-                heading: "Monochrome UI & Session Ergonomics",
-                body: "Built with React, Vite, and Capacitor, the mobile client pairs Gilroy, Pretendard, Roboto Mono, and Remix Icons with zero drop shadows and zero emojis. It provides project-grouped sessions, a stepped Thinking Effort slider, a collapsible live Think trace, scroll-linked composer dock, inline queue reordering and steering controls, and clickable workspace file links."
-            },
-            {
-                id: "haptics-feedback",
-                heading: "Capacitor Haptics & iOS WebKit Switch Feedback",
-                body: "Navigation, the effort slider, and live responses trigger Capacitor Haptics in native builds and the Vibration API in compatible browsers. On iOS Web Clips with Tap haptics enabled, tabs, model pickers, and effort levels use WebKit switch feedback (hold the effort slider briefly before dragging to engage switch tracking), while streaming uses subtle visual feedback."
-            },
-            {
-                id: "web-push-vapid",
-                heading: "Minimal-Metadata Web Push & USB Profile Bundling",
-                body: "Under Settings -> Response notifications, the native iOS app and iOS 16.4+ Home Screen Web App bind push alerts per client certificate. Notifications fire only when a queued task finishes or fails, with a concise title, answer summary, and optional image, video, or audio preview. Preserve push-vapid.json in the private daemon data directory across upgrades and configure MILO_VAPID_SUBJECT for custom origins."
-            }
-        ]
-    },
-    {
-        slug: "mcp-bridge",
-        group: "Clients",
-        title: "MCP Bridge Specification",
-        description: "Streamable HTTP POST /mcp protocol (2025-03-26), JSON-RPC 2.0 methods, 25 tools, and the dual-mode stdio bridge (Scoped Device Tokens or TLS 1.3 mTLS).",
-        sections: [
-            {
-                id: "streamable-http",
-                heading: "Protocol Version & JSON-RPC 2.0 Methods",
-                body: "Milo implements MCP protocol version 2025-03-26 over authenticated Streamable HTTP at POST /mcp. Every request requires a Scoped Device Token or TLS 1.3 mTLS; agent_enqueue_task additionally requires X-Client-Unlock-Key when the vault is locked.",
-                table: {
-                    headers: ["Method", "Kind", "Behavior"],
-                    rows: [
-                        ["initialize", "Request", "Returns protocolVersion 2025-03-26, capabilities.tools.listChanged=false, serverInfo milo 1.0.0."],
-                        ["notifications/initialized", "Notification", "Returns HTTP 202 Accepted with an empty body."],
-                        ["ping", "Request", "Returns empty JSON-RPC result object {}."],
-                        ["tools/list", "Request", "Returns all 25 tool descriptors and JSON Schemas."],
-                        ["tools/call", "Request", "Invokes params.name with params.arguments; returns text JSON payload and isError flag."]
-                    ]
-                }
-            },
-            {
-                id: "stdio-bridge-env",
-                heading: "Local Stdio Bridge Environment",
-                body: "Desktop AI clients communicate over newline-delimited JSON-RPC on stdin and stdout. The local mcp-bridge/ workspace translates stdio frames into TLS 1.3 mTLS HTTPS requests, mapping malformed stdin JSON to -32700 and non-2xx HTTP errors (such as 403 for a revoked cert) to -32000.",
-                codeTitle: "mcp-bridge verification command (placeholders)",
-                codeLang: "bash",
-                code: `printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\\n' | \\
-  MILO_REMOTE_URL="https://<server-ip>:8443" \\
-  MILO_CA_CERT="$HOME/.milo/ca/ca.crt" \\
-  MILO_CLIENT_CERT="$HOME/.milo/clients/pc-mcp.crt" \\
-  MILO_CLIENT_KEY="$HOME/.milo/clients/pc-mcp.key" \\
-  MILO_UNLOCK_KEY_FILE="$HOME/.milo/clients/pc-mcp.unlock" \\
-  node mcp-bridge/dist/index.js`
-            }
-        ]
-    }
+import { DOCS_GETTING_STARTED } from './docs-getting-started.upx'
+import { DOCS_SECURITY } from './docs-security.upx'
+import { DOCS_RUNTIME } from './docs-runtime.upx'
+import { DOCS_CLIENTS_OPS } from './docs-clients-ops.upx'
+
+export const DOC_GROUPS = [
+    "Getting Started",
+    "Security",
+    "Agent Runtime",
+    "Clients & Integrations",
+    "Deployment & Operations"
 ]
 
+export const DOC_CHAPTERS = [
+    ...DOCS_GETTING_STARTED,
+    ...DOCS_SECURITY,
+    ...DOCS_RUNTIME,
+    ...DOCS_CLIENTS_OPS
+]
+
+export const DEFAULT_DOC_SLUG = "quick-start"
+
 export func findDocChapter(slug) {
+    const target = slug || DEFAULT_DOC_SLUG
     for (let i = 0; i < DOC_CHAPTERS.length; i = i + 1) {
-        if DOC_CHAPTERS[i].slug === slug {
+        if DOC_CHAPTERS[i].slug === target {
             return DOC_CHAPTERS[i]
         }
     }
     return DOC_CHAPTERS[0]
+}
+
+export func getRelatedChapters(chapter) {
+    if !chapter || !chapter.related || chapter.related.length === 0 {
+        return []
+    }
+    const result = []
+    for (let i = 0; i < chapter.related.length; i = i + 1) {
+        const relSlug = chapter.related[i]
+        for (let j = 0; j < DOC_CHAPTERS.length; j = j + 1) {
+            if DOC_CHAPTERS[j].slug === relSlug {
+                result.push(DOC_CHAPTERS[j])
+                break
+            }
+        }
+    }
+    return result
 }

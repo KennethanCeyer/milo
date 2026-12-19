@@ -1,0 +1,286 @@
+// Getting Started chapters (1-3): Quick Start, Architecture Overview, Single-Writer Daemon & Session Queue.
+
+export const DOCS_GETTING_STARTED = [
+    {
+        slug: "quick-start",
+        group: "Getting Started",
+        icon: "ri-rocket-line",
+        readTime: "6 min read",
+        title: "Quick Start & First Run",
+        subtitle: "Install the up v0.4.2 toolchain, build all four workspaces, and launch your first local session.",
+        description: "Get Milo compiling, tested, and serving your first mobile-ready multi-agent workspace locally in under five minutes before deciding whether to run on a workstation or a 24/7 Cloud VM.",
+        keywords: ["install", "build", "toolchain", "up 0.4.2", "uptrans", "first run", "local", "provision"],
+        related: ["architecture", "single-writer-queue", "passkey-auth", "tunnel-iap-deployment"],
+        sections: [
+            {
+                id: "why-milo-exists",
+                heading: "Mental Model: Why Run a Personal Agent Daemon?",
+                callout: {
+                    tone: "info",
+                    title: "One always-on brain, any device as a remote control",
+                    body: "Unlike browser tabs or local CLI windows that die when your laptop sleeps or your phone switches networks, Milo runs a durable SQLite WAL queue on a machine that stays awake. Your phone, tablet, and desktop MCP clients attach and detach freely without interrupting active tool runs."
+                },
+                body: "Before touching any configuration, it helps to separate the three roles inside a Milo setup: the **Edge Server** (`server/dist/milo-server`, a native LLVM 18 binary built with `up`), the **Single-Writer Daemon** (`daemon/dist/`, Node.js 24 + SQLite WAL that owns sessions, queues, and the RAM-only Key Vault), and the **Clients** (mobile PWA / iOS app and desktop `mcp-bridge`).",
+                comparison: [
+                    {
+                        title: "Local Workstation Mode",
+                        badge: "Fastest start",
+                        points: [
+                            "Runs directly on your MacBook, Linux desktop, or WSL2 host over loopback.",
+                            "Zero cloud cost and instant access to local GPUs, Xcode, or Docker.",
+                            "Best for daytime coding and testing new agent prompts or workspace tools.",
+                            "Sleeps when your laptop lid closes; background jobs pause until wake."
+                        ]
+                    },
+                    {
+                        title: "Cloud VM + Cross-OS Federation",
+                        badge: "24/7 production",
+                        points: [
+                            "Always-on GCP e2-micro VM executes long-running tasks and Sleep-and-Wake watches 24/7.",
+                            "Zero public inbound ports via Cloudflare Tunnel + Passkey/WebAuthn (or strict mTLS :8443).",
+                            "Delegates GPU, Metal/Xcode, Vulkan/D3D12, or GUI tests to `mac-runner` and `win-runner` peers.",
+                            "Survives client disconnects, phone network switches, and zero-downtime Blue-Green upgrades."
+                        ]
+                    }
+                ]
+            },
+            {
+                id: "prerequisites-and-build",
+                heading: "1. Install Standalone Toolchains & Build",
+                body: "Milo's edge server compiles to a native binary with standalone `up v0.4.2` (embedded LLVM 18 + lld 18, no external Zig or C compiler required), while the daemon, MCP bridge, and mobile app emit clean JavaScript via `uptrans`.",
+                codeTitle: "terminal | install up v0.4.2, uptrans, and build all workspaces",
+                codeLang: "bash",
+                code: `# Install standalone up v0.4.2 (pinned in upkg.toml)
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.4.2/install.sh | UP_VERSION=0.4.2 sh
+
+# Clone Milo and build server, daemon, mcp-bridge, and mobile bundle
+git clone https://github.com/KennethanCeyer/milo.git
+cd milo
+npm install
+npm run build`,
+                outputTitle: "Terminal output",
+                outputLang: "text",
+                output: `[up] installed up 0.4.2 -> ~/.local/bin/up (embedded LLVM 18 + lld 18)
+> milo@1.0.0 build
+> npm run build:server && npm run build:daemon && npm run build:mcp-bridge && npm run build:mobile
+[up] compiled server/dist/milo-server (LLVM -O3, 2.1 MB)
+[uptrans] emitted 47 modules -> daemon/dist
+[uptrans] emitted 2 modules -> mcp-bridge/dist
+[vite] built 159 modules -> mobile/dist (gzipped 148 kB)`
+            },
+            {
+                id: "verify-health-and-first-session",
+                heading: "2. Provision Vault & Verify Local Health",
+                body: "Generate a local offline Root CA and encrypted `vault.json` (or omit API keys completely if you only use CLI-authenticated agents like Claude Code, Codex, OpenCode, or Aider). Then boot a quick smoke-test server and verify `/internal/health`.",
+                codeTitle: "terminal | offline provisioning and loopback health check",
+                codeLang: "bash",
+                code: `# Create encrypted vault.json + client credentials (API keys are optional)
+ANTHROPIC_API_KEY="sk-ant-..." node daemon/dist/cli/provision.js \\
+  --out "$HOME/.milo" \\
+  --host "127.0.0.1" \\
+  --port 8443
+
+# Verify the running daemon's single-writer health endpoint
+curl -sS http://127.0.0.1:9001/internal/health | jq`,
+                outputTitle: "JSON response | GET /internal/health",
+                outputLang: "json",
+                output: `{
+  "status": "ok",
+  "lifecycleState": "active",
+  "workerActive": true,
+  "vaultUnlocked": true,
+  "schemaOk": true,
+  "supportsVaultHandoff": true,
+  "supportsGracefulLifecycle": true,
+  "queue": { "running": 0, "queued": 0 }
+}`
+            },
+            {
+                id: "first-screen-walkthrough",
+                heading: "3. Your First Session on Mobile & Desktop",
+                body: "Once connected, Milo opens directly to the monochrome Sessions Home view. The top **Federation Node Bar** shows your local Cloud VM alongside any connected macOS, Windows, or Linux peers. Top-level **General** sessions let you ask workspace-wide questions without binding a repo, while active project groups rise automatically to the top and empty projects stay neatly collapsed.",
+                demo: {
+                    light: "/assets/docs/home-federation-light.webp",
+                    dark: "/assets/docs/home-federation-dark.webp",
+                    alt: "Milo Sessions Home view showing Federation Node Bar, General Chat, active projects with OS icons, and collapsed empty projects",
+                    caption: "Live capture of Milo Sessions Home (adaptive Light and OLED Dark themes) with zero personal data."
+                },
+                note: "Run `npm test` after any local modification to verify all five suites: native Uplift server (`up test --coverage`), daemon (`vitest`), `mcp-bridge`, mobile UI, and Blue-Green infra scripts."
+            }
+        ]
+    },
+    {
+        slug: "architecture",
+        group: "Getting Started",
+        icon: "ri-stack-line",
+        readTime: "7 min read",
+        title: "System Architecture Overview",
+        subtitle: "End-to-end topology across Cloudflare Tunnel / Nginx mTLS, native LLVM 18 Uplift, and the Node.js 24 SQLite WAL daemon.",
+        description: "Understand how Milo isolates edge authentication, persistent queue execution, cryptographic vault management, workspace rendering, desktop MCP bridging, and iOS interaction across six focused layers.",
+        keywords: ["topology", "uplift", "llvm", "sqlite", "wal", "blue-green", "nginx", "sendfile", "openapi"],
+        related: ["quick-start", "single-writer-queue", "vault", "tunnel-iap-deployment"],
+        sections: [
+            {
+                id: "why-six-layers",
+                heading: "Why Split Edge, Daemon, Vault, and Clients?",
+                callout: {
+                    tone: "tip",
+                    title: "Blast-radius containment by construction",
+                    body: "Putting auth verification in a 5 MB native Uplift binary and keeping SQLite writes inside one single-writer daemon means a slow LLM stream or a misbehaving tool command can never starve static SPA delivery or corrupt database state."
+                },
+                body: "A single monolithic web server mixes public TLS parsing, long-lived SSE sockets, untrusted child processes, and cryptographic secrets in one memory space. Milo decomposes the stack into six isolated layers with narrow, auditable boundaries.",
+                table: {
+                    headers: ["Layer", "Path", "Runtime & Responsibility"],
+                    rows: [
+                        ["Uplift Edge Server", "server/", "Native LLVM 18 -O3 binary on uplift (SO_REUSEPORT upflow workers). Constant-time proxy/auth guards, OpenAPI 3.1.0 (/openapi.json), fixed-window rate limiting, zero-copy sendfile(2) SPA delivery, and SSE/HTTP/MCP proxying."],
+                        ["Single-Writer Daemon", "daemon/", "Authored in .up and emitted via uptrans onto Node.js 24 + SQLite WAL. Owns worker leases, 1 to 16 parallel sessions, FTS5 search, observability rollups, Sleep-and-Wake watches, and tool policy enforcement."],
+                        ["RAM-Only Key Vault", "daemon/src/crypto/", "Vault v2 AES-256-GCM encryption with WebAuthn PRF, Passphrase, Device Token, and mTLS HKDF-SHA256 DEK wrapping, Linux tmpfs verification, and Buffer.fill(0) zeroization."],
+                        ["Workspace & Viewers", "daemon/src/files/", "Canonical path sandbox, HTTP 206 Partial Content media streaming, on-the-fly Klei .tex (KTEX) decoding, live Git diff engine, and CodeMirror 6 mobile editing."],
+                        ["Monochrome Client", "mobile/", "Flat monochrome React + Vite + Capacitor iOS/PWA client with History API URL routing, scroll restoration, stepped effort slider, live Diff review, and Web Push."],
+                        ["Local MCP Bridge", "mcp-bridge/", "Desktop stdio JSON-RPC 2.0 bridge forwarding newline-delimited MCP frames to remote POST /mcp over Scoped Device Tokens or TLS 1.3 mTLS."]
+                    ]
+                }
+            },
+            {
+                id: "uplift-edge-guard",
+                heading: "Uplift Edge Server & Self-Healing SPA Delivery",
+                body: "The compiled `server/dist/milo-server` binary listens on loopback slots `9001` (Blue) and `9002` (Green) with roughly 5 MB RSS. Every route except loopback `GET /internal/health` passes through `@before` middleware (`miloAuthGuard`), verifying `X-Proxy-Secret` with `crypto.constEq` and normalizing authentication headers before forwarding to the backend daemon on `:9101`/`:9102`. Static assets use zero-copy `sendfile(2)` and automatically fall back from live `mobile-dist` to the last known-good snapshot (`mobile-good`) if an upgrade is mid-flight.",
+                codeTitle: "server/src/auth.up | constant-time trusted proxy guard",
+                codeLang: "up",
+                code: `@before
+func miloAuthGuard(c: Context) -> nil {
+    if c.path() == "/internal/health" && c.method() == "GET" {
+        return
+    }
+    secret = c.config("proxySecret", "")
+    secretHdr = c.header("x-proxy-secret")
+    if secret == "" || !crypto.constEq(secretHdr, secret) {
+        c.abort(403, "{\\"error\\":\\"Trusted proxy secret required\\"}")
+        return
+    }
+    // Distinguishes mTLS, Passkey session cookie, or Scoped Device Token
+}`,
+                outputTitle: "Verification | up lint & up test --coverage",
+                outputLang: "text",
+                output: `$ up lint server/src/ server/tests/
+Checked 7 files: 0 warnings, 0 errors.
+$ up test --coverage server/tests/milo_server_test.up
+PASS 10/10 tests (97.3% line coverage; controllers.up 100%, server.up 100%)`
+            },
+            {
+                id: "zero-502-blue-green",
+                heading: "Zero-502 Blue-Green Slot Swap & RAM Vault Handoff",
+                body: "Upgrading an always-on daemon normally either drops active connections (502 Bad Gateway) or locks the RAM vault until a human manually re-authenticates. Milo solves both with a 7-step standby handover coordinated by `infra/gcp/blue-green-reload.sh`:",
+                steps: [
+                    { title: "Export AEAD Vault Envelope", text: "The active slot seals its in-memory DEK with an ephemeral single-use transfer key via `POST /internal/handoff/export` (RAM only, never written to disk)." },
+                    { title: "Boot Standby Slot", text: "The next systemd slot (`9001` or `9002`) starts in `standby` lifecycle state—it serves HTTP and checks schema health without acquiring the SQLite worker lease or mutating running tasks." },
+                    { title: "Pre-load Vault & Swap Nginx", text: "Once `/internal/health` turns green, the sealed vault is imported with `activate: false`, then Nginx atomically reloads `agy-upstream.inc` to point traffic at the new slot (**0 ms 502 gap**)." },
+                    { title: "Scoped Drain & Lease Activation", text: "The old slot drains only its own `activeWorkers` via `POST /internal/lifecycle/drain`, checkpoints cleanly, releases the worker lease, and stops. The new slot calls `/internal/lifecycle/activate` and resumes immediately." }
+                ]
+            }
+        ]
+    },
+    {
+        slug: "single-writer-queue",
+        group: "Getting Started",
+        icon: "ri-list-ordered",
+        readTime: "7 min read",
+        title: "Single-Writer Daemon & Session Queue",
+        subtitle: "SQLite WAL concurrency, worker leases, parallel sessions, live steering, session branching, and lossless SSE Last-Event-ID backfill.",
+        description: "Learn why Milo routes every mutation through one single-writer QueueManager backed by SQLite WAL leases, and how to orchestrate parallel sessions, live steerings, branches, and reconnectable event streams.",
+        keywords: ["single-writer", "queue", "sqlite", "wal", "worker lease", "steer", "branch", "sse", "last-event-id", "split-brain"],
+        related: ["architecture", "background-jobs", "observability-replay", "mcp-bridge"],
+        sections: [
+            {
+                id: "why-single-writer",
+                heading: "Mental Model: Why Single-Writer + Worker Leases?",
+                callout: {
+                    tone: "warning",
+                    title: "Never mutate daemon.sqlite directly from external tools",
+                    body: "External scripts or rogue second daemon instances that write directly to SQLite cause `SQLITE_BUSY` errors, split-brain task execution, and missed SSE broadcasts. Every UI action, REST call, and MCP tool goes through the single live `QueueManager`."
+                },
+                body: "Milo sets `PRAGMA busy_timeout = 10000` before WAL initialization and enforces a single active worker owner through the `worker_leases` table (`BEGIN IMMEDIATE` atomic claim). If a standby slot boots during a Blue-Green swap, it sees an active lease held by the live slot and stays strictly in `standby` mode—never resetting `running` tasks back to `queued`.",
+                bullets: [
+                    "**1 to 16 parallel sessions**: Independent sessions execute concurrently while preserving strict FIFO ordering within each session thread.",
+                    "**Scoped Graceful Drain**: `beginGracefulDrain()` only checkpoints and re-queues tasks owned by its own `instanceId` and `activeWorkers`.",
+                    "**O(1) Steering Hot Path**: Pending steering counts are tracked in memory (`pendingSteeringCounts`) so active tool loops check for mid-flight user instructions with zero SQLite queries.",
+                    "**Lossless SSE Backfill**: Every event written to `sse_event_log` receives a monotonic `id:`. Reconnecting clients send `Last-Event-ID` (or `?lastEventId=`) and replay every missed delta with 0 drops and 0 duplicates."
+                ]
+            },
+            {
+                id: "queue-api-and-steering",
+                heading: "Enqueueing, Live Steering & Branching via REST",
+                body: "Every queue mutation supports optional idempotency via `clientRequestId` so retrying a flaky mobile request never creates duplicate tasks. You can steer an active run mid-tool-call (`Ctrl/Cmd+Enter` in the UI) or fork a session into a clean child branch (`Alt+Enter`) that inherits conversation history up to a specific task or step.",
+                snippets: [
+                    {
+                        title: "REST | Enqueue task with execution host & idempotency key",
+                        lang: "bash",
+                        code: `curl -sS -X POST "https://milo.example.com/api/queue" \\
+  -H "Authorization: Bearer milo_tok_demo_secret" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "sessionId": "ses_core_01",
+    "prompt": "Audit SQLite busy_timeout and run full concurrency tests",
+    "model": "claude:claude-sonnet-4-6",
+    "effort": "high",
+    "clientRequestId": "req-audit-001"
+  }' | jq`,
+                        outputTitle: "HTTP 201 Created",
+                        outputLang: "json",
+                        output: `{
+  "task": {
+    "id": "tsk_91f2a4c0b812",
+    "sessionId": "ses_core_01",
+    "status": "running",
+    "model": "claude:claude-sonnet-4-6",
+    "effort": "high",
+    "executionTarget": "local",
+    "hostName": "Cloud VM",
+    "hostOs": "cloud",
+    "queuePosition": 0
+  }
+}`
+                    },
+                    {
+                        title: "REST | Live steer & SSE Last-Event-ID reconnect",
+                        lang: "bash",
+                        code: `# Inject steering instruction between tool turns without aborting the run
+curl -sS -X POST "https://milo.example.com/api/queue/tsk_91f2a4c0b812/steer" \\
+  -H "Authorization: Bearer milo_tok_demo_secret" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "message": "Also verify SSE Last-Event-ID replay after reconnect." }'
+
+# Reconnect SSE stream cleanly from event #418 with zero lost deltas
+curl -N -H "Authorization: Bearer milo_tok_demo_secret" \\
+  -H "Last-Event-ID: 418" \\
+  "https://milo.example.com/api/events"`,
+                        outputTitle: "SSE replay stream",
+                        outputLang: "text",
+                        output: `id: 419
+event: steering
+data: {"taskId":"tsk_91f2a4c0b812","message":"Also verify SSE Last-Event-ID replay after reconnect."}
+
+id: 420
+event: tool_call
+data: {"taskId":"tsk_91f2a4c0b812","name":"run_command","args":{"command":"npm --workspace=daemon test"}}
+
+id: 421
+event: status
+data: {"taskId":"tsk_91f2a4c0b812","status":"completed"}`
+                    }
+                ]
+            },
+            {
+                id: "live-stream-and-queue-ui",
+                heading: "Live Stream & Session Controls in the Client",
+                body: "Inside a session, Milo streams reasoning notes into a collapsible **Think Fold**, renders clickable `workspace://` file chips, locks auto-scroll the moment you scroll up to read earlier output (showing a floating **Streaming / Latest** button), and lets you drag-and-drop reorder queued prompts inline.",
+                demo: {
+                    light: "/assets/docs/chat-stream-light.webp",
+                    dark: "/assets/docs/chat-stream-dark.webp",
+                    alt: "Milo active chat stream showing collapsible Think Fold, tool calls, clickable workspace file link, and execution host indicator",
+                    caption: "Active session view in Light and Dark modes showing live Think trace, tool execution, and clickable workspace:// links."
+                }
+            }
+        ]
+    }
+]

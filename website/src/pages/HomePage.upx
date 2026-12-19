@@ -59,7 +59,7 @@ const ARCH_LAYERS = [
     { icon: "ri-shield-keyhole-line", path: "crypto/", title: "RAM-Only Vault v2", text: "Passkey PRF, mTLS, and passphrase DEK wrapping with Buffer.fill(0) zeroization and optional TOTP 2FA." },
     { icon: "ri-folder-shield-2-line", path: "files/", title: "Workspace & Media", text: "Sandboxed explorer, HTTP 206 streaming, KTEX decoding, and mobile CodeMirror 6 editing." },
     { icon: "ri-smartphone-line", path: "mobile/", title: "Mobile & iOS Client", text: "Flat monochrome PWA & Capacitor iOS app with drag-and-drop queue, usage charts, and media push." },
-    { icon: "ri-terminal-box-line", path: "mcp-bridge/", title: "25 MCP Tools", text: "Dual-mode stdio JSON-RPC 2.0 bridge over Scoped Device Tokens or TLS 1.3 mTLS." }
+    { icon: "ri-terminal-box-line", path: "mcp-bridge/", title: "42 MCP Tools", text: "Dual-mode stdio JSON-RPC 2.0 bridge over Scoped Device Tokens or TLS 1.3 mTLS." }
 ]
 
 const LOCAL_CMD = "git clone https://github.com/KennethanCeyer/milo.git"
@@ -126,7 +126,7 @@ export func HomePage({ navigate, theme }) {
                             <div><strong className="tnum">6+ Agents</strong><span>Switch mid-session</span></div>
                             <div><strong className="tnum">1 to 16 Parallel</strong><span>SQLite WAL queue</span></div>
                             <div><strong className="tnum">RAM Vault v2</strong><span>Passkey & mTLS</span></div>
-                            <div><strong className="tnum">25 MCP Tools</strong><span>Token or mTLS</span></div>
+                            <div><strong className="tnum">42 MCP Tools</strong><span>Token or mTLS</span></div>
                         </div>
                     </div>
 

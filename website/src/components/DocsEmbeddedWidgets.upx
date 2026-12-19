@@ -1,0 +1,156 @@
+import { useState } from 'react'
+import { FederationLiveVisual } from './FederationLiveVisual.upx'
+import { CodeBlock } from './CodeBlock.upx'
+import { VAULT_SCENARIOS, MCP_TOOLS_DATA, buildMcpPayloads } from '../data/inspector.upx'
+
+func MiniVaultInspector({ navigate }) {
+    const [scenarioId, setScenarioId] = useState("valid")
+    const [stageIdx, setStageIdx] = useState(0)
+
+    let scenario = VAULT_SCENARIOS[0]
+    for (let i = 0; i < VAULT_SCENARIOS.length; i = i + 1) {
+        if VAULT_SCENARIOS[i].id === scenarioId {
+            scenario = VAULT_SCENARIOS[i]
+            break
+        }
+    }
+    const stage = scenario.stages[stageIdx] || scenario.stages[0]
+
+    const pickScenario = (id) => {
+        setScenarioId(id)
+        setStageIdx(id === "revoked" ? 1 : 0)
+    }
+
+    return <div className="docs-inline-widget">
+        <div className="docs-widget-bar">
+            <span className="docs-widget-tag">
+                <i className="ri-shield-keyhole-line" aria-hidden="true" />
+                <span>INTERACTIVE VAULT & AUTH LIFECYCLE</span>
+            </span>
+            <button type="button" className="docs-widget-link" onClick={() => navigate && navigate("/playground")}>
+                <span>Full Inspector</span>
+                <i className="ri-arrow-right-up-line" aria-hidden="true" />
+            </button>
+        </div>
+
+        <div className="docs-widget-body">
+            <div className="pg-presets" style={{ marginBottom: "14px" }}>
+                {VAULT_SCENARIOS.map((sc) => <button
+                    key={sc.id}
+                    type="button"
+                    className={scenarioId === sc.id ? "preset-pill is-active" : "preset-pill"}
+                    onClick={() => pickScenario(sc.id)}
+                >
+                    <span>{sc.label}</span>
+                </button>)}
+            </div>
+
+            <div className="docs-mini-rail">
+                {scenario.stages.map((st, idx) => {
+                    const isHalted = scenario.haltedAt >= 0 && idx > scenario.haltedAt
+                    let cls = "docs-mini-stage"
+                    if idx === stageIdx { cls = cls + " is-active" }
+                    if isHalted { cls = cls + " is-halted" }
+                    return <button key={st.step} type="button" className={cls} onClick={() => setStageIdx(idx)}>
+                        <span className="tnum docs-mini-step">{st.step}</span>
+                        <span className="docs-mini-name">{st.shortTitle}</span>
+                        <span className={st.denied ? "docs-mini-status is-denied" : "docs-mini-status"}>{st.status}</span>
+                    </button>
+                })}
+            </div>
+
+            <div className="docs-mini-detail">
+                <div className="state-head" style={{ marginBottom: "8px" }}>
+                    <strong style={{ fontSize: "14px" }}>{stage.step} · {stage.title}</strong>
+                    <span className={stage.denied ? "state-badge is-denied" : "state-badge"}>{stage.status}</span>
+                </div>
+                <p style={{ margin: "0 0 10px 0", fontSize: "13px", color: "var(--text-secondary)" }}>{stage.description}</p>
+                <CodeBlock
+                    title={stage.traceTitle}
+                    lang={stage.traceLang}
+                    code={stage.trace}
+                />
+            </div>
+        </div>
+    </div>
+}
+
+func MiniMcpInspector({ navigate }) {
+    const featured = ["agent_enqueue_task", "agent_steer_task", "workspace_read_file", "daemon_status"]
+    const [toolName, setToolName] = useState("agent_enqueue_task")
+    const [modelId, setModelId] = useState("claude:claude-sonnet-4-6")
+
+    const tools = MCP_TOOLS_DATA.filter((t) => featured.indexOf(t.name) >= 0)
+    let selected = tools[0] || MCP_TOOLS_DATA[0]
+    for (let i = 0; i < tools.length; i = i + 1) {
+        if tools[i].name === toolName {
+            selected = tools[i]
+            break
+        }
+    }
+    const payloads = buildMcpPayloads(selected.name, modelId, "high", false)
+
+    return <div className="docs-inline-widget">
+        <div className="docs-widget-bar">
+            <span className="docs-widget-tag">
+                <i className="ri-braces-line" aria-hidden="true" />
+                <span>INTERACTIVE MCP JSON-RPC 2.0 INSPECTOR</span>
+            </span>
+            <button type="button" className="docs-widget-link" onClick={() => navigate && navigate("/playground")}>
+                <span>All Schemas</span>
+                <i className="ri-arrow-right-up-line" aria-hidden="true" />
+            </button>
+        </div>
+
+        <div className="docs-widget-body">
+            <div className="pg-presets" style={{ marginBottom: "12px" }}>
+                {tools.map((t) => <button
+                    key={t.name}
+                    type="button"
+                    className={selected.name === t.name ? "preset-pill is-active" : "preset-pill"}
+                    onClick={() => setToolName(t.name)}
+                >
+                    <span>{t.name}</span>
+                </button>)}
+            </div>
+
+            {selected.supportsModelOptions && <div className="docs-mini-model-row">
+                <label className="control-label" htmlFor="docs-mini-model">Model:</label>
+                <select
+                    id="docs-mini-model"
+                    className="select-field"
+                    value={modelId}
+                    onChange={(e) => setModelId(e.target.value)}
+                >
+                    <option value="claude:claude-sonnet-4-6">claude:claude-sonnet-4-6</option>
+                    <option value="codex:gpt-6.3-astra">codex:gpt-6.3-astra</option>
+                    <option value="gemini-4-neon">gemini-4-neon</option>
+                    <option value="opencode:anthropic/claude-sonnet-4-5">opencode:anthropic/claude-sonnet-4-5</option>
+                    <option value="aider:claude-sonnet-4-5">aider:claude-sonnet-4-5</option>
+                </select>
+            </div>}
+
+            <CodeBlock
+                title={"POST /mcp | " + selected.name}
+                lang="json"
+                code={payloads.requestJson}
+                outputTitle="JSON-RPC 2.0 Response"
+                outputLang="json"
+                output={payloads.responseJson}
+            />
+        </div>
+    </div>
+}
+
+export func DocsEmbeddedWidget({ kind, theme, navigate }) {
+    if kind === "federation-live" {
+        return <FederationLiveVisual theme={theme} />
+    }
+    if kind === "inspector-vault" {
+        return <MiniVaultInspector navigate={navigate} />
+    }
+    if kind === "inspector-mcp" {
+        return <MiniMcpInspector navigate={navigate} />
+    }
+    return null
+}

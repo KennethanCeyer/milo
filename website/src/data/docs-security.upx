@@ -1,0 +1,246 @@
+// Security chapters (4-6): Passkey & WebAuthn Auth, 2FA & Security Hardening, Certificate-Bound Key Vault.
+
+export const DOCS_SECURITY = [
+    {
+        slug: "passkey-auth",
+        group: "Security",
+        icon: "ri-fingerprint-line",
+        readTime: "7 min read",
+        title: "Passkey & WebAuthn Authentication",
+        subtitle: "Zero-.p12 phishing-resistant authentication with hardware Passkeys, HttpOnly sessions, and Scoped Device Tokens.",
+        description: "Replace manual .p12 client certificate distribution with hardware-backed WebAuthn Passkeys (Face ID, Touch ID, Windows Hello, YubiKey) for humans and least-privilege Scoped Device Tokens for MCP bridges and CLIs.",
+        keywords: ["passkey", "webauthn", "fido2", "prf", "device token", "cookie", "csrf", "rpid", "zero p12"],
+        related: ["two-factor-security", "vault", "tunnel-iap-deployment", "mcp-bridge"],
+        sections: [
+            {
+                id: "unified-auth-modes",
+                heading: "Mental Model: Unified Multi-Mode Authentication",
+                callout: {
+                    tone: "info",
+                    title: "Human biometrics vs machine tokens",
+                    body: "Passkeys eliminate password reuse and phishing for browsers and mobile PWAs, while Scoped Device Tokens give desktop MCP bridges and CI scripts fine-grained, instantly revocable Bearer credentials without touching private CA certificates."
+                },
+                body: "Milo's `authenticate(req)` resolver evaluates credentials in strict fail-closed order across three production modes, plus loopback-only local development when explicitly enabled. If no valid credential matches, protected routes return `401 Unauthorized`.",
+                table: {
+                    headers: ["Principal Type", "Credential Transport", "Typical Client & Scopes"],
+                    rows: [
+                        ["passkey", "__Host-milo_session HttpOnly; Secure; SameSite=Strict cookie", "Mobile PWA, iOS/macOS Safari, Chrome/Edge. Full ui:full + admin:devices with CSRF Origin verification on all state-changing requests."],
+                        ["device_token", "Authorization: Bearer milo_tok_<id>_<secret>", "Desktop mcp-bridge, CI pipelines, automation CLIs. Least-privilege scopes: mcp:read, mcp:write, queue:manage, host_actions:write, vault:unlock."],
+                        ["mtls", "TLS 1.3 Client Cert + X-Client-Cert-Verify: SUCCESS", "Legacy/hardened direct :8443 deployments and iOS USB profile installations. Full backward compatibility during 3-phase migration."]
+                    ]
+                }
+            },
+            {
+                id: "passkey-enrollment-and-login",
+                heading: "Bootstrap Invite & Passkey Registration Flow",
+                body: "On a fresh zero-`.p12` server, generate a short-lived, single-use 256-bit enrollment invite on the host CLI (or enroll directly from an existing authenticated session). The invite code is hashed in SQLite (`auth_invites`) and consumed atomically on first Passkey registration.",
+                snippets: [
+                    {
+                        title: "CLI | Generate single-use Passkey enrollment invite",
+                        lang: "bash",
+                        code: `sudo -u agy-daemon node /opt/antigravity-remote/daemon/dist/cli/auth-invite.js \\
+  --label "iphone-16-pro" \\
+  --ttl 10m`,
+                        outputTitle: "Enrollment link (single-use, expires in 10m)",
+                        outputLang: "text",
+                        output: `Invite created (id=inv_8a31f92c, label="iphone-16-pro", ttl=600s)
+Open on target device:
+  https://milo.example.com/enroll#code=9f8e7d6c5b4a3210fedcba9876543210`
+                    },
+                    {
+                        title: "REST | Mint least-privilege Scoped Device Token for mcp-bridge",
+                        lang: "bash",
+                        code: `curl -sS -X POST "https://milo.example.com/api/auth/tokens" \\
+  --cookie "__Host-milo_session=<session>" \\
+  -H "Origin: https://milo.example.com" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "label": "macbook-mcp",
+    "scopes": ["mcp:read", "mcp:write", "queue:manage", "vault:unlock"],
+    "expiresInDays": 90
+  }' | jq`,
+                        outputTitle: "HTTP 201 Created (plaintext token shown once only)",
+                        outputLang: "json",
+                        output: `{
+  "token": {
+    "id": "tok_7c4a12e890b1",
+    "label": "macbook-mcp",
+    "scopes": ["mcp:read", "mcp:write", "queue:manage", "vault:unlock"],
+    "expiresAt": "2027-03-19T07:00:00.000Z"
+  },
+  "plaintextToken": "milo_tok_7c4a12e890b1_k9X2vQ7mN4pR8sT1uW3yZ6aB5cD0eF2gH4jK6lM8nP"
+}`
+                    }
+                ]
+            },
+            {
+                id: "rpid-and-tunnel-invariant",
+                heading: "Zero-Downtime rpId Tip & Fail-Closed Tunnel Guard",
+                body: "When migrating from direct mTLS (`milo.example.com:8443`) to Cloudflare Tunnel (`next.milo.example.com` -> `milo.example.com`), set `MILO_WEBAUTHN_RP_ID=milo.example.com` from Day 1. Because WebAuthn allows `rpId` to match a registrable parent domain, Passkeys enrolled on `next.milo.example.com` continue working after DNS cutover without re-enrollment.",
+                widget: "inspector-vault",
+                note: "The loopback Nginx listener (`127.0.0.1:8088`) behind `cloudflared` MUST explicitly strip `X-Client-Cert-Verify`, `X-Client-Cert-Pem`, `X-Client-Cert-Fingerprint`, and `X-Client-Cert-CN` so no external request can forge an mTLS header."
+            }
+        ]
+    },
+    {
+        slug: "two-factor-security",
+        group: "Security",
+        icon: "ri-shield-check-line",
+        readTime: "7 min read",
+        title: "2FA & Security Hardening",
+        subtitle: "Optional RFC 6238 TOTP (Google Authenticator / KeePassXC), scrypt recovery codes, and per-project tool permission policies.",
+        description: "Layer replay-proof TOTP Two-Factor Authentication and granular project-level tool approval guardrails on top of Passkeys or mTLS, with safe recovery flows and zero third-party QR network calls.",
+        keywords: ["2fa", "totp", "keepassxc", "google authenticator", "recovery codes", "scrypt", "tool policy", "approval", "break-glass"],
+        related: ["passkey-auth", "vault", "operations", "mobile"],
+        sections: [
+            {
+                id: "totp-threat-model",
+                heading: "RFC 6238 TOTP Threat Mitigations",
+                body: "Milo's optional 2FA is designed against every common authenticator pitfall: QR SVGs are generated locally on the daemon (never sent to an external chart API), accepted 30-second steps are tracked monotonically to block replays, and all 10 recovery codes use 64-bit CSPRNG entropy hashed with unique 16-byte salts via `scrypt` (`N=16384, r=8, p=1`).",
+                table: {
+                    headers: ["Threat", "Milo Mitigation"],
+                    rows: [
+                        ["TOTP replay within 30s window", "Tracks highest accepted step (`last_used_step`) monotonically and rejects any `step <= last_used_step`."],
+                        ["Brute-force guessing", "Per-principal failure counter enforces exponential lockout after 5 failures (`60s -> 120s -> 240s -> 480s -> 900s`) returning HTTP 429 with `retryAfterSec`."],
+                        ["Timing side-channels", "TOTP codes, session HMACs, and scrypt recovery hashes use `crypto.timingSafeEqual` with constant-work scans."],
+                        ["Recovery code escalation", "Regenerating 10 fresh recovery codes strictly requires a live 6-digit TOTP code—a single leaked backup code cannot mint new codes."],
+                        ["Cross-device token theft", "Verified 2FA tokens (`m2fa_<id>.<nonce>.<hmac>`) are bound to the client's certificate/principal fingerprint and stored hashed in SQLite."]
+                    ]
+                }
+            },
+            {
+                id: "enroll-and-recover-2fa",
+                heading: "2-Step Enrollment, Settings UI & Break-Glass Recovery",
+                body: "Open top-right **Settings -> Two-Factor Auth (Optional)** to pick Google Authenticator or KeePassXC, scan the locally rendered SVG QR code (or copy the `otpauth://` URI), and confirm with a live 6-digit code. Plaintext recovery codes are displayed **once only**.",
+                demo: {
+                    light: "/assets/docs/settings-security-light.webp",
+                    dark: "/assets/docs/settings-security-dark.webp",
+                    alt: "Milo Settings sheet displaying locally generated TOTP 2FA QR code, KeePassXC otpauth URI copy action, and live verification input",
+                    caption: "Settings sheet in Light and Dark modes showing locally rendered TOTP QR enrollment and KeePassXC URI copy."
+                },
+                codeTitle: "CLI | Local host break-glass 2FA reset (when both device and backup codes are lost)",
+                codeLang: "bash",
+                code: `# Remote HTTP break-glass is intentionally impossible.
+# Run directly on the VM over authenticated IAP SSH:
+sudo -u agy-daemon node /opt/antigravity-remote/daemon/dist/cli/recover-2fa.js \\
+  --db=/var/lib/agy-daemon/daemon.sqlite \\
+  --confirm RESET_2FA \\
+  --reason "lost-device-and-codes"`,
+                outputTitle: "Terminal output",
+                outputLang: "text",
+                output: `[recover-2fa] verified --confirm RESET_2FA
+[recover-2fa] wiped active TOTP secret and 10 recovery hashes
+[recover-2fa] revoked 2 active 2FA sessions
+[recover-2fa] appended audit_log event: 2fa_break_glass_reset`
+            },
+            {
+                id: "tool-permission-policies",
+                heading: "Per-Project Tool Permission Policies & Dangerous Command Approval",
+                body: "Beyond login security, Milo guards what autonomous agents can execute inside each repository. Configure `read`, `write`, `shell`, and `push` rules (`allow`, `ask`, or `deny`) per project (`PUT /api/policies/:projectKey`) and enforce interactive human approval for destructive commands (`rm -rf`, `git push --force`, `git reset --hard`, `curl | sh`, `sudo`).",
+                codeTitle: "REST | Lock down shell & push policies on a production repo",
+                codeLang: "bash",
+                code: `curl -sS -X PUT "https://milo.example.com/api/policies/prj_prod_infra" \\
+  -H "Authorization: Bearer milo_tok_demo_secret" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "readPolicy": "allow",
+    "writePolicy": "allow",
+    "shellPolicy": "ask",
+    "pushPolicy": "ask",
+    "requireDangerousShellApproval": true
+  }' | jq`,
+                outputTitle: "HTTP 200 OK",
+                outputLang: "json",
+                output: `{
+  "policy": {
+    "projectKey": "prj_prod_infra",
+    "readPolicy": "allow",
+    "writePolicy": "allow",
+    "shellPolicy": "ask",
+    "pushPolicy": "ask",
+    "requireDangerousShellApproval": true,
+    "updatedAt": "2026-12-19T07:05:12.441Z"
+  }
+}`
+            }
+        ]
+    },
+    {
+        slug: "vault",
+        group: "Security",
+        icon: "ri-lock-password-line",
+        readTime: "7 min read",
+        title: "Certificate-Bound Key Vault",
+        subtitle: "Zero-plaintext-on-disk RAM-only Vault v2 with AES-256-GCM, HKDF-SHA256 / WebAuthn PRF wrapping, Linux tmpfs enforcement, and Buffer.fill(0) zeroization.",
+        description: "Understand how Milo keeps provider API keys and Codex OAuth sessions encrypted at rest, unlocks the Data Encryption Key strictly in process RAM, transfers it cleanly across Blue-Green reloads, and zeroes buffers on lock.",
+        keywords: ["vault", "aes-256-gcm", "hkdf", "prf", "tmpfs", "zeroization", "dek", "kek", "handoff", "codex"],
+        related: ["passkey-auth", "two-factor-security", "architecture", "operations"],
+        sections: [
+            {
+                id: "why-ram-only-vault",
+                heading: "Mental Model: Why a RAM-Only Key Vault?",
+                callout: {
+                    tone: "info",
+                    title: "A stolen VM disk snapshot yields zero plaintext API keys",
+                    body: "Even if someone copies `/var/lib/agy-daemon/vault.json` off a disk backup, every provider key and Codex session is AES-256-GCM ciphertext whose DEK can only be unwrapped by unlock material held exclusively on your enrolled devices."
+                },
+                body: "Traditional `.env` files on a 24/7 server leave Anthropic, OpenAI, Gemini, and OpenRouter keys sitting in plaintext forever. Milo separates **encrypted storage** (`vault.json`, mode `0600` on the VM) from **unlock material** (WebAuthn PRF output, recovery passphrase, or per-device unlock key held off-server). The daemon decrypts the DEK only into process memory, scrubs temporary buffers immediately in `finally` blocks, and can automatically re-lock when the task queue drains."
+            },
+            {
+                id: "hkdf-and-aads",
+                heading: "Vault v2 Cryptography, KDFs & Domain-Separated AADs",
+                body: "Vault v2 preserves 100% backward compatibility with v1 mTLS entries (`wrappedDeks`) while adding `wrappedDeksV2` for Passkey PRF, Scoped Device Tokens, and Passphrase recovery. Every ciphertext uses AES-256-GCM (12-byte random IV, 16-byte auth tag) with strict Additional Authenticated Data (AAD) so wrapped keys cannot be transplanted across clients or credential slots.",
+                table: {
+                    headers: ["Primitive / Slot", "Parameters", "Purpose"],
+                    rows: [
+                        ["mTLS KEK Wrap", "HKDF-SHA256, info=agy-vault:dek-wrap:v1", "Derives a 32-byte KEK from the client unlock key salted with the 32-byte SHA-256 certificate fingerprint."],
+                        ["Passkey PRF KEK Wrap", "HKDF-SHA256, info=milo-vault:dek-wrap:v2", "Derives a 32-byte KEK from hardware WebAuthn PRF output; never stored in cookies or localStorage."],
+                        ["Passphrase Recovery", "scrypt (N=131072, r=8, p=1, keylen=32)", "Fallback unlock when an authenticator does not expose the WebAuthn PRF extension."],
+                        ["Provider API Keys", "AES-256-GCM, AAD=milo:provider-keys:v1", "Encrypts optional Anthropic, OpenAI, Gemini, OpenRouter, and DeepSeek API keys inside vault.json."],
+                        ["Codex Server Session", "HKDF info & AAD=milo:codex-session:v1", "Derives an isolated 32-byte sub-key for server-side Codex OAuth tokens separated from API keys."]
+                    ]
+                }
+            },
+            {
+                id: "tmpfs-and-zeroization",
+                heading: "Linux tmpfs Enforcement, Zeroization & Blue-Green Handoff",
+                body: "When running a Codex CLI task, `requireTmpfs()` calls `statfs` and verifies Linux filesystem magic `0x01021994` before writing `auth.json` (`O_CREAT | O_EXCL`, mode `0600`) into an ephemeral per-job `CODEX_HOME`. Token refreshes are caught by `watchSession()` and atomically re-encrypted into `vault.json`. During Blue-Green swaps, `/internal/handoff/export` seals the unlocked DEK with a one-time ephemeral AES-256-GCM transfer key so the standby slot inherits an unlocked RAM vault with zero disk writes.",
+                codeTitle: "daemon/src/crypto/vault.up | deterministic buffer zeroization",
+                codeLang: "up",
+                code: `// Every temporary key buffer is zeroed inside finally blocks
+try {
+    dek = aesGcmDecrypt(kek, wrappedEntry, principalId)
+    return decryptProviderSecrets(dek, vaultFile)
+} finally {
+    unlockKeyRaw.fill(0)
+    kek.fill(0)
+    if (dek) dek.fill(0)
+}
+// On RuntimeKeyVault.lock() or graceful shutdown:
+// activeKeyBuf.fill(0); codexBuf.fill(0); sessionKeyBuf.fill(0)`,
+                outputTitle: "Runtime vault inspection | GET /api/status (vault section)",
+                outputLang: "json",
+                output: `{
+  "vault": {
+    "version": 2,
+    "unlocked": true,
+    "unlockedBy": "passkey:iphone-16-pro",
+    "hasPassphrase": true,
+    "codexServerLogin": true,
+    "supportsVaultHandoff": true,
+    "authorizedClients": 3
+  }
+}`
+            },
+            {
+                id: "vault-troubleshooting",
+                heading: "Vault Upgrade & Troubleshooting Rules",
+                bullets: [
+                    "**Never overwrite `/var/lib/agy-daemon/vault.json` on deploy**: Server-side Codex token refreshes and newly enrolled Passkey PRF entries live only in the live VM copy.",
+                    "**Vault locked after power loss**: Expected by design—the DEK existed only in RAM. Unlock with one Face ID / Touch ID Passkey login, the recovery passphrase, or an MCP call with `X-Client-Unlock-Key`.",
+                    "**`tmpfs` error on non-Linux dev hosts**: Set `MILO_ALLOW_NON_TMPFS_DEV=1` strictly on local macOS/Windows test runs; production Linux systemd units mount `/run/user/...` on `tmpfs` automatically."
+                ]
+            }
+        ]
+    }
+]
