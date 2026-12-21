@@ -14,7 +14,7 @@ export const MCP_TOOLS = [
         model: {
           type: 'string',
           description:
-            'Agent model identifier across any configured provider: Gemini (e.g. gemini-4-neon), Codex (codex or codex:<model>), Claude Code (claude or claude:<model>), OpenCode (opencode or opencode:<provider/model>), or Aider (aider:<model>)'
+            'Agent model identifier across any configured provider: AGY (agy or agy:<model>), Gemini (e.g. gemini-4-neon), Codex (codex or codex:<model>), Claude Code (claude or claude:<model>), OpenCode (opencode or opencode:<provider/model>), or Aider (aider:<model>)'
         },
         liveSearch: { type: 'boolean', description: 'Allow live web search for current public information' },
         effort: { type: 'string', description: 'Reasoning level supported by the model, or auto' },
@@ -218,7 +218,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'agent_list_providers',
-    description: 'List all AI agent providers supported by Milo (Gemini, Codex, Claude Code, OpenCode, Aider) along with live installation and readiness status.',
+    description: 'List all AI agent providers supported by Milo (AGY, Gemini, Codex, Claude Code, OpenCode, Aider) along with live installation and readiness status.',
     inputSchema: {
       type: 'object',
       properties: {}

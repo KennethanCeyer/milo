@@ -3,7 +3,7 @@ import type { CodexCredential } from '../crypto/vault.js';
 import type { DaemonDatabase, TaskCheckpoint } from '../db/database.js';
 import { loadAttachments, type Attachment } from '../files/attachments.js';
 import { runCodex } from './codex.js';
-import { runAider, runClaudeCode, runOpenCode } from './cli-agents.js';
+import { runAgy, runAider, runClaudeCode, runOpenCode } from './cli-agents.js';
 import { detectModelProvider } from './providers.js';
 import type { BackgroundJobManager } from './jobs.js';
 import type { ActiveSessionSummary, CrossSessionInjectResult, CrossSessionMode } from './inter-session.js';
@@ -183,6 +183,7 @@ export class AgentRunner {
       if (!params.codexAuth) throw new Error('Codex is not connected');
       return runCodex(this.workspace, params.codexAuth, params);
     }
+    if (provider === 'agy') return runAgy(this.workspace, params);
     if (provider === 'claude') return runClaudeCode(this.workspace, params);
     if (provider === 'opencode') return runOpenCode(this.workspace, params);
     if (provider === 'aider') return runAider(this.workspace, params);

@@ -636,6 +636,20 @@ export class RuntimeKeyVault {
     });
   }
 
+  clearPrimaryApiKey(fingerprint: string, unlockKey: string): void {
+    const wasUnlocked = this.isUnlocked();
+    this.withDek(fingerprint, unlockKey, (dek) => {
+      aesGcmDecrypt(dek, this.vault.encryptedApiKey, API_KEY_AAD).fill(0);
+      const emptyBuf = Buffer.alloc(0);
+      this.vault.encryptedApiKey = aesGcmEncrypt(dek, emptyBuf, API_KEY_AAD);
+      this.persistAtomic();
+      if (wasUnlocked && this.activeKeyBuf) {
+        this.activeKeyBuf.fill(0);
+        this.activeKeyBuf = Buffer.alloc(0);
+      }
+    });
+  }
+
   setProviderKey(fingerprint: string, unlockKey: string, provider: string, apiKey: string): void {
     const cleanProvider = provider.trim().toLowerCase();
     if (!/^[a-z0-9_-]{2,32}$/.test(cleanProvider)) {
@@ -728,7 +742,7 @@ export class RuntimeKeyVault {
       throw new Error('Vault is locked: an authorized client certificate with unlock key is required');
     }
     if (!this.activeKeyBuf || this.activeKeyBuf.length === 0) {
-      throw new Error('No Gemini API key configured in vault. Configure GEMINI_API_KEY or switch to another agent provider (Codex, Claude Code, OpenCode, Aider).');
+      throw new Error('No Gemini API key configured in vault. Configure GEMINI_API_KEY or switch to another agent provider (AGY, Codex, Claude Code, OpenCode, Aider).');
     }
     return this.activeKeyBuf.toString('utf8');
   }

@@ -62,6 +62,9 @@ export func isTransientProviderError(err: unknown): boolean {
     combined.includes('invalid api key') ||
     combined.includes('api key not valid') ||
     combined.includes('codex login expired') ||
+    combined.includes('authentication failed') ||
+    combined.includes('authentication required') ||
+    combined.includes('cli is not installed') ||
     combined.includes('gemini is not connected') ||
     combined.includes('codex is not connected') ||
     combined.includes('install codex cli') ||

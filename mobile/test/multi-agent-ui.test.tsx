@@ -34,6 +34,21 @@ const ALL_PROVIDERS: AgentProviderInfo[] = [
     statusDetail: 'Ready (Vault login)'
   },
   {
+    id: 'agy',
+    name: 'AGY',
+    shortName: 'AGY',
+    description: 'AGY CLI with Google OAuth',
+    icon: 'ri-sparkling-2-fill',
+    kind: 'cli',
+    modelPrefix: 'agy:',
+    defaultModel: 'agy:gemini-4-neon',
+    available: true,
+    configured: true,
+    binaryFound: true,
+    authSource: 'oauth',
+    statusDetail: 'Ready (OAuth CLI)'
+  },
+  {
     id: 'gemini',
     name: 'Gemini',
     shortName: 'Gemini',
@@ -97,21 +112,24 @@ const ALL_PROVIDERS: AgentProviderInfo[] = [
 
 const MULTI_MODELS: ModelOption[] = [
   { id: 'codex:gpt-6.3-astra', label: 'GPT-6.3 Astra', provider: 'codex', efforts: ['low', 'high'], defaultEffort: 'high' },
+  { id: 'agy:gemini-4-neon', label: 'Gemini Neon', provider: 'agy', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
   { id: 'gemini-4-neon', label: 'Gemini 4 Neon', provider: 'gemini', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
   { id: 'claude:claude-sonnet-4-6', label: 'Claude Sonnet 4.6', provider: 'claude', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' },
   { id: 'opencode:anthropic/claude-sonnet-4-5', label: 'Anthropic / Claude Sonnet 4.5', provider: 'opencode', efforts: ['auto', 'high'], defaultEffort: 'auto' }
 ];
 
 describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
-  it('detects, labels, icons, and filters models across all 5 providers without Antigravity hardcoding', () => {
-    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'gemini', 'claude', 'opencode', 'aider']);
+  it('detects, labels, icons, and filters models across all 6 providers without Antigravity hardcoding', () => {
+    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'agy', 'gemini', 'claude', 'opencode', 'aider']);
     expect(detectProvider('gemini-4-neon')).toBe('gemini');
+    expect(detectProvider('agy:gemini-4-neon')).toBe('agy');
     expect(detectProvider('codex:gpt-6.3-astra')).toBe('codex');
     expect(detectProvider('claude:claude-sonnet-4-6')).toBe('claude');
     expect(detectProvider('opencode:anthropic/claude-sonnet-4-5')).toBe('opencode');
     expect(detectProvider('gemini-cli:gemini-2.5-pro')).toBe('gemini');
     expect(detectProvider('aider:claude-sonnet-4-5')).toBe('aider');
 
+    expect(providerLabel('agy')).toBe('AGY');
     expect(providerLabel('gemini')).toBe('Gemini');
     expect(providerLabel('codex')).toBe('Codex');
     expect(providerLabel('claude')).toBe('Claude Code');
@@ -120,6 +138,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     expect(providerLabel('aider')).toBe('Aider');
     expect(providerLabel('custom')).toBe('Custom');
 
+    expect(providerIcon('agy')).toBe('ri-sparkling-2-fill');
     expect(providerIcon('gemini')).toBe('ri-gemini-fill');
     expect(providerIcon('codex')).toBe('ri-openai-fill');
     expect(providerIcon('claude')).toBe('ri-claude-fill');
@@ -127,6 +146,8 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     expect(providerIcon('aider')).toBe('ri-git-branch-line');
 
     expect(modelLabel('codex')).toBe('Codex');
+    expect(modelLabel('agy')).toBe('AGY');
+    expect(modelLabel('agy:gemini-4-neon')).toBe('4 Neon');
     expect(modelLabel('claude')).toBe('Claude Code');
     expect(modelLabel('opencode')).toBe('OpenCode');
     expect(modelLabel('gemini-cli')).toBe('Gemini');
@@ -134,6 +155,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     expect(modelLabel('opencode:anthropic/claude-sonnet-4-5')).toBe('Anthropic / Claude Sonnet 4 5');
     expect(effortLabel('xhigh')).toBe('XHigh');
 
+    expect(meetsModelMinimum('agy:gemini-4-neon')).toBe(true);
     expect(meetsModelMinimum('gemini-4-neon')).toBe(true);
     expect(meetsModelMinimum('gemini-3.8-flash')).toBe(false);
     expect(meetsModelMinimum('codex:gpt-6.3-astra')).toBe(true);
@@ -160,6 +182,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     const select = screen.getByLabelText('Model') as HTMLSelectElement;
     expect(Array.from(select.querySelectorAll('optgroup'), (g) => g.label)).toEqual([
       'Codex',
+      'AGY',
       'Gemini',
       'Claude Code',
       'OpenCode',
@@ -173,7 +196,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
       new Response(JSON.stringify({ providers: ALL_PROVIDERS }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     );
     const provRes = await api.getProviders();
-    expect(provRes.providers).toHaveLength(5);
+    expect(provRes.providers).toHaveLength(6);
     fetchSpy.mockRestore();
 
     const status: DaemonStatusResponse = {
@@ -218,6 +241,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
 
     expect(settingsRender.container.textContent).not.toMatch(/antigravity/i);
     expect(screen.getByTestId('agent-providers-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('provider-row-agy')).toHaveTextContent('AGY');
     expect(screen.getByTestId('provider-row-claude')).toHaveTextContent('Claude Code');
     expect(screen.getByTestId('provider-row-opencode')).toHaveTextContent('OpenCode');
     expect(screen.getByTestId('provider-row-aider')).toHaveTextContent('CLI not installed');
@@ -237,7 +261,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
 
     const { result } = renderHook(() => useModels(api));
     await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(result.current.models).toHaveLength(4);
+    expect(result.current.models).toHaveLength(5);
     expect(result.current.effort).toBe('xhigh');
 
     act(() => {
@@ -271,7 +295,7 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     await act(async () => {
       await result.current.refresh(true);
     });
-    expect(result.current.stale).toEqual(['codex', 'gemini']);
+    expect(result.current.stale).toEqual(['codex', 'agy']);
     getModelsSpy.mockRestore();
 
     const fetchSpy = vi

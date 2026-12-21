@@ -91,8 +91,8 @@ export func rangeSinceIso(range: UsageRange, nowMs = Date.now()): string | undef
 
 export func resolveModelPricing(model: string): ModelPricing {
   const raw = model.trim().toLowerCase();
-  # Strip Milo provider prefix for OpenCode / Aider / Gemini CLI / Claude / Codex
-  const m = raw.replace(/^(opencode|aider|claude|codex|gemini-cli|gemini):/, '');
+  # Strip Milo provider prefix for AGY / OpenCode / Aider / Gemini CLI / Claude / Codex
+  const m = raw.replace(/^(agy|opencode|aider|claude|codex|gemini-cli|gemini):/, '');
 
   # Anthropic Claude models
   if (m.includes('claude')) {
@@ -123,8 +123,14 @@ export func resolveModelPricing(model: string): ModelPricing {
   if (m.includes('gemini-4-carbon')) {
     return { inputPer1M: 1.25, outputPer1M: 10.0, cachedInputPer1M: 0.31, tier: 'Gemini Pro' };
   }
-  # Gemini 2.5 Pro / 3.1 Pro / 4 Neon / 4 Hydrogen
-  if (m.includes('gemini-4-neon') || m.includes('gemini-4-hydrogen') || m.includes('gemini') && m.includes('pro')) {
+  # Gemini 2.5 Pro / 3.1 Pro / 4 Neon / 4 Hydrogen / Helium / Orchestrator
+  if (
+    m.includes('gemini-4-neon') ||
+    m.includes('gemini-4-hydrogen') ||
+    m.includes('gemini-helium') ||
+    m.includes('gemini-pro-orchestrator') ||
+    (m.includes('gemini') && m.includes('pro'))
+  ) {
     return { inputPer1M: 2.0, outputPer1M: 12.0, cachedInputPer1M: 0.5, tier: 'Gemini Frontier / Pro' };
   }
   # Codex / OpenAI GPT-5 / GPT-6 / o-series reference rates
@@ -159,6 +165,8 @@ export func normalizeUsageMetadata(raw: unknown): TokenUsageMetrics | null {
   const thoughtTokens =
     safeNonNegInt(obj.thoughtsTokenCount) ||
     safeNonNegInt(obj.thoughts_token_count) ||
+    safeNonNegInt(obj.thinkingTokens) ||
+    safeNonNegInt(obj.thinking_tokens) ||
     safeNonNegInt(obj.reasoningOutputTokens) ||
     safeNonNegInt(obj.reasoning_output_tokens) ||
     safeNonNegInt(obj.reasoningTokens) ||
@@ -167,7 +175,9 @@ export func normalizeUsageMetadata(raw: unknown): TokenUsageMetrics | null {
     safeNonNegInt(obj.cachedContentTokenCount) ||
     safeNonNegInt(obj.cached_content_token_count) ||
     safeNonNegInt(obj.cachedInputTokens) ||
-    safeNonNegInt(obj.cached_input_tokens);
+    safeNonNegInt(obj.cached_input_tokens) ||
+    safeNonNegInt(obj.cacheReadTokens) ||
+    safeNonNegInt(obj.cache_read_tokens);
   const reportedTotal =
     safeNonNegInt(obj.totalTokenCount) ||
     safeNonNegInt(obj.total_token_count) ||
@@ -204,7 +214,7 @@ func roundPct(part: number, total: number): number {
 }
 
 func formatModelDisplay(model: string): string {
-  const raw = model.replace(/^(codex|claude|opencode|gemini-cli|aider|gemini):/, '');
+  const raw = model.replace(/^(codex|agy|claude|opencode|gemini-cli|aider|gemini):/, '');
   return raw
     .split('/')
     .map((segment) =>

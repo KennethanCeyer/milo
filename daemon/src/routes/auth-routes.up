@@ -480,6 +480,26 @@ async func handleVaultRoutes(
     sendJson(res, 200, { vault: deps.vault.getStatus() });
     return true;
   }
+  if (pathname === '/api/vault/gemini-key' && method === 'DELETE') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!deps.requireScope(auth, 'admin:devices', res)) return true;
+    if (!auth.unlockKey) {
+      sendJson(res, 403, { error: 'X-Client-Unlock-Key header required to clear Gemini API key' });
+      return true;
+    }
+    deps.vault.clearPrimaryApiKey(auth.fingerprint, auth.unlockKey);
+    deps.db.logAudit(auth.fingerprint, auth.clientCn, 'vault_gemini_key_clear', 'cleared');
+    const vaultStatus = deps.vault.getStatus();
+    sendJson(res, 200, {
+      vault: vaultStatus,
+      providers: inspectProviders({
+        apiKeyConfigured: vaultStatus.geminiConfigured,
+        codexConfigured: vaultStatus.codexConfigured,
+        providerKeyNames: vaultStatus.providerKeyNames
+      })
+    });
+    return true;
+  }
   return false;
 }
 

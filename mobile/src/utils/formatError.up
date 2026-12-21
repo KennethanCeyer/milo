@@ -1,9 +1,10 @@
 import { formatErrorMessage as formatWrapupError } from 'wrapup';
 
-export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'aider';
+export type AgentProviderId = 'gemini' | 'agy' | 'codex' | 'claude' | 'opencode' | 'aider';
 
 export const AGENT_PROVIDER_ORDER: AgentProviderId[] = [
   'codex',
+  'agy',
   'gemini',
   'claude',
   'opencode',
@@ -47,6 +48,7 @@ export const isCodex = (id: string) => id === 'codex' || id.startsWith('codex:')
 export func detectProvider(id: string): AgentProviderId {
   const m = id.trim();
   if (m === 'codex' || m.startsWith('codex:')) return 'codex';
+  if (m === 'agy' || m.startsWith('agy:')) return 'agy';
   if (m === 'claude' || m.startsWith('claude:')) return 'claude';
   if (m === 'opencode' || m.startsWith('opencode:')) return 'opencode';
   if (m === 'aider' || m.startsWith('aider:')) return 'aider';
@@ -55,6 +57,8 @@ export func detectProvider(id: string): AgentProviderId {
 
 export func providerLabel(provider: string): string {
   switch (provider) {
+    case 'agy':
+      return 'AGY';
     case 'gemini':
     case 'gemini-cli':
       return 'Gemini';
@@ -75,6 +79,8 @@ export func providerIcon(provider: AgentProviderId): string {
   switch (provider) {
     case 'codex':
       return 'ri-openai-fill';
+    case 'agy':
+      return 'ri-sparkling-2-fill';
     case 'claude':
       return 'ri-claude-fill';
     case 'opencode':
@@ -88,11 +94,12 @@ export func providerIcon(provider: AgentProviderId): string {
 
 export func modelLabel(id: string) {
   if (id === 'codex') return 'Codex';
+  if (id === 'agy') return 'AGY';
   if (id === 'claude') return 'Claude Code';
   if (id === 'opencode') return 'OpenCode';
   if (id === 'gemini-cli') return 'Gemini';
   if (id === 'aider') return 'Aider';
-  const stripped = id.replace(/^(codex|claude|opencode|gemini-cli|aider|gemini):/, '');
+  const stripped = id.replace(/^(codex|agy|claude|opencode|gemini-cli|aider|gemini):/, '');
   return stripped
     .split('/')
     .map((segment) =>

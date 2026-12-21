@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { isCodex } from '../agent/models.js';
 import { terminateAllTrackedProcessGroups } from '../agent/process-groups.js';
-import { detectModelProvider, validateModelId } from '../agent/providers.js';
+import { AGENT_PROVIDER_DEFINITIONS, detectBinaryPath, detectModelProvider, validateModelId } from '../agent/providers.js';
 import { EventEmitter } from 'node:events';
 import {
   normalizeCrashRecoveryPolicy,
@@ -972,10 +972,12 @@ export class QueueManager extends EventEmitter {
           ? { codexAuth: this.vault.getCodexAuth() }
           : provider === 'gemini'
             ? { apiKey: this.vault.getDecryptedKey() }
-            : {
-                apiKey: this.vault.getDecryptedKey(),
-                providerKeys: this.vault.getProviderKeys()
-              };
+            : provider === 'agy'
+              ? {}
+              : {
+                  apiKey: this.vault.getOptionalDecryptedKey(),
+                  providerKeys: this.vault.getProviderKeys()
+                };
       const session = task.sessionId ? this.db.getSession(task.sessionId) : null;
       const priorTurns = task.sessionId ? this.db.getSessionPriorTurns(task.sessionId, task.id) : [];
       const checkpoint = this.db.getTaskCheckpoint(task.id);
@@ -1148,6 +1150,11 @@ export class QueueManager extends EventEmitter {
               failoverModel = detectModelProvider(this.defaultModel) === 'gemini'
                 ? this.defaultModel
                 : 'gemini-4-neon';
+              this.db.updateTaskModel(task.id, failoverModel, current.effort ?? 'high');
+            } else if (detectBinaryPath('agy', AGENT_PROVIDER_DEFINITIONS.agy.envBinKeys)) {
+              failoverModel = detectModelProvider(this.defaultModel) === 'agy'
+                ? this.defaultModel
+                : 'agy:gemini-4-neon';
               this.db.updateTaskModel(task.id, failoverModel, current.effort ?? 'high');
             }
           }

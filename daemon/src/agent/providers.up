@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export type AgentProviderId = 'gemini' | 'codex' | 'claude' | 'opencode' | 'aider';
+export type AgentProviderId = 'gemini' | 'agy' | 'codex' | 'claude' | 'opencode' | 'aider';
 
 export type ProviderAuthSource = 'api_key' | 'oauth' | 'cli';
 
@@ -34,6 +34,7 @@ export interface AgentProviderInfo extends AgentProviderDefinition {
 
 export const AGENT_PROVIDER_ORDER: AgentProviderId[] = [
   'codex',
+  'agy',
   'gemini',
   'claude',
   'opencode',
@@ -55,6 +56,22 @@ export const AGENT_PROVIDER_DEFINITIONS: Record<AgentProviderId, AgentProviderDe
     supportsAttachments: true,
     supportsSteering: true,
     installHint: 'Provision a Gemini API key in vault.json.'
+  },
+  agy: {
+    id: 'agy',
+    name: 'AGY',
+    shortName: 'AGY',
+    description: 'AGY CLI with Google OAuth sign-in, stream-json tool traces, and session resume.',
+    icon: 'ri-sparkling-2-fill',
+    kind: 'cli',
+    modelPrefix: 'agy:',
+    defaultModel: 'agy:gemini-4-neon',
+    binaryName: 'agy',
+    envBinKeys: ['MILO_AGY_BIN', 'AGY_BIN'],
+    supportsLiveSearch: true,
+    supportsAttachments: true,
+    supportsSteering: true,
+    installHint: 'Install AGY CLI (`agy`) and sign in with Google OAuth (`agy login` or `agy login --no-browser`).'
   },
   codex: {
     id: 'codex',
@@ -137,6 +154,7 @@ export func getEnvFirst(keys: string[], fallback?: string): string | undefined {
 export func detectModelProvider(model: string): AgentProviderId {
   const m = model.trim();
   if (m === 'codex' || m.startsWith('codex:')) return 'codex';
+  if (m === 'agy' || m.startsWith('agy:')) return 'agy';
   if (m === 'claude' || m.startsWith('claude:')) return 'claude';
   if (m === 'opencode' || m.startsWith('opencode:')) return 'opencode';
   if (m === 'aider' || m.startsWith('aider:')) return 'aider';
@@ -146,10 +164,10 @@ export func detectModelProvider(model: string): AgentProviderId {
 
 export func stripProviderPrefix(model: string): string {
   const m = model.trim();
-  if (m === 'codex' || m === 'claude' || m === 'opencode' || m === 'gemini-cli' || m === 'aider' || m === 'gemini') {
+  if (m === 'codex' || m === 'agy' || m === 'claude' || m === 'opencode' || m === 'gemini-cli' || m === 'aider' || m === 'gemini') {
     return '';
   }
-  for (const prefix of ['codex:', 'claude:', 'opencode:', 'gemini-cli:', 'aider:', 'gemini:']) {
+  for (const prefix of ['codex:', 'agy:', 'claude:', 'opencode:', 'gemini-cli:', 'aider:', 'gemini:']) {
     if (m.startsWith(prefix)) return m.slice(prefix.length);
   }
   return m;
@@ -202,14 +220,17 @@ export func detectBinaryPath(binaryName: string, envOverrides: string[] = []): s
 }
 
 func findInPath(binaryName: string): string | null {
+  const rawPath = process.env.PATH ?? '';
+  if (!rawPath.trim()) return null;
   const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
-  const homeDir = dataDir ?? os.homedir();
+  const osHome = os.homedir();
+  const homeDir = dataDir ?? osHome;
   const extraDirs = [
     path.join(homeDir, '.local', 'bin'),
     path.join(homeDir, '.opencode', 'bin'),
-    path.join(homeDir, '.npm-global', 'bin')
+    path.join(homeDir, '.npm-global', 'bin'),
+    path.join(osHome, '.local', 'bin')
   ];
-  const rawPath = process.env.PATH ?? '';
   const dirs = [...extraDirs, ...rawPath.split(path.delimiter).filter(Boolean)];
   const seen = new Set<string>();
   for (const dir of dirs) {
@@ -250,6 +271,18 @@ export func inspectProviders(vaultStatus: ProviderVaultStatus = {}): AgentProvid
 
     const binaryPath = def.binaryName ? detectBinaryPath(def.binaryName, def.envBinKeys) : null;
     const binaryFound = Boolean(binaryPath);
+
+    if (id === 'agy') {
+      return {
+        ...def,
+        available: binaryFound,
+        configured: binaryFound,
+        binaryPath,
+        binaryFound,
+        authSource: 'oauth',
+        statusDetail: binaryFound ? 'Ready (OAuth CLI)' : 'CLI not installed'
+      };
+    }
 
     if (id === 'codex') {
       const configured = Boolean(vaultStatus.codexConfigured);

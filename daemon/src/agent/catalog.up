@@ -1,6 +1,6 @@
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { QueueManager } from '../queue/manager.js';
-import { listAiderModels, listClaudeModels, listOpenCodeModels } from './cli-agents.js';
+import { listAiderModels, listAgyModels, listClaudeModels, listOpenCodeModels } from './cli-agents.js';
 import { listCodexModels } from './codex.js';
 import { listGeminiModels, type ModelOption } from './models.js';
 import {
@@ -22,6 +22,7 @@ export type Catalog = {
 export class ModelCatalog {
   private cache: Record<AgentProviderId, ModelOption[]> = {
     gemini: [],
+    agy: [],
     codex: [],
     claude: [],
     opencode: [],
@@ -86,6 +87,12 @@ export class ModelCatalog {
         loads.push(refresh('codex', () => listCodexModels(codexAuth)));
       } else {
         this.cache.codex = [];
+      }
+
+      if (providerMap.get('agy')?.available) {
+        loads.push(refresh('agy', () => listAgyModels()));
+      } else {
+        this.cache.agy = [];
       }
 
       if (providerMap.get('claude')?.available) {

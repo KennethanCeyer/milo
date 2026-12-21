@@ -69,6 +69,31 @@ export func buildOpenCodeMcpConfigJson(internalMcp: { url: string; token: string
   });
 }
 
+export const DEFAULT_AGY_MODELS: ModelOption[] = [
+  {
+    id: 'agy:gemini-4-neon',
+    label: 'Gemini Neon',
+    provider: 'agy',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    isDefault: true
+  },
+  {
+    id: 'agy:gemini-4-carbon',
+    label: 'Gemini Carbon',
+    provider: 'agy',
+    efforts: ['low', 'medium', 'high'],
+    defaultEffort: 'high'
+  },
+  {
+    id: 'agy:gemini-4-hydrogen',
+    label: 'Gemini Hydrogen',
+    provider: 'agy',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high'
+  }
+];
+
 export const DEFAULT_CLAUDE_MODELS: ModelOption[] = [
   {
     id: 'claude:claude-opus-4-6',
@@ -189,6 +214,128 @@ export func parseOpenCodeModelsOutput(stdout: string): ModelOption[] {
     });
   }
   return options;
+}
+
+const AGY_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+export func parseAgyModelsOutput(stdout: string): ModelOption[] {
+  const order: string[] = [];
+  const grouped = new Map<string, { label: string; efforts: Set<string>; hasExplicitEffort: boolean }>();
+
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const tabIdx = trimmed.indexOf('\t');
+    const slug = (tabIdx >= 0 ? trimmed.slice(0, tabIdx) : trimmed).trim();
+    const rawLabel = tabIdx >= 0 ? trimmed.slice(tabIdx + 1).trim() : '';
+    if (!slug || slug.includes(' ') || !isSafeModelSlug(slug)) continue;
+
+    const suffixMatch = /^(.+)-(low|medium|high|xhigh|max)$/i.exec(slug);
+    const baseSlug = suffixMatch && isSafeModelSlug(suffixMatch[1]) ? suffixMatch[1] : slug;
+    const effort = suffixMatch && isSafeModelSlug(suffixMatch[1]) ? suffixMatch[2].toLowerCase() : null;
+    const cleanLabel = rawLabel
+      ? (effort ? rawLabel.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim() : rawLabel)
+      : formatOpenCodeModelLabel(baseSlug);
+
+    let entry = grouped.get(baseSlug);
+    if (!entry) {
+      entry = { label: cleanLabel || baseSlug, efforts: new Set<string>(), hasExplicitEffort: false };
+      grouped.set(baseSlug, entry);
+      order.push(baseSlug);
+    } else if (cleanLabel && entry.label === baseSlug) {
+      entry.label = cleanLabel;
+    }
+    if (effort) {
+      entry.efforts.add(effort);
+      entry.hasExplicitEffort = true;
+    }
+  }
+
+  const options: ModelOption[] = order.map((baseSlug) => {
+    const entry = grouped.get(baseSlug)!;
+    const efforts = entry.hasExplicitEffort
+      ? AGY_EFFORT_ORDER.filter((e) => entry.efforts.has(e))
+      : ['auto'];
+    const defaultEffort = efforts.includes('high')
+      ? 'high'
+      : efforts.includes('medium')
+        ? 'medium'
+        : efforts[0];
+    return {
+      id: `agy:${baseSlug}`,
+      label: entry.label,
+      provider: 'agy',
+      efforts,
+      defaultEffort
+    };
+  });
+
+  if (options.length > 0) {
+    const preferred = options.find((m) => m.id === 'agy:gemini-4-neon') ?? options[0];
+    preferred.isDefault = true;
+  }
+  return options;
+}
+
+func resolveAgyHomeDir(): string {
+  const explicit = getEnvFirst(['MILO_AGY_HOME']);
+  if (explicit) return explicit;
+  const dataDir = getEnvFirst(['MILO_DATA_DIR', 'AGY_DATA_DIR']);
+  if (dataDir && fs.existsSync(path.join(dataDir, '.gemini', 'antigravity-cli'))) {
+    return dataDir;
+  }
+  const procHome = process.env.HOME?.trim();
+  if (procHome && fs.existsSync(path.join(procHome, '.gemini', 'antigravity-cli'))) {
+    return procHome;
+  }
+  return dataDir ?? procHome ?? '/tmp';
+}
+
+export func buildAgyEnv(internalMcp?: { url: string; token: string }): Record<string, string> {
+  const homeDir = resolveAgyHomeDir();
+  const osHome = os.homedir();
+  const basePath = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  const extraBins = [
+    path.join(homeDir, '.local', 'bin'),
+    path.join(osHome, '.local', 'bin')
+  ].filter((d, idx, arr) => arr.indexOf(d) === idx && fs.existsSync(d) && !basePath.includes(d));
+  const effectivePath = extraBins.length ? `${extraBins.join(path.delimiter)}${path.delimiter}${basePath}` : basePath;
+
+  # Intentionally omit GEMINI_API_KEY so AGY CLI always uses its OAuth sign-in credentials.
+  const env: Record<string, string> = {
+    PATH: effectivePath,
+    HOME: homeDir,
+    LANG: 'C.UTF-8',
+    NO_COLOR: '1',
+    CI: '1'
+  };
+  if (process.env.GH_CONFIG_DIR) env.GH_CONFIG_DIR = process.env.GH_CONFIG_DIR;
+  if (process.env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
+  if (process.env.XDG_DATA_HOME) env.XDG_DATA_HOME = process.env.XDG_DATA_HOME;
+  if (process.env.XDG_RUNTIME_DIR) env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR;
+  if (process.env.DBUS_SESSION_BUS_ADDRESS) env.DBUS_SESSION_BUS_ADDRESS = process.env.DBUS_SESSION_BUS_ADDRESS;
+  if (internalMcp?.url) {
+    env.MILO_INTERNAL_MCP_URL = internalMcp.url;
+    env.MILO_INTERNAL_MCP_TOKEN = internalMcp.token;
+  }
+  return env;
+}
+
+export async func listAgyModels(): Promise<ModelOption[]> {
+  const bin = detectBinaryPath('agy', AGENT_PROVIDER_DEFINITIONS.agy.envBinKeys);
+  if (!bin) return [];
+  try {
+    const { stdout } = await execFileAsync(bin, ['models'], {
+      timeout: 15000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: buildAgyEnv()
+    });
+    const parsed = parseAgyModelsOutput(stdout);
+    if (parsed.length > 0) return parsed;
+  } catch {
+    # Fall back to curated defaults if `agy models` is unavailable or times out.
+  }
+  return DEFAULT_AGY_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
 }
 
 export async func listClaudeModels(): Promise<ModelOption[]> {
@@ -407,6 +554,178 @@ func extractClaudeUsage(raw: unknown): TokenUsageMetrics | null {
       (typeof obj.cache_creation_input_tokens === 'number' ? obj.cache_creation_input_tokens : 0.0)
   });
   return direct;
+}
+
+export async func runAgy(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {
+  const bin = detectBinaryPath('agy', AGENT_PROVIDER_DEFINITIONS.agy.envBinKeys);
+  if (!bin) {
+    throw new Error('AGY CLI is not installed on the Milo daemon. Install agy and run `agy login` (or `agy login --no-browser`).');
+  }
+
+  const initialSteerings = task.callbacks.consumePendingSteerings();
+  if (initialSteerings.length > 0) task.callbacks.onSteeringApplied(initialSteerings);
+  const { cwd, prompt: firstPrompt } = buildContextualPrompt(workspace, task, initialSteerings);
+  const env = buildAgyEnv(task.internalMcp);
+  const rawModel = stripProviderPrefix(task.model);
+  const mode = (getEnvFirst(['MILO_AGY_MODE'], 'auto') ?? 'auto').toLowerCase();
+  const guidance = buildNeutralSystemGuidance(workspace, cwd, task.liveSearch, false, task.federationContext);
+
+  let conversationId = '';
+  let currentPrompt = `${guidance}\n\n${firstPrompt}`;
+  let totalOutput = '';
+
+  while (true) {
+    const args = ['--output-format', 'stream-json'];
+    if (mode === 'plan' || mode === 'accept-edits') {
+      args.push('--mode', mode);
+    } else {
+      args.push('--dangerously-skip-permissions');
+    }
+    if (task.timeoutMs && task.timeoutMs > 0.0) {
+      args.push('--print-timeout', `${Math.max(1.0, Math.ceil(task.timeoutMs / 1000.0))}s`);
+    }
+    if (rawModel) {
+      args.push('--model', rawModel);
+    }
+    const effortNorm = task.effort?.trim().toLowerCase() ?? '';
+    if (
+      effortNorm &&
+      effortNorm !== 'auto' &&
+      AGY_EFFORT_ORDER.includes(effortNorm) &&
+      !/-(low|medium|high|xhigh|max)$/i.test(rawModel)
+    ) {
+      args.push('--effort', effortNorm);
+    }
+    if (conversationId) {
+      args.push('--conversation', conversationId);
+    }
+    args.push('-p', currentPrompt);
+
+    let turnStreamedText = '';
+    let turnResultText = '';
+    let turnUsage: TokenUsageMetrics | null = null;
+    let streamError = '';
+    const seenToolSteps = new Set<number>();
+
+    const { exitCode, stderr } = await runCliSubprocess({
+      provider: 'agy',
+      bin,
+      args,
+      cwd,
+      env,
+      signal: task.signal,
+      timeoutMs: task.timeoutMs,
+      onLine: (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let ev: Record<string, unknown>;
+        try {
+          ev = JSON.parse(trimmed) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
+          conversationId = ev.conversation_id;
+        }
+        const eventType = String(ev.event ?? '');
+
+        if (eventType === 'step_update' && ev.step_update && typeof ev.step_update === 'object') {
+          const su = ev.step_update as Record<string, unknown>;
+          if (typeof su.conversation_id === 'string' && su.conversation_id) {
+            conversationId = su.conversation_id;
+          }
+          const stepType = String(su.step_type ?? '');
+          const state = String(su.state ?? '');
+          const stepIdx = typeof su.step_index === 'number' ? su.step_index : -1.0;
+
+          if (typeof su.thought_delta === 'string' && su.thought_delta.length > 0) {
+            task.callbacks.onThoughtDelta(su.thought_delta);
+          } else if (typeof su.thinking_delta === 'string' && su.thinking_delta.length > 0) {
+            task.callbacks.onThoughtDelta(su.thinking_delta);
+          } else if (stepType === 'thought' && typeof su.text_delta === 'string' && su.text_delta.length > 0) {
+            task.callbacks.onThoughtDelta(su.text_delta);
+          }
+
+          if (stepType === 'tool') {
+            const toolInfo = (su.tool_info && typeof su.tool_info === 'object' ? su.tool_info : {}) as Record<string, unknown>;
+            const toolName = String(su.tool_name ?? toolInfo.name ?? 'tool');
+            const toolParams = (toolInfo.parameters && typeof toolInfo.parameters === 'object' ? toolInfo.parameters : {}) as Record<string, unknown>;
+            if (stepIdx < 0.0 || !seenToolSteps.has(stepIdx)) {
+              if (stepIdx >= 0.0) seenToolSteps.add(stepIdx);
+              task.callbacks.onToolCall(toolName, toolParams);
+            }
+            if (state === 'DONE') {
+              const hasErr = Boolean(toolInfo.error);
+              const resObj: Record<string, unknown> = { ok: !hasErr };
+              if (toolInfo.output !== undefined) {
+                resObj.output = String(toolInfo.output).slice(0, 2000);
+              }
+              if (hasErr) {
+                resObj.error = toolInfo.error;
+              }
+              task.callbacks.onToolResult(toolName, resObj);
+            }
+          } else if (stepType === 'agent_response' && typeof su.text_delta === 'string' && su.text_delta.length > 0) {
+            const chunk = totalOutput && !turnStreamedText ? `\n\n${su.text_delta}` : su.text_delta;
+            turnStreamedText += su.text_delta;
+            totalOutput += chunk;
+            task.callbacks.onContentDelta(chunk);
+          }
+
+          const stepUsage = normalizeUsageMetadata(su.usage);
+          if (stepUsage && !turnUsage) {
+            turnUsage = stepUsage;
+          }
+          return;
+        }
+
+        if (eventType === 'result' && ev.result && typeof ev.result === 'object') {
+          const res = ev.result as Record<string, unknown>;
+          if (typeof res.conversation_id === 'string' && res.conversation_id) {
+            conversationId = res.conversation_id;
+          }
+          const status = typeof res.status === 'string' ? res.status : '';
+          if (status && status !== 'SUCCESS') {
+            streamError = typeof res.error === 'string' && res.error ? res.error : `AGY run ended with status ${status}`;
+          }
+          if (typeof res.response === 'string') {
+            turnResultText = res.response;
+          }
+          const resUsage = normalizeUsageMetadata(res.usage);
+          if (resUsage) {
+            turnUsage = resUsage;
+          }
+        }
+      }
+    });
+
+    if (turnUsage) {
+      task.callbacks.onUsage?.(turnUsage, { provider: 'agy', authSource: 'oauth', model: task.model });
+    }
+    if (!turnStreamedText && turnResultText) {
+      const chunk = totalOutput ? `\n\n${turnResultText}` : turnResultText;
+      totalOutput += chunk;
+      task.callbacks.onContentDelta(chunk);
+    }
+    if (streamError || exitCode !== 0) {
+      throw sanitizeCliFailure('agy', streamError || stderr, exitCode);
+    }
+
+    const lateSteerings = task.callbacks.consumePendingSteerings();
+    if (lateSteerings.length > 0) {
+      task.callbacks.onSteeringApplied(lateSteerings);
+      currentPrompt = lateSteerings.join('\n');
+      continue;
+    }
+
+    if (!totalOutput.trim()) {
+      throw new Error('AGY returned no response. Try again.');
+    }
+    for (const ref of extractFileReferences(totalOutput)) {
+      task.callbacks.onFileRef(ref);
+    }
+    return;
+  }
 }
 
 export async func runClaudeCode(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {

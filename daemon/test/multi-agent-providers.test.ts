@@ -15,12 +15,16 @@ import {
   validateModelId
 } from '../src/agent/providers.js';
 import {
+  buildAgyEnv,
   formatOpenCodeModelLabel,
   listAiderModels,
+  listAgyModels,
   listClaudeModels,
   listOpenCodeModels,
+  parseAgyModelsOutput,
   parseAiderTokenLine,
   parseOpenCodeModelsOutput,
+  runAgy,
   runAider,
   runClaudeCode,
   runOpenCode
@@ -58,10 +62,12 @@ afterEach(() => {
 });
 
 describe('Agent provider registry and neutral helpers', () => {
-  it('detects, strips, validates, and labels models across all 5 providers', () => {
-    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'gemini', 'claude', 'opencode', 'aider']);
+  it('detects, strips, validates, and labels models across all 6 providers', () => {
+    expect(AGENT_PROVIDER_ORDER).toEqual(['codex', 'agy', 'gemini', 'claude', 'opencode', 'aider']);
     expect(detectModelProvider('gemini-4-neon')).toBe('gemini');
     expect(detectModelProvider('gemini:gemini-4-neon')).toBe('gemini');
+    expect(detectModelProvider('agy')).toBe('agy');
+    expect(detectModelProvider('agy:gemini-4-neon')).toBe('agy');
     expect(detectModelProvider('codex')).toBe('codex');
     expect(detectModelProvider('codex:gpt-6.3-astra')).toBe('codex');
     expect(detectModelProvider('claude')).toBe('claude');
@@ -73,6 +79,8 @@ describe('Agent provider registry and neutral helpers', () => {
     expect(detectModelProvider('aider')).toBe('aider');
     expect(detectModelProvider('aider:claude-sonnet-4-5')).toBe('aider');
 
+    expect(stripProviderPrefix('agy')).toBe('');
+    expect(stripProviderPrefix('agy:gemini-4-neon')).toBe('gemini-4-neon');
     expect(stripProviderPrefix('claude')).toBe('');
     expect(stripProviderPrefix('opencode:anthropic/claude-sonnet-4-5')).toBe('anthropic/claude-sonnet-4-5');
     expect(stripProviderPrefix('gemini-4-neon')).toBe('gemini-4-neon');
@@ -84,10 +92,14 @@ describe('Agent provider registry and neutral helpers', () => {
     expect(isSafeModelSlug('bad model; rm -rf')).toBe(false);
 
     expect(() => validateModelId('')).toThrow(/empty/i);
+    expect(() => validateModelId('agy')).not.toThrow();
+    expect(() => validateModelId('agy:gemini-4-neon')).not.toThrow();
+    expect(() => validateModelId('agy:../escape')).toThrow(/Invalid AGY model/);
     expect(() => validateModelId('claude')).not.toThrow();
     expect(() => validateModelId('opencode:anthropic/claude-sonnet-4-5')).not.toThrow();
     expect(() => validateModelId('claude:../escape')).toThrow(/Invalid Claude Code model/);
     expect(() => validateModelId('opencode:bad;cmd')).toThrow(/Invalid OpenCode model/);
+    expect(providerDisplayName('agy')).toBe('AGY');
     expect(providerDisplayName('claude')).toBe('Claude Code');
     expect(providerDisplayName('opencode')).toBe('OpenCode');
     expect(providerDisplayName('gemini')).toBe('Gemini');
@@ -97,6 +109,7 @@ describe('Agent provider registry and neutral helpers', () => {
     const dir = mkTempDir();
     const binDir = path.join(dir, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
+    const fakeAgy = mkExecScript(binDir, 'agy', 'process.exit(0);');
     const fakeClaude = mkExecScript(binDir, 'claude', 'process.exit(0);');
     const fakeOpenCode = mkExecScript(binDir, 'opencode', 'process.exit(0);');
     const fakeGeminiCli = mkExecScript(binDir, 'gemini', 'process.exit(0);');
@@ -122,6 +135,7 @@ describe('Agent provider registry and neutral helpers', () => {
     vi.stubEnv('MILO_CLAUDE_BIN', 'definitely-missing-bin-xyz');
     expect(detectBinaryPath('claude', ['MILO_CLAUDE_BIN'])).toBeNull();
 
+    vi.stubEnv('MILO_AGY_BIN', fakeAgy);
     vi.stubEnv('MILO_CLAUDE_BIN', fakeClaude);
     vi.stubEnv('MILO_OPENCODE_BIN', fakeOpenCode);
     vi.stubEnv('MILO_GEMINI_CLI_BIN', fakeGeminiCli);
@@ -134,6 +148,7 @@ describe('Agent provider registry and neutral helpers', () => {
       codexConfigured: true,
       providerKeyNames: ['anthropic']
     });
+    expect(readyList.find((p) => p.id === 'agy')).toMatchObject({ available: true, authSource: 'oauth', statusDetail: 'Ready (OAuth CLI)' });
     expect(readyList.find((p) => p.id === 'gemini')?.available).toBe(true);
     expect(readyList.find((p) => p.id === 'codex')?.statusDetail).toContain('install Codex CLI');
     expect(readyList.find((p) => p.id === 'claude')).toMatchObject({ available: true, authSource: 'api_key' });
@@ -143,11 +158,13 @@ describe('Agent provider registry and neutral helpers', () => {
     vi.stubEnv('ANTHROPIC_API_KEY', '');
     vi.stubEnv('OPENAI_API_KEY', '');
     vi.stubEnv('OPENROUTER_API_KEY', '');
+    vi.stubEnv('MILO_AGY_BIN', path.join(dir, 'missing-agy'));
     vi.stubEnv('MILO_CLAUDE_BIN', path.join(dir, 'missing-claude'));
     vi.stubEnv('MILO_OPENCODE_BIN', path.join(dir, 'missing-opencode'));
     vi.stubEnv('MILO_GEMINI_CLI_BIN', path.join(dir, 'missing-gemini'));
     vi.stubEnv('MILO_AIDER_BIN', path.join(dir, 'missing-aider'));
     const minimal = inspectProviders({ apiKeyConfigured: false, codexConfigured: false });
+    expect(minimal.find((p) => p.id === 'agy')).toMatchObject({ available: false, authSource: 'oauth', statusDetail: 'CLI not installed' });
     expect(minimal.find((p) => p.id === 'gemini')?.available).toBe(false);
     expect(minimal.find((p) => p.id === 'codex')?.available).toBe(false);
     expect(minimal.find((p) => p.id === 'claude')?.available).toBe(false);
@@ -156,7 +173,176 @@ describe('Agent provider registry and neutral helpers', () => {
   });
 });
 
-describe('CLI agents execution: Claude Code, OpenCode, and Aider', () => {
+describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
+  it('parses agy models, omits GEMINI_API_KEY from env, and runs AGY stream-json with OAuth usage, tools, and steering resume', async () => {
+    const dir = mkTempDir();
+    const ws = new WorkspaceManager(path.join(dir, 'ws'));
+
+    const parsed = parseAgyModelsOutput([
+      'Fetching available models...',
+      'gemini-4-neon-high\tGemini Neon (High)',
+      'gemini-4-neon-xhigh\tGemini Neon (XHigh)',
+      'gemini-4-neon-low\tGemini Neon (Low)',
+      'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+      '../invalid-slug\tBad'
+    ].join('\n'));
+    expect(parsed).toEqual([
+      {
+        id: 'agy:gemini-4-neon',
+        label: 'Gemini Neon',
+        provider: 'agy',
+        efforts: ['low', 'high', 'xhigh'],
+        defaultEffort: 'high',
+        isDefault: true
+      },
+      {
+        id: 'agy:gemini-pro-orchestrator-neon',
+        label: 'Orchestrator (Neon)',
+        provider: 'agy',
+        efforts: ['auto'],
+        defaultEffort: 'auto'
+      }
+    ]);
+
+    vi.stubEnv('GEMINI_API_KEY', 'should-never-leak-into-agy');
+    const agyEnv = buildAgyEnv();
+    expect(agyEnv.GEMINI_API_KEY).toBeUndefined();
+
+    const fakeAgy = mkExecScript(
+      dir,
+      'fake-agy',
+      `
+      const args = process.argv.slice(2);
+      if (args[0] === 'models') {
+        console.log('Fetching available models...');
+        console.log('gemini-4-neon-high\\tGemini Neon (High)');
+        console.log('gemini-4-neon-low\\tGemini Neon (Low)');
+        console.log('gemini-4-hydrogen-low\\tGemini Hydrogen (Low)');
+        process.exit(0);
+      }
+      if (process.env.GEMINI_API_KEY) {
+        console.error('GEMINI_API_KEY must not be passed to agy');
+        process.exit(2);
+      }
+      const pIdx = args.indexOf('-p');
+      const prompt = pIdx >= 0 ? args[pIdx + 1] : '';
+      const isResume = args.includes('--conversation');
+      if (prompt.includes('__AGY_AUTH_ERR__')) {
+        console.error('authentication required: run agy login');
+        process.exit(1);
+      }
+      if (prompt.includes('__AGY_QUOTA__')) {
+        console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: '429 quota exceeded' } }));
+        process.exit(1);
+      }
+      if (prompt.includes('__AGY_EMPTY__')) {
+        console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '' } }));
+        process.exit(0);
+      }
+      if (prompt.includes('__AGY_FALLBACK__')) {
+        console.log('plain non-json notice');
+        console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-fb', status: 'SUCCESS', response: 'Fallback AGY answer' } }));
+        process.exit(0);
+      }
+      if (!isResume) {
+        console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-agy-1', init: { model: 'gemini-4-neon' } }));
+        console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-agy-1', step_index: 1, state: 'ACTIVE', step_type: 'thought', text_delta: 'Checking workspace...' } }));
+        console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-agy-1', step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'echo hi' } } } }));
+        console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-agy-1', step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'echo hi' }, output: 'hi\\n' } } }));
+        console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-agy-1', step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Completed [README.md](workspace://README.md).' } }));
+        console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-agy-1', status: 'SUCCESS', response: 'Completed [README.md](workspace://README.md).', usage: { input_tokens: 1000, output_tokens: 120, thinking_tokens: 80, cache_read_tokens: 400, total_tokens: 1200 } } }));
+      } else {
+        const convIdx = args.indexOf('--conversation');
+        const convId = convIdx >= 0 ? args[convIdx + 1] : '';
+        console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: convId, step_index: 4, state: 'DONE', step_type: 'agent_response', text_delta: 'Resumed ' + convId } }));
+        console.log(JSON.stringify({ event: 'result', result: { conversation_id: convId, status: 'SUCCESS', response: 'Resumed ' + convId } }));
+      }
+      `
+    );
+
+    vi.stubEnv('MILO_AGY_BIN', fakeAgy);
+    const models = await listAgyModels();
+    expect(models.map((m) => m.id)).toEqual(['agy:gemini-4-neon', 'agy:gemini-4-hydrogen']);
+    expect(models[0].efforts).toEqual(['low', 'high']);
+
+    const thoughts: string[] = [];
+    const content: string[] = [];
+    const tools: string[] = [];
+    const results: Array<{ name: string; ok: boolean }> = [];
+    const fileRefs: string[] = [];
+    const usages: Array<{ provider: string; authSource: string; total: number; thought: number; cached: number }> = [];
+    const appliedSteerings: string[][] = [];
+    let steerCalls = 0;
+
+    await runAgy(ws, {
+      prompt: 'Inspect repo',
+      model: 'agy:gemini-4-neon',
+      apiKey: 'should-not-be-forwarded',
+      thinkingBudget: 4096,
+      effort: 'high',
+      liveSearch: true,
+      signal: new AbortController().signal,
+      callbacks: {
+        onThoughtDelta: (t) => thoughts.push(t),
+        onContentDelta: (c) => content.push(c),
+        onToolCall: (n) => tools.push(n),
+        onToolResult: (n, r) => results.push({ name: n, ok: Boolean(r.ok) }),
+        onFileRef: (f) => fileRefs.push(f),
+        onUsage: (u, m) => usages.push({
+          provider: m.provider,
+          authSource: m.authSource,
+          total: u.totalTokens,
+          thought: u.thoughtTokens,
+          cached: u.cachedTokens
+        }),
+        consumePendingSteerings: () => {
+          steerCalls += 1;
+          if (steerCalls === 1) return ['Initial AGY steer'];
+          if (steerCalls === 2) return ['Follow-up AGY steer'];
+          return [];
+        },
+        onSteeringApplied: (s) => appliedSteerings.push(s)
+      }
+    });
+
+    expect(thoughts).toContain('Checking workspace...');
+    expect(tools).toEqual(['run_command']);
+    expect(results).toEqual([{ name: 'run_command', ok: true }]);
+    expect(content.join('')).toContain('Completed [README.md](workspace://README.md).');
+    expect(content.join('')).toContain('Resumed conv-agy-1');
+    expect(fileRefs).toContain('README.md');
+    expect(usages).toEqual([{ provider: 'agy', authSource: 'oauth', total: 1200, thought: 80, cached: 400 }]);
+    expect(appliedSteerings).toEqual([['Initial AGY steer'], ['Follow-up AGY steer']]);
+
+    const noopCb = () => ({
+      onThoughtDelta: () => {},
+      onContentDelta: () => {},
+      onToolCall: () => {},
+      onToolResult: () => {},
+      onFileRef: () => {},
+      consumePendingSteerings: () => [],
+      onSteeringApplied: () => {}
+    });
+
+    const fallbackOut: string[] = [];
+    await runAgy(ws, {
+      prompt: '__AGY_FALLBACK__',
+      model: 'agy',
+      thinkingBudget: 0,
+      signal: new AbortController().signal,
+      callbacks: { ...noopCb(), onContentDelta: (c) => fallbackOut.push(c) }
+    });
+    expect(fallbackOut.join('')).toBe('Fallback AGY answer');
+
+    await expect(runAgy(ws, { prompt: '__AGY_AUTH_ERR__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/authentication failed/i);
+    await expect(runAgy(ws, { prompt: '__AGY_QUOTA__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/rate limit or quota/i);
+    await expect(runAgy(ws, { prompt: '__AGY_EMPTY__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/returned no response/i);
+
+    vi.stubEnv('MILO_AGY_BIN', path.join(dir, 'missing-agy'));
+    expect(await listAgyModels()).toEqual([]);
+    await expect(runAgy(ws, { prompt: 'x', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/not installed/i);
+  });
+
   it('runs Claude Code stream-json with thoughts, tools, file refs, usage, steering resume, and error mapping', async () => {
     const dir = mkTempDir();
     const ws = new WorkspaceManager(path.join(dir, 'ws'));
@@ -523,6 +709,21 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
     expect(reloaded.getStatus().providerKeyNames).toEqual(['anthropic', 'openai']);
     reloaded.lock();
     expect(reloaded.getStatus().providerKeyNames).toEqual([]);
+
+    // Clear primary Gemini API key cleanly while preserving wrapped DEKs and provider keys
+    reloaded.unlock(fp, clientUnlockKeys.pc);
+    expect(reloaded.getStatus().geminiConfigured).toBe(true);
+    reloaded.clearPrimaryApiKey(fp, clientUnlockKeys.pc);
+    expect(reloaded.getStatus().geminiConfigured).toBe(false);
+    expect(reloaded.getOptionalDecryptedKey()).toBe('');
+    expect(() => reloaded.getDecryptedKey()).toThrow(/No Gemini API key configured/);
+    const afterClear = RuntimeKeyVault.fromFile(vaultPath);
+    expect(afterClear.getStatus().geminiConfigured).toBe(false);
+    afterClear.unlock(fp, clientUnlockKeys.pc);
+    expect(afterClear.getProviderKeys()).toEqual({
+      anthropic: 'sk-ant-secret-key-1234',
+      openai: 'sk-openai-secret-1234'
+    });
   });
 
   it('prices Claude, DeepSeek, OpenCode, and Aider models accurately', () => {
@@ -542,6 +743,17 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
     const { vault, clientUnlockKeys } = createEncryptedVault('AIzaSyPrimaryKey1234', [{ label: 'pc', fingerprint: fp }]);
     const runtime = new RuntimeKeyVault(vault);
 
+    const fakeAgy = mkExecScript(
+      dir,
+      'agy',
+      `
+      if (process.argv[2] === 'models') {
+        console.log('gemini-4-neon-high\\tGemini Neon (High)');
+        process.exit(0);
+      }
+      console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'c1', status: 'SUCCESS', response: 'Hello from AGY', usage: { input_tokens: 40, output_tokens: 20, thinking_tokens: 10, total_tokens: 70 } } }));
+      `
+    );
     const fakeClaude = mkExecScript(
       dir,
       'claude',
@@ -565,6 +777,7 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
     );
     const fakeAider = mkExecScript(dir, 'aider', `console.log('Hello from Aider');`);
 
+    vi.stubEnv('MILO_AGY_BIN', fakeAgy);
     vi.stubEnv('MILO_CLAUDE_BIN', fakeClaude);
     vi.stubEnv('MILO_OPENCODE_BIN', fakeOpenCode);
     vi.stubEnv('MILO_GEMINI_CLI_BIN', fakeGeminiCli);
@@ -581,11 +794,12 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
 
     const catalog = new ModelCatalog();
     const discovered = await catalog.read(runtime, queue, fp, clientUnlockKeys.pc);
+    expect(discovered.models.some((m) => m.provider === 'agy')).toBe(true);
     expect(discovered.models.some((m) => m.provider === 'gemini')).toBe(true);
     expect(discovered.models.some((m) => m.provider === 'claude')).toBe(true);
     expect(discovered.models.some((m) => m.provider === 'opencode')).toBe(true);
     expect(discovered.models.some((m) => m.provider === 'aider')).toBe(true);
-    expect(discovered.providers).toHaveLength(5);
+    expect(discovered.providers).toHaveLength(6);
     fetchSpy.mockRestore();
 
     const server = new DaemonServer({
@@ -609,8 +823,21 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
       const provRes = await fetch(`http://127.0.0.1:${bound.port}/api/providers`, { headers });
       expect(provRes.status).toBe(200);
       const provBody = (await provRes.json()) as { providers: Array<{ id: string; available: boolean }> };
+      expect(provBody.providers.find((p) => p.id === 'agy')?.available).toBe(true);
       expect(provBody.providers.find((p) => p.id === 'claude')?.available).toBe(true);
       expect(provBody.providers.find((p) => p.id === 'opencode')?.available).toBe(true);
+
+      // DELETE /api/vault/gemini-key rejects without unlock key, then clears cleanly with unlock key
+      const noKeyHeaders = { ...headers } as Record<string, string>;
+      delete noKeyHeaders['x-client-unlock-key'];
+      const clearDenied = await fetch(`http://127.0.0.1:${bound.port}/api/vault/gemini-key`, { method: 'DELETE', headers: noKeyHeaders });
+      expect(clearDenied.status).toBe(403);
+      const clearOk = await fetch(`http://127.0.0.1:${bound.port}/api/vault/gemini-key`, { method: 'DELETE', headers });
+      expect(clearOk.status).toBe(200);
+      const clearBody = (await clearOk.json()) as { vault: { geminiConfigured: boolean }; providers: Array<{ id: string; available: boolean }> };
+      expect(clearBody.vault.geminiConfigured).toBe(false);
+      expect(clearBody.providers.find((p) => p.id === 'gemini')?.available).toBe(false);
+      expect(clearBody.providers.find((p) => p.id === 'agy')?.available).toBe(true);
 
       const mcpRes = await fetch(`http://127.0.0.1:${bound.port}/mcp`, {
         method: 'POST',
@@ -620,22 +847,26 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
       expect(mcpRes.status).toBe(200);
       const mcpJson = (await mcpRes.json()) as { result: { content: Array<{ text: string }> } };
       const parsedMcp = JSON.parse(mcpJson.result.content[0].text) as { providers: Array<{ id: string }> };
-      expect(parsedMcp.providers).toHaveLength(5);
+      expect(parsedMcp.providers).toHaveLength(6);
 
-      // Enqueue and execute real tasks across Claude Code, OpenCode, and Aider!
+      // Enqueue and execute real tasks across AGY, Claude Code, OpenCode, and Aider!
       runtime.unlock(fp, clientUnlockKeys.pc);
+      const s0 = db.createSession({ projectId: null, title: 'AGY Session' });
       const s1 = db.createSession({ projectId: null, title: 'Claude Session' });
       const s2 = db.createSession({ projectId: null, title: 'OpenCode Session' });
       const s4 = db.createSession({ projectId: null, title: 'Aider Session' });
 
+      const t0 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s0.id, model: 'agy:gemini-4-neon' });
       const t1 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s1.id, model: 'claude:claude-sonnet-4-6' });
       const t2 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s2.id, model: 'opencode:anthropic/claude-sonnet-4-5' });
       const t4 = queue.enqueue({ prompt: 'Say hi', clientCn: 'pc', sessionId: s4.id, model: 'aider:claude-sonnet-4-5' });
 
       await queue.waitForIdle();
+      expect(db.getTask(t0.id)?.status).toBe('completed');
       expect(db.getTask(t1.id)?.status).toBe('completed');
       expect(db.getTask(t2.id)?.status).toBe('completed');
       expect(db.getTask(t4.id)?.status).toBe('completed');
+      expect(db.listTokenUsage({ limit: 20 }).some((u) => u.provider === 'agy' && u.authSource === 'oauth')).toBe(true);
       expect(db.listTokenUsage({ limit: 20 }).some((u) => u.provider === 'claude')).toBe(true);
 
       // Exercise AgentRunner direct guard branches (missing codexAuth, missing apiKey, gemini: prefix)
@@ -660,42 +891,71 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
     }
   });
 
-  it('discovers Claude/OpenCode models via ModelCatalog and resolves default model cleanly without GEMINI_API_KEY', async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-nogemini-'));
-    const fakeClaude = path.join(tmp, 'claude');
-    fs.writeFileSync(fakeClaude, '#!/bin/sh\necho "{}"\n', { mode: 0o755 });
-    const origClaude = process.env.MILO_CLAUDE_BIN;
-    process.env.MILO_CLAUDE_BIN = fakeClaude;
-    try {
-      const fp = 'b'.repeat(64);
-      const { vault: vaultFile, clientUnlockKeys } = createEncryptedVault(
-        '',
-        [{ label: 'pc-mcp', fingerprint: fp }],
-        { anthropic: 'sk-ant-test-key-9999' }
-      );
-      const vault = new RuntimeKeyVault(vaultFile);
-      expect(vault.getStatus().geminiConfigured).toBe(false);
-
-      const db = new DaemonDatabase(path.join(tmp, 'daemon.sqlite'));
-      const workspace = new WorkspaceManager(path.join(tmp, 'ws'));
-      const runner = new AgentRunner({ workspace });
-      const queue = new QueueManager({ db, vault, runner });
-      try {
-        const catalog = new ModelCatalog();
-        const res = await catalog.read(vault, queue, fp, clientUnlockKeys['pc-mcp'], true);
-        expect(res.providers.find((p) => p.id === 'gemini')?.available).toBe(false);
-        expect(res.providers.find((p) => p.id === 'claude')?.available).toBe(true);
-        expect(res.models.some((m) => m.id.startsWith('claude:'))).toBe(true);
-        expect(res.models.some((m) => m.provider === 'gemini')).toBe(false);
-        expect(resolveDefaultModel(res.providers)).toBe('claude:claude-sonnet-4-6');
-        expect(resolveDefaultModel(res.providers, 'opencode:openai/gpt-5')).toBe('opencode:openai/gpt-5');
-      } finally {
-        db.close();
+  it('discovers and executes AGY and Claude models end-to-end via QueueManager without GEMINI_API_KEY', async () => {
+    const tmp = mkTempDir('milo-nogemini-');
+    const fakeAgy = mkExecScript(
+      tmp,
+      'agy',
+      `
+      if (process.argv[2] === 'models') {
+        console.log('gemini-4-neon-high\\tGemini Neon (High)');
+        process.exit(0);
       }
+      console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-nokey', status: 'SUCCESS', response: 'OAuth AGY OK', usage: { input_tokens: 100, output_tokens: 30, thinking_tokens: 10, total_tokens: 140 } } }));
+      `
+    );
+    const fakeClaude = mkExecScript(
+      tmp,
+      'claude',
+      `console.log(JSON.stringify({ type: 'result', is_error: false, result: 'Claude OK without Gemini key' }));`
+    );
+    vi.stubEnv('MILO_AGY_BIN', fakeAgy);
+    vi.stubEnv('MILO_CLAUDE_BIN', fakeClaude);
+
+    const fp = 'b'.repeat(64);
+    const { vault: vaultFile, clientUnlockKeys } = createEncryptedVault(
+      '',
+      [{ label: 'pc-mcp', fingerprint: fp }],
+      { anthropic: 'sk-ant-test-key-9999' }
+    );
+    const vault = new RuntimeKeyVault(vaultFile);
+    expect(vault.getStatus().geminiConfigured).toBe(false);
+
+    const db = new DaemonDatabase(path.join(tmp, 'daemon.sqlite'));
+    const workspace = new WorkspaceManager(path.join(tmp, 'ws'));
+    const runner = new AgentRunner({ workspace });
+    const queue = new QueueManager({ db, vault, runner, autoLockOnDrain: false });
+    try {
+      const catalog = new ModelCatalog();
+      const res = await catalog.read(vault, queue, fp, clientUnlockKeys['pc-mcp'], true);
+      expect(res.providers.find((p) => p.id === 'gemini')?.available).toBe(false);
+      expect(res.providers.find((p) => p.id === 'agy')).toMatchObject({ available: true, authSource: 'oauth' });
+      expect(res.providers.find((p) => p.id === 'claude')?.available).toBe(true);
+      expect(res.models.some((m) => m.id === 'agy:gemini-4-neon')).toBe(true);
+      expect(res.models.some((m) => m.id.startsWith('claude:'))).toBe(true);
+      expect(res.models.some((m) => m.provider === 'gemini')).toBe(false);
+      expect(resolveDefaultModel(res.providers)).toBe('agy:gemini-4-neon');
+      expect(resolveDefaultModel(res.providers, 'opencode:openai/gpt-5')).toBe('opencode:openai/gpt-5');
+
+      // Execute both AGY and Claude tasks with zero GEMINI_API_KEY in vault!
+      vault.unlock(fp, clientUnlockKeys['pc-mcp']);
+      const sAgy = db.createSession({ projectId: null, title: 'AGY No-Key Session' });
+      const sClaude = db.createSession({ projectId: null, title: 'Claude No-Key Session' });
+      const tAgy = queue.enqueue({ prompt: 'Hello AGY', clientCn: 'pc-mcp', sessionId: sAgy.id, model: 'agy:gemini-4-neon' });
+      const tClaude = queue.enqueue({ prompt: 'Hello Claude', clientCn: 'pc-mcp', sessionId: sClaude.id, model: 'claude:claude-sonnet-4-6' });
+      await queue.waitForIdle();
+
+      const agyDetail = db.getTaskDetail(tAgy.id);
+      const claudeDetail = db.getTaskDetail(tClaude.id);
+      const agyText = (agyDetail?.events ?? []).filter((e) => e.type === 'content_delta').map((e) => String(e.payload.text ?? '')).join('');
+      const claudeText = (claudeDetail?.events ?? []).filter((e) => e.type === 'content_delta').map((e) => String(e.payload.text ?? '')).join('');
+      expect(agyDetail?.status).toBe('completed');
+      expect(agyText).toContain('OAuth AGY OK');
+      expect(claudeDetail?.status).toBe('completed');
+      expect(claudeText).toContain('Claude OK without Gemini key');
+      expect(db.listTokenUsage({ limit: 10 }).some((u) => u.provider === 'agy' && u.authSource === 'oauth')).toBe(true);
     } finally {
-      if (origClaude === undefined) delete process.env.MILO_CLAUDE_BIN;
-      else process.env.MILO_CLAUDE_BIN = origClaude;
-      fs.rmSync(tmp, { recursive: true, force: true });
+      db.close();
     }
   });
 });
