@@ -241,6 +241,12 @@ class MiloVaultRoutes {
     @apiSummary("Set or rotate Vault v2 recovery passphrase")
     @apiResponse(status = 200, description = "Vault passphrase updated")
     func setPassphrase(c: Context) -> nil { forwardToMiloDaemon(c) }
+
+    ## Clears the primary Gemini API key stored in the encrypted vault.
+    @delete("/gemini-key")
+    @apiSummary("Clear stored Gemini API key from vault")
+    @apiResponse(status = 200, description = "Gemini API key cleared")
+    func clearGeminiKey(c: Context) -> nil { forwardToMiloDaemon(c) }
 }
 
 ## Nested `/api/auth` route group for WebAuthn Passkeys, sessions, invites, and Scoped Device Tokens.
