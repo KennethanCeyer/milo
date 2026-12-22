@@ -3,9 +3,10 @@ import type { WorkspaceManager } from '../files/workspace.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { DaemonDatabase, ToolPolicyAction } from '../db/database.js';
 import type { BackgroundJobManager } from '../agent/jobs.js';
-import type { JobSupervisor } from '../agent/supervisor.js';
+import { resolveSupervisorWatchModel, type JobSupervisor } from '../agent/supervisor.js';
 import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
-import { inspectProviders } from '../agent/providers.js';
+import { inspectProviders, validateModelId } from '../agent/providers.js';
+import { buildSafeEnv } from '../agent/shell.js';
 import { normalizeUsageRange, rangeSinceIso } from '../agent/usage.js';
 import { formatPeerDisplayName, normalizeHostOs } from '../federation.js';
 import {
@@ -273,11 +274,81 @@ export async func tryCallOpsMcpTool(
     deps.queue.notifyHostActionsChanged();
     return { handled: true, result: { action: updated, pendingCount: deps.db.countPendingHostActions() } };
   }
+  if (name === 'background_job_start') {
+    if (!deps.jobs) throw new Error('Background job manager is unavailable');
+    const command = String(args.command ?? '').trim();
+    if (!command) throw new Error('command is required');
+    const runCwd = typeof args.cwd === 'string' && args.cwd.trim()
+      ? deps.workspace.resolveSafe(args.cwd.trim())
+      : deps.workspace.rootDir;
+    const job = deps.jobs.startJob({
+      command,
+      cwd: runCwd,
+      env: buildSafeEnv(deps.workspace.rootDir),
+      label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : undefined
+    });
+    return { handled: true, result: { ok: true, job } };
+  }
+  if (name === 'background_job_inspect') {
+    if (!deps.jobs) throw new Error('Background job manager is unavailable');
+    const jobId = String(args.jobId ?? '').trim();
+    if (!jobId) throw new Error('jobId is required');
+    const tailLines = typeof args.tailLines === 'number' && Number.isFinite(args.tailLines) ? int(args.tailLines) : 80;
+    const job = deps.jobs.inspectJob(jobId, tailLines);
+    if (!job) throw new Error(`Background job not found: ${jobId}`);
+    return { handled: true, result: { ok: true, job } };
+  }
+  if (name === 'background_job_stop') {
+    if (!deps.jobs) throw new Error('Background job manager is unavailable');
+    const jobId = String(args.jobId ?? '').trim();
+    if (!jobId) throw new Error('jobId is required');
+    const job = await deps.jobs.stopJob(jobId);
+    if (!job) throw new Error(`Background job not found: ${jobId}`);
+    return { handled: true, result: { ok: true, job } };
+  }
   if (name === 'job_watches_list') {
     if (!deps.db) throw new Error('Job watches database is unavailable');
     const statusRaw = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'all';
     const watches = deps.supervisor ? deps.supervisor.listEnrichedWatches({ status: statusRaw, limit: 100 }) : deps.queue.listJobWatchSnapshots({ status: statusRaw, limit: 100 });
     return { handled: true, result: { watches, activeCount: deps.db.countActiveJobWatches() } };
+  }
+  if (name === 'job_watch_create') {
+    if (!deps.db) throw new Error('Job watches database is unavailable');
+    if (!deps.jobs) throw new Error('Background job manager is unavailable');
+    const jobId = String(args.jobId ?? '').trim();
+    const goal = String(args.goal ?? '').trim();
+    if (!jobId || !goal) throw new Error('jobId and goal are required');
+    const info = deps.jobs.inspectJob(jobId, 20);
+    if (!info) throw new Error(`Background job not found: ${jobId}`);
+    const requestedModel = typeof args.model === 'string' && args.model.trim()
+      ? args.model.trim()
+      : (auth.defaultModel ?? '');
+    const effectiveModel = resolveSupervisorWatchModel(requestedModel, deps.vault.getStatus());
+    validateModelId(effectiveModel);
+    const checkIntervalSec = typeof args.checkIntervalSec === 'number' && Number.isFinite(args.checkIntervalSec)
+      ? args.checkIntervalSec
+      : 300.0;
+    const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim()
+      ? args.sessionId.trim()
+      : (auth.currentSessionId ?? null);
+    const watch = deps.db.createJobWatch({
+      jobId,
+      sessionId,
+      model: effectiveModel,
+      effort: typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : auth.defaultEffort,
+      clientCn: auth.clientCn || 'supervisor',
+      notifyFingerprint: auth.notifyFingerprint ?? null,
+      label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : info.label,
+      goal,
+      handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : '',
+      checkIntervalSec,
+      stallThresholdSec: typeof args.stallThresholdSec === 'number' ? args.stallThresholdSec : undefined,
+      errorPatterns: Array.isArray(args.errorPatterns) ? args.errorPatterns.map((p) => String(p)) : undefined,
+      maxRestarts: typeof args.maxRestarts === 'number' ? args.maxRestarts : undefined,
+      initialLogBytes: info.logBytes
+    });
+    deps.queue.notifyJobWatchesChanged();
+    return { handled: true, result: { watch, job: info, activeCount: deps.db.countActiveJobWatches() } };
   }
   if (name === 'job_watch_check_now') {
     if (!deps.supervisor) throw new Error('Job supervisor is unavailable');
@@ -291,9 +362,36 @@ export async func tryCallOpsMcpTool(
     const existing = deps.db.getJobWatch(watchId);
     if (!existing) throw new Error('Job watch not found');
     if (args.stopJob === true && deps.jobs) await deps.jobs.stopJob(existing.jobId);
+    let replacementJobId: string | undefined;
+    let nextJobLogBytes: number | undefined;
+    if (typeof args.jobId === 'string' && args.jobId.trim()) {
+      replacementJobId = args.jobId.trim();
+      if (deps.jobs) {
+        const info = deps.jobs.inspectJob(replacementJobId, 20);
+        if (!info) throw new Error(`Background job not found: ${replacementJobId}`);
+        nextJobLogBytes = info.logBytes;
+      }
+    }
+    let nextModel: string | undefined;
+    if (typeof args.model === 'string' && args.model.trim()) {
+      nextModel = args.model.trim();
+      validateModelId(nextModel);
+    }
+    const intervalSec = typeof args.checkIntervalSec === 'number'
+      ? args.checkIntervalSec
+      : (typeof args.nextCheckSeconds === 'number' ? args.nextCheckSeconds : undefined);
     const updated = deps.db.updateJobWatch(watchId, {
+      jobId: replacementJobId,
+      model: nextModel,
+      label: typeof args.label === 'string' ? args.label : undefined,
+      goal: typeof args.goal === 'string' ? args.goal : undefined,
+      handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : undefined,
       status: typeof args.status === 'string' ? args.status : undefined,
-      checkIntervalSec: typeof args.checkIntervalSec === 'number' ? args.checkIntervalSec : undefined
+      checkIntervalSec: intervalSec,
+      stallThresholdSec: typeof args.stallThresholdSec === 'number' ? args.stallThresholdSec : undefined,
+      incrementRestart: args.incrementRestart === true,
+      lastLogBytes: nextJobLogBytes,
+      lastWakeReason: replacementJobId ? null : undefined
     });
     deps.queue.notifyJobWatchesChanged();
     return { handled: true, result: { watch: updated, activeCount: deps.db.countActiveJobWatches() } };

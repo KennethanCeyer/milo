@@ -314,6 +314,7 @@ export class WatchesRepo {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const jobId = patch.jobId !== undefined ? (patch.jobId.trim() || existing.jobId) : existing.jobId;
+    const model = patch.model !== undefined ? (patch.model.trim() || existing.model) : existing.model;
     const label = patch.label !== undefined ? (patch.label.trim() || existing.label) : existing.label;
     const goal = patch.goal !== undefined ? (patch.goal.trim() || existing.goal) : existing.goal;
     const handoffNote = patch.handoffNote !== undefined ? patch.handoffNote.trim() : existing.handoffNote;
@@ -353,7 +354,7 @@ export class WatchesRepo {
     this.db
       .prepare(`
         UPDATE job_watches
-        SET job_id = ?, label = ?, goal = ?, handoff_note = ?, status = ?,
+        SET job_id = ?, model = ?, label = ?, goal = ?, handoff_note = ?, status = ?,
             check_interval_sec = ?, next_check_at = ?, stall_threshold_sec = ?,
             error_patterns_json = ?, max_restarts = ?, restart_count = ?, check_count = ?,
             last_checked_at = ?, last_log_bytes = ?, last_wake_reason = ?, active_task_id = ?,
@@ -361,7 +362,7 @@ export class WatchesRepo {
         WHERE id = ?
       `)
       .run(
-        jobId, label, goal, handoffNote, status, checkIntervalSec, nextCheckAt, stallThresholdSec,
+        jobId, model, label, goal, handoffNote, status, checkIntervalSec, nextCheckAt, stallThresholdSec,
         JSON.stringify(errorPatterns), maxRestarts, restartCount, checkCount, lastCheckedAt,
         lastLogBytes, lastWakeReason, isTerminal ? null : activeTaskId, now, completedAt, id
       );

@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import webpush from 'web-push';
 import { BackgroundJobManager } from '../src/agent/jobs.js';
 import { AgentRunner, executeWorkspaceTool, type ModelProvider, type StreamChunk } from '../src/agent/runner.js';
-import { buildSupervisorCheckInPrompt, formatHumanDuration, JobSupervisor } from '../src/agent/supervisor.js';
+import { buildSupervisorCheckInPrompt, formatHumanDuration, JobSupervisor, resolveSupervisorWatchModel } from '../src/agent/supervisor.js';
 import { createEncryptedVault, RuntimeKeyVault } from '../src/crypto/vault.js';
 import { DaemonDatabase } from '../src/db/database.js';
 import { WorkspaceManager } from '../src/files/workspace.js';
@@ -555,6 +555,131 @@ describe('Long-running background jobs & autonomous JobSupervisor', () => {
     } finally {
       supervisor.stop();
       if (replacementJobId) await jobs.stopJob(replacementJobId);
+      db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-routes legacy gemini-* job watches to agy:* when Gemini API key is absent and exposes MCP job/watch tools', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-agy-watch-'));
+    const fakeAgy = path.join(tmp, 'agy');
+    fs.writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-watch', status: 'SUCCESS', response: 'AGY supervisor check-in OK' } }));
+`,
+      { mode: 0o755 }
+    );
+    vi.stubEnv('MILO_AGY_BIN', fakeAgy);
+
+    const fp = 'c'.repeat(64);
+    const { vault: vaultFile, clientUnlockKeys } = createEncryptedVault('', [{ label: 'pc-mcp', fingerprint: fp }]);
+    const vault = new RuntimeKeyVault(vaultFile);
+    vault.unlock(fp, clientUnlockKeys['pc-mcp']);
+
+    const db = new DaemonDatabase(path.join(tmp, 'daemon.sqlite'));
+    const ws = new WorkspaceManager(path.join(tmp, 'ws'));
+    const jobs = new BackgroundJobManager(tmp);
+    const runner = new AgentRunner({ workspace: ws, jobs });
+    const queue = new QueueManager({ db, vault, runner, jobs, autoLockOnDrain: false });
+    const supervisor = new JobSupervisor({ db, jobs, queue, vault });
+    const mcp = new McpHandler({ queue, workspace: ws, vault, db, jobs, supervisor });
+
+    let startedJobId = '';
+    try {
+      expect(
+        resolveSupervisorWatchModel('gemini-4-neon', { geminiConfigured: false, codexConfigured: false, providerKeyNames: [] })
+      ).toBe('agy:gemini-4-neon');
+
+      const auth = {
+        clientCn: 'internal-agent',
+        fingerprint: fp,
+        internalAgent: true,
+        defaultModel: 'agy:gemini-4-neon',
+        defaultEffort: 'high'
+      };
+
+      // Internal agent starts a background job and attaches a watch via MCP
+      const startRes = await mcp.handle(
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'background_job_start', arguments: { command: 'echo poller-ok && sleep 30', label: 'store-poller' } }
+        },
+        auth
+      );
+      const startPayload = JSON.parse((startRes.result as { content: Array<{ text: string }> }).content[0].text) as {
+        ok: boolean;
+        job: { id: string };
+      };
+      expect(startPayload.ok).toBe(true);
+      startedJobId = startPayload.job.id;
+
+      // Create a legacy gemini-4-neon watch directly (simulating pre-migration watch in SQLite)
+      const legacyWatch = db.createJobWatch({
+        jobId: startedJobId,
+        model: 'gemini-4-neon',
+        label: 'legacy-store-watch',
+        goal: 'Track Store certification',
+        checkIntervalSec: 300
+      });
+
+      // Supervisor wakes it using agy:gemini-4-neon (not direct Gemini API) and persists the migrated model
+      const woke = await supervisor.tick(Date.now() + 400_000);
+      expect(woke).toBe(1);
+      await queue.waitForIdle();
+
+      const migrated = db.getJobWatch(legacyWatch.id);
+      expect(migrated?.model).toBe('agy:gemini-4-neon');
+      const latestTask = db.listTasks(5)[0];
+      expect(latestTask?.model).toBe('agy:gemini-4-neon');
+      expect(latestTask?.status).toBe('completed');
+
+      // Internal agent updates watch handoffNote, model, and inspects/stops job via MCP
+      const updRes = await mcp.handle(
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'job_watch_update',
+            arguments: {
+              watchId: legacyWatch.id,
+              model: 'agy:gemini-4-neon',
+              handoffNote: 'Migrated to AGY CLI',
+              checkIntervalSec: 600
+            }
+          }
+        },
+        auth
+      );
+      const updPayload = JSON.parse((updRes.result as { content: Array<{ text: string }> }).content[0].text) as {
+        watch: { model: string; handoffNote: string; checkIntervalSec: number };
+      };
+      expect(updPayload.watch.model).toBe('agy:gemini-4-neon');
+      expect(updPayload.watch.handoffNote).toBe('Migrated to AGY CLI');
+      expect(updPayload.watch.checkIntervalSec).toBe(600);
+
+      const stopRes = await mcp.handle(
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'background_job_stop', arguments: { jobId: startedJobId } }
+        },
+        auth
+      );
+      const stopPayload = JSON.parse((stopRes.result as { content: Array<{ text: string }> }).content[0].text) as {
+        ok: boolean;
+        job: { alive: boolean };
+      };
+      expect(stopPayload.ok).toBe(true);
+      expect(stopPayload.job.alive).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      supervisor.stop();
+      if (startedJobId) await jobs.stopJob(startedJobId);
       db.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }

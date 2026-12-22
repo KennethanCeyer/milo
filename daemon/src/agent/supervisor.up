@@ -2,6 +2,44 @@ import type { DaemonDatabase, JobWatchRecord } from '../db/database.js';
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { QueueManager } from '../queue/manager.js';
 import type { BackgroundJobInspection, BackgroundJobLogDelta, BackgroundJobManager } from './jobs.js';
+import {
+  AGENT_PROVIDER_DEFINITIONS,
+  detectBinaryPath,
+  detectModelProvider,
+  inspectProviders,
+  resolveDefaultModel,
+  stripProviderPrefix,
+  validateModelId
+} from './providers.js';
+
+export func resolveSupervisorWatchModel(
+  watchModel: string,
+  vaultStatus: { geminiConfigured: boolean; codexConfigured: boolean; providerKeyNames: string[] }
+): string {
+  const current = watchModel.trim();
+  const providers = inspectProviders({
+    apiKeyConfigured: vaultStatus.geminiConfigured,
+    codexConfigured: vaultStatus.codexConfigured,
+    providerKeyNames: vaultStatus.providerKeyNames
+  });
+  if (!current) {
+    return resolveDefaultModel(providers);
+  }
+  const provider = detectModelProvider(current);
+  if (provider === 'gemini' && !vaultStatus.geminiConfigured) {
+    if (detectBinaryPath('agy', AGENT_PROVIDER_DEFINITIONS.agy.envBinKeys)) {
+      const candidate = `agy:${stripProviderPrefix(current)}`;
+      try {
+        validateModelId(candidate);
+        return candidate;
+      } catch {
+        return AGENT_PROVIDER_DEFINITIONS.agy.defaultModel;
+      }
+    }
+    return resolveDefaultModel(providers);
+  }
+  return current;
+}
 
 export type WakeReason =
   | 'scheduled'
@@ -106,12 +144,12 @@ export func buildSupervisorCheckInPrompt(params: {
   lines.push(
     '',
     'Supervisor instructions (act like a diligent human engineer):',
-    '1. Evaluate the current progress, output, and health of this job (use check_background_job or workspace tools if you need more context).',
+    '1. Evaluate the current progress, output, and health of this job (use check_background_job / background_job_inspect or workspace tools if you need more context; CLI agents can call MCP tools via MILO_INTERNAL_MCP_URL with Bearer MILO_INTERNAL_MCP_TOKEN).',
     '2. Share a concise, clear progress update with the user in their language (summarize real progress/metrics, avoid dumping raw logs).',
     '3. Decide next action:',
-    '   - If healthy and still running: pick the next sensible check interval (e.g. 60-300s early on, 10-60m when steady, 2-6h for multi-day runs) and call update_job_watch with nextCheckSeconds and an updated compact handoffNote, then finish your response so the session stays free.',
-    '   - If stalled, failing, or crashed with a recoverable issue and restarts remain: diagnose the cause, stop the broken process (stop_background_job), fix if needed, launch a fresh background job (start_background_job), call update_job_watch with the new jobId, incrementRestart=true, a short initial nextCheckSeconds, and updated handoffNote, and report the recovery clearly to the user.',
-    '   - If finished cleanly or unrecoverable: verify results, call complete_job_watch (status="completed" or "failed"), and give the user a clear final summary.'
+    '   - If healthy and still running: pick the next sensible check interval (e.g. 60-300s early on, 10-60m when steady, 2-6h for multi-day runs) and call update_job_watch (or MCP job_watch_update) with nextCheckSeconds/checkIntervalSec and an updated compact handoffNote, then finish your response so the session stays free.',
+    '   - If stalled, failing, or crashed with a recoverable issue and restarts remain: diagnose the cause, stop the broken process (stop_background_job / background_job_stop), fix if needed, launch a fresh background job (start_background_job / background_job_start), call update_job_watch (or MCP job_watch_update) with the new jobId, incrementRestart=true, a short initial nextCheckSeconds/checkIntervalSec, and updated handoffNote, and report the recovery clearly to the user.',
+    '   - If finished cleanly or unrecoverable: verify results, call complete_job_watch (or MCP job_watch_update with status="completed" or "failed"), and give the user a clear final summary.'
   );
 
   return lines.join('\n');
@@ -331,18 +369,20 @@ export class JobSupervisor {
     delta: BackgroundJobLogDelta | null,
     nowMs: number
   ): { watch: JobWatchRecord; taskId: string } {
+    const effectiveModel = resolveSupervisorWatchModel(watch.model, this.vault.getStatus());
     const prompt = buildSupervisorCheckInPrompt({ watch, reason, detail, job, delta });
     const task = this.queue.enqueue({
       prompt,
       clientCn: watch.clientCn || 'supervisor',
       sessionId: watch.sessionId ?? undefined,
-      model: watch.model,
+      model: effectiveModel,
       thinkingBudget: watch.thinkingBudget,
       effort: watch.effort,
       notifyFingerprint: watch.notifyFingerprint ?? undefined
     });
 
     const updated = this.db.updateJobWatch(watch.id, {
+      model: effectiveModel !== watch.model ? effectiveModel : undefined,
       activeTaskId: task.id,
       lastCheckedAt: new Date(nowMs).toISOString(),
       lastLogBytes: job ? job.logBytes : watch.lastLogBytes,

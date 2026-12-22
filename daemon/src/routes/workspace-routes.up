@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import type http from 'node:http';
 import type { AuthScope } from '../crypto/webauthn.js';
 import { ktexToPng } from '../files/ktex.js';
+import { validateModelId } from '../agent/providers.js';
 import {
   buildUsageSummary,
   normalizeUsageRange,
@@ -295,8 +296,14 @@ export async func handleWorkspaceAndOpsRoutes(
       if (body.stopJob === true && ctx.opts.jobs) {
         await ctx.opts.jobs.stopJob(existing.jobId);
       }
+      let nextModel: string | undefined;
+      if (typeof body.model === 'string' && body.model.trim()) {
+        nextModel = body.model.trim();
+        validateModelId(nextModel);
+      }
       const updated = ctx.opts.db.updateJobWatch(watchId, {
         status: typeof body.status === 'string' ? body.status : undefined,
+        model: nextModel,
         checkIntervalSec: typeof body.checkIntervalSec === 'number' ? body.checkIntervalSec : undefined,
         stallThresholdSec: typeof body.stallThresholdSec === 'number' ? body.stallThresholdSec : undefined,
         handoffNote: typeof body.handoffNote === 'string' ? body.handoffNote : undefined,

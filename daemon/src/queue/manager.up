@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import { isCodex } from '../agent/models.js';
 import { terminateAllTrackedProcessGroups } from '../agent/process-groups.js';
-import { AGENT_PROVIDER_DEFINITIONS, detectBinaryPath, detectModelProvider, validateModelId } from '../agent/providers.js';
+import {
+  AGENT_PROVIDER_DEFINITIONS,
+  detectBinaryPath,
+  detectModelProvider,
+  inspectProviders,
+  resolveDefaultModel,
+  validateModelId
+} from '../agent/providers.js';
 import { EventEmitter } from 'node:events';
 import {
   normalizeCrashRecoveryPolicy,
@@ -570,7 +577,19 @@ export class QueueManager extends EventEmitter {
         throw new Error('Session not found');
       }
     }
-    const model = input.model?.trim() || this.defaultModel;
+    let model = input.model?.trim() || this.defaultModel;
+    if (!input.model?.trim() && detectModelProvider(model) === 'gemini') {
+      const vaultStatus = this.vault.getStatus();
+      if (!vaultStatus.geminiConfigured) {
+        model = resolveDefaultModel(
+          inspectProviders({
+            apiKeyConfigured: false,
+            codexConfigured: vaultStatus.codexConfigured,
+            providerKeyNames: vaultStatus.providerKeyNames
+          })
+        );
+      }
+    }
     validateModelId(model);
     if (input.effort !== undefined && !/^[a-z][a-z0-9_-]{0,31}$/.test(input.effort)) throw new Error('Invalid effort');
     const task = this.db.createTask({

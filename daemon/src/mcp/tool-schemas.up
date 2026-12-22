@@ -308,6 +308,42 @@ export const MCP_TOOLS = [
     }
   },
   {
+    name: 'background_job_start',
+    description: 'Start a detached long-running background shell job supervised by the Milo daemon.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Shell command to launch in the background' },
+        cwd: { type: 'string', description: 'Optional workspace-relative working directory' },
+        label: { type: 'string', description: 'Optional human-readable label for the background job' }
+      },
+      required: ['command']
+    }
+  },
+  {
+    name: 'background_job_inspect',
+    description: 'Inspect a background job status, PID, log size, exit code, and latest log tail.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Background job ID (job_...)' },
+        tailLines: { type: 'number', description: 'Optional number of tail lines to include (default 80)' }
+      },
+      required: ['jobId']
+    }
+  },
+  {
+    name: 'background_job_stop',
+    description: 'Terminate a running background job process group cleanly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Background job ID (job_...)' }
+      },
+      required: ['jobId']
+    }
+  },
+  {
     name: 'job_watches_list',
     description: 'List supervised long-running background job watches with live process telemetry (status, elapsedSec, silentSec, nextCheckAt, restartCount).',
     inputSchema: {
@@ -315,6 +351,26 @@ export const MCP_TOOLS = [
       properties: {
         status: { type: 'string', description: 'Filter by status: active, open, paused, completed, failed, cancelled, or all (default all)' }
       }
+    }
+  },
+  {
+    name: 'job_watch_create',
+    description: 'Attach a zero-token autonomous supervisor watch to a running background job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Background job ID (job_...)' },
+        goal: { type: 'string', description: 'Goal and completion criteria for the supervised job' },
+        label: { type: 'string', description: 'Optional short label for the watch' },
+        handoffNote: { type: 'string', description: 'Optional handoff context for future check-ins' },
+        checkIntervalSec: { type: 'number', description: 'Check-in interval in seconds (15..86400, default 300)' },
+        stallThresholdSec: { type: 'number', description: 'Optional stall threshold in seconds' },
+        maxRestarts: { type: 'number', description: 'Optional maximum automatic restarts (0..20)' },
+        model: { type: 'string', description: 'Optional model ID (e.g. agy:gemini-4-neon)' },
+        effort: { type: 'string', description: 'Optional reasoning effort' },
+        sessionId: { type: 'string', description: 'Optional target session ID' }
+      },
+      required: ['jobId', 'goal']
     }
   },
   {
@@ -330,13 +386,21 @@ export const MCP_TOOLS = [
   },
   {
     name: 'job_watch_update',
-    description: 'Pause, resume, cancel, or adjust check interval for a supervised long-running job watch.',
+    description: 'Update status, model, replacement jobId, handoffNote, or check interval for a supervised long-running job watch.',
     inputSchema: {
       type: 'object',
       properties: {
         watchId: { type: 'string', description: 'Job watch ID (wat_...)' },
         status: { type: 'string', description: 'Optional status: active, paused, completed, failed, or cancelled' },
+        model: { type: 'string', description: 'Optional replacement model ID (e.g. agy:gemini-4-neon)' },
+        jobId: { type: 'string', description: 'Optional replacement background job ID after restart' },
+        label: { type: 'string', description: 'Optional updated watch label' },
+        goal: { type: 'string', description: 'Optional updated goal' },
+        handoffNote: { type: 'string', description: 'Optional updated handoff note for next check-in' },
         checkIntervalSec: { type: 'number', description: 'Optional check interval in seconds (15..86400)' },
+        nextCheckSeconds: { type: 'number', description: 'Alias for checkIntervalSec' },
+        stallThresholdSec: { type: 'number', description: 'Optional stall threshold in seconds' },
+        incrementRestart: { type: 'boolean', description: 'Optional: increment restart count when attaching a replacement jobId' },
         stopJob: { type: 'boolean', description: 'Optional: also terminate the underlying background job process' }
       },
       required: ['watchId']

@@ -369,6 +369,7 @@ export interface CreateJobWatchInput {
 
 export interface UpdateJobWatchPatch {
   jobId?: string;
+  model?: string;
   label?: string;
   goal?: string;
   handoffNote?: string;
