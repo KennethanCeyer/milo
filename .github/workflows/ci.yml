@@ -178,4 +178,4 @@ jobs:
             --project="$GCP_PROJECT" \
             --zone="$GCP_ZONE" \
             "$GCP_VM" \
-            --command="sudo bash -euo pipefail -c 'trap \"rm -f ${REMOTE_TAR} ${REMOTE_SHA} ${REMOTE_SCRIPT}\" EXIT; chmod +x ${REMOTE_SCRIPT}; ${REMOTE_SCRIPT} ${REMOTE_TAR} ${REMOTE_SHA} ${COMMIT_SHA}'"
+            --command="sudo bash -euo pipefail -c 'trap \"rm -f ${REMOTE_TAR} ${REMOTE_SHA} ${REMOTE_SCRIPT}\" EXIT; chmod +x ${REMOTE_SCRIPT}; MILO_FORCE_RELOAD=1 ${REMOTE_SCRIPT} ${REMOTE_TAR} ${REMOTE_SHA} ${COMMIT_SHA}'"
