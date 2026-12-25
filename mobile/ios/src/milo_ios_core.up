@@ -200,7 +200,7 @@ func miloBase64PaddingNeeded(length: int) -> int {
 
 class MiloSeenTaskTracker {
     maxTracked: int
-    items: List<str> = []
+    items: List<str>
 
     func init(maxTracked: int, initial: List<str>) {
         this.maxTracked = maxTracked > 0 ? maxTracked : 250

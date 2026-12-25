@@ -544,9 +544,9 @@ export async func handleProtectedAuthAndVaultRoutes(
     if (body.ttlDays !== null && body.ttlDays !== undefined && body.ttlDays !== 0) {
       const days = Number(body.ttlDays);
       if (!Number.isFinite(days) || days < 1.0 || days > 3650.0) { sendJson(res, 400, { error: 'ttlDays must be between 1 and 3650' }); return true; }
-      expiresAt = new Date(Date.now() + Math.trunc(days) * 86400.0 * 1000.0).toISOString();
+      expiresAt = new Date(Date.now() + Math.trunc(days) * 86400.0 * 1000.0).toISOString() as string;
     } else if (body.ttlDays === undefined) {
-      expiresAt = new Date(Date.now() + 90.0 * 86400.0 * 1000.0).toISOString();
+      expiresAt = new Date(Date.now() + 90.0 * 86400.0 * 1000.0).toISOString() as string;
     }
     const minted = mintDeviceToken();
     const record = deps.db.createDeviceToken({ id: minted.id, label, tokenHash: minted.tokenHash, scopes, createdBy: auth.principalId, expiresAt });

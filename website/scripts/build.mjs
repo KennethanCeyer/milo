@@ -9,9 +9,10 @@ const distDir = path.join(rootDir, "dist");
 const ssrDir = path.join(rootDir, ".ssr");
 const cacheDir = path.join(rootDir, ".cache");
 const SITE_URL = "https://milo.uplang.dev";
-const UPX_RELEASE_URL =
+const UPTRANS_RELEASE_URL =
+  process.env.UPTRANS_DOWNLOAD_URL ||
   process.env.UPX_DOWNLOAD_URL ||
-  "https://github.com/KennethanCeyer/upx/releases/download/v0.1.0/upx-linux-x86_64";
+  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.3.0/uptrans-linux-x86_64";
 
 function isExecutable(filePath) {
   try {
@@ -27,6 +28,7 @@ async function resolveBundlerBinary() {
     process.env.UPTRANS_BIN,
     process.env.UPX_BIN,
     path.join(os.homedir(), ".local/bin/uptrans"),
+    path.join(cacheDir, "uptrans"),
     path.join(cacheDir, "upx"),
   ].filter(Boolean);
 
@@ -41,11 +43,11 @@ async function resolveBundlerBinary() {
   }
 
   fs.mkdirSync(cacheDir, { recursive: true });
-  const target = path.join(cacheDir, "upx");
-  console.log(`[build] downloading upx binary from ${UPX_RELEASE_URL}`);
-  const resp = await fetch(UPX_RELEASE_URL, { redirect: "follow" });
+  const target = path.join(cacheDir, "uptrans");
+  console.log(`[build] downloading uptrans binary from ${UPTRANS_RELEASE_URL}`);
+  const resp = await fetch(UPTRANS_RELEASE_URL, { redirect: "follow" });
   if (!resp.ok) {
-    throw new Error(`Failed to download upx (${resp.status} ${resp.statusText})`);
+    throw new Error(`Failed to download uptrans (${resp.status} ${resp.statusText})`);
   }
   const buf = Buffer.from(await resp.arrayBuffer());
   fs.writeFileSync(target, buf, { mode: 0o755 });
@@ -114,13 +116,12 @@ async function main() {
       "index.html",
       "--public-dir",
       "public",
-      "--no-check",
     ],
     { cwd: rootDir, stdio: "inherit" }
   );
 
   console.log("[build] emitting SSR modules via emit-js");
-  execFileSync(bundlerBin, ["emit-js", "src", "-o", ".ssr", "--no-check"], {
+  execFileSync(bundlerBin, ["emit-js", "src", "-o", ".ssr"], {
     cwd: rootDir,
     stdio: "inherit",
   });

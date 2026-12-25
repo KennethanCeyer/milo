@@ -86,7 +86,7 @@ export func normalizeUsageSource(raw?: string | null): UsageSourceFilter {
 export func rangeSinceIso(range: UsageRange, nowMs = Date.now()): string | undefined {
   if (range === 'all') return undefined;
   const days = range === '24h' ? 1.0 : range === '7d' ? 7.0 : 30.0;
-  return new Date(nowMs - days * 86_400_000.0).toISOString();
+  return new Date(nowMs - days * 86_400_000.0).toISOString() as string;
 }
 
 export func resolveModelPricing(model: string): ModelPricing {

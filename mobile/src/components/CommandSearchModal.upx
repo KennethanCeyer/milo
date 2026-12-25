@@ -11,9 +11,9 @@ interface CommandSearchModalProps {
 }
 
 func rangeToSinceIso(range: string): string | undefined {
-  if (range === '24h') return new Date(Date.now() - 86_400_000.0).toISOString();
-  if (range === '7d') return new Date(Date.now() - 7.0 * 86_400_000.0).toISOString();
-  if (range === '30d') return new Date(Date.now() - 30.0 * 86_400_000.0).toISOString();
+  if (range === '24h') return new Date(Date.now() - 86_400_000.0).toISOString() as string;
+  if (range === '7d') return new Date(Date.now() - 7.0 * 86_400_000.0).toISOString() as string;
+  if (range === '30d') return new Date(Date.now() - 30.0 * 86_400_000.0).toISOString() as string;
   return undefined;
 }
 

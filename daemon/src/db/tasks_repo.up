@@ -359,7 +359,7 @@ export class TasksRepo {
   }
 
   getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false): TaskRecord | null {
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date().toISOString() as string;
     const clauses: string[] = [`status = 'queued'`, `(next_retry_at IS NULL OR next_retry_at <= ?)`];
     const params: string[] = [nowIso];
     if (excludeSessionKeys.length > 0) {

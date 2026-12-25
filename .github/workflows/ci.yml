@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  UP_VERSION: "0.4.2"
-  UPTRANS_VERSION: "0.2.0"
+  UP_VERSION: "0.5.0"
+  UPTRANS_VERSION: "0.3.0"
 
 jobs:
   test-and-audit:
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install standalone up v0.4.2
+      - name: Install standalone up v0.5.0
         run: |
           set -euo pipefail
           curl -fsSL "https://raw.githubusercontent.com/KennethanCeyer/up/v${UP_VERSION}/install.sh" | UP_VERSION="${UP_VERSION}" sh
@@ -33,7 +33,7 @@ jobs:
           "$HOME/.local/bin/up" version --verbose
           "$HOME/.local/bin/up" env
           "$HOME/.local/bin/up" pin
-      - name: Install prebuilt uptrans v0.2.0
+      - name: Install prebuilt uptrans v0.3.0
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"

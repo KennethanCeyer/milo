@@ -331,7 +331,7 @@ curl -sS -X POST "https://milo.example.com/api/sessions/ses_core_01/diff/comment
     "kind": "text",
     "language": "toml"
   },
-  "content": "[package]\\nname = \\"milo\\"\\nversion = \\"1.0.0\\"\\n\\n[toolchain]\\nup = \\"0.4.2\\"\\n"
+  "content": "[package]\\nname = \\"milo\\"\\nversion = \\"1.0.0\\"\\n\\n[toolchain]\\nup = \\"0.5.0\\"\\n"
 }`
             },
             {

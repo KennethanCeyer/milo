@@ -326,7 +326,7 @@ export class TwoFactorManager {
     if (failedAttempts >= MAX_ATTEMPTS_BEFORE_LOCK) {
       const exponent = Math.min(6.0, failedAttempts - MAX_ATTEMPTS_BEFORE_LOCK);
       const lockMs = Math.min(MAX_LOCK_MS, BASE_LOCK_MS * Math.pow(2.0, exponent));
-      lockedUntil = new Date(this.now() + lockMs).toISOString();
+      lockedUntil = new Date(this.now() + lockMs).toISOString() as string;
       retryAfterSec = float(Math.ceil(lockMs / 1000.0));
     }
     this.db.upsertTwoFactorAttempt(fingerprint, failedAttempts, lockedUntil);

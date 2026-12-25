@@ -33,7 +33,8 @@ export func FederationLiveVisual({ theme }) {
         if typeof window === "undefined" || paused { return }
         let rafId = 0
         let last = null
-        const tick = (now) => {
+        let tick = null
+        tick = (now) => {
             if last === null {
                 last = now
             } else {
