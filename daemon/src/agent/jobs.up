@@ -217,7 +217,7 @@ export class BackgroundJobManager {
       const latest = this.readMeta(id);
       if (!latest || latest.status === 'stopped') return;
       latest.status = 'exited';
-      latest.endedAt = new Date().toISOString();
+      latest.endedAt = new Date().toISOString() as string;
       latest.exitCode = typeof code === 'number' ? code : readPersistedExitCode(exitPath).exitCode;
       latest.signal = signal ?? null;
       this.writeMeta(latest);
@@ -272,7 +272,9 @@ export class BackgroundJobManager {
       if (record.exitCode === null && persisted.exitCode !== null) {
         record.exitCode = persisted.exitCode;
       }
-      record.endedAt = record.endedAt ?? persisted.endedAt ?? new Date().toISOString();
+      if (!record.endedAt) {
+        record.endedAt = persisted.endedAt ?? (new Date().toISOString() as string);
+      }
       dirty = true;
     } else if (!alive && record.exitCode === null && record.status === 'exited') {
       const persisted = readPersistedExitCode(this.exitCodePath(id));
@@ -335,7 +337,7 @@ export class BackgroundJobManager {
     }
 
     record.status = 'stopped';
-    record.endedAt = new Date().toISOString();
+    record.endedAt = new Date().toISOString() as string;
     this.writeMeta(record);
     return this.inspectJob(id, 40);
   }

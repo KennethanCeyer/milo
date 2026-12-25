@@ -147,7 +147,7 @@ export func summarizeEvents(events: TaskEventRecord[]) {
       content += payload.text;
     } else if (type === 'tool_call' && typeof payload.name === 'string') {
       const args = payload.args as Record<string, unknown> | undefined;
-      const meta = summarizeToolArgs(payload.name, args);
+      const meta = args ? summarizeToolArgs(payload.name, args as Record<string, unknown>) : {};
       const step: ActivityStep = {
         id,
         kind: 'tool',
@@ -171,7 +171,7 @@ export func summarizeEvents(events: TaskEventRecord[]) {
       }
       if (call) {
         call.state = result?.ok === false || result?.status === 'failed' || result?.error ? 'failed' : 'done';
-        const out = extractToolOutput(result);
+        const out = extractToolOutput(result as Record<string, unknown>);
         if (out.output) call.output = out.output;
         if (out.exitCode !== undefined) call.exitCode = out.exitCode;
         if (out.durationMs !== undefined) call.durationMs = out.durationMs;

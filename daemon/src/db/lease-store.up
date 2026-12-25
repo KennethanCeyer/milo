@@ -32,7 +32,7 @@ export class WorkerLeaseStore {
     const row = this.db
       .prepare(`SELECT * FROM worker_leases WHERE lease_key = ? LIMIT 1`)
       .get(leaseKey) as Record<string, unknown> | undefined;
-    return row ? mapLeaseRow(row) : null;
+    return row ? mapLeaseRow(row as Record<string, unknown>) : null;
   }
 
   countRunningTasksOwnedBy(ownerId: string): number {
@@ -63,7 +63,7 @@ export class WorkerLeaseStore {
       const existingRow = this.db
         .prepare(`SELECT * FROM worker_leases WHERE lease_key = ? LIMIT 1`)
         .get(leaseKey) as Record<string, unknown> | undefined;
-      const existing = existingRow ? mapLeaseRow(existingRow) : null;
+      const existing = existingRow ? mapLeaseRow(existingRow as Record<string, unknown>) : null;
 
       if (existing && existing.ownerId !== input.ownerId) {
         const expiresAtMs = Date.parse(existing.expiresAt);

@@ -387,7 +387,7 @@ export class RuntimeKeyVault {
     this.unlockedByFingerprint = meta.fingerprint ?? null;
     this.unlockedByPrincipalId = meta.principalId;
     this.unlockedByLabel = meta.label;
-    this.unlockedAt = new Date().toISOString();
+    this.unlockedAt = new Date().toISOString() as string;
     if (this.vault.encryptedCodexSession) {
       this.sessionKeyBuf = sessionKey(dekCopy);
     } else if (this.vault.encryptedCodex) {
