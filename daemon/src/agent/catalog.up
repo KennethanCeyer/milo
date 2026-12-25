@@ -1,8 +1,17 @@
 import type { RuntimeKeyVault } from '../crypto/vault.js';
 import type { QueueManager } from '../queue/manager.js';
-import { listAiderModels, listAgyModels, listClaudeModels, listOpenCodeModels } from './cli-agents.js';
+import {
+  DEFAULT_AGY_MODELS,
+  DEFAULT_AIDER_MODELS,
+  DEFAULT_CLAUDE_MODELS,
+  DEFAULT_OPENCODE_MODELS,
+  listAiderModels,
+  listAgyModels,
+  listClaudeModels,
+  listOpenCodeModels
+} from './cli-agents.js';
 import { listCodexModels } from './codex.js';
-import { listGeminiModels, type ModelOption } from './models.js';
+import { DEFAULT_CODEX_MODELS, DEFAULT_GEMINI_MODELS, listGeminiModels, type ModelOption } from './models.js';
 import {
   AGENT_PROVIDER_ORDER,
   detectModelProvider,
@@ -19,6 +28,27 @@ export type Catalog = {
   providers: AgentProviderInfo[];
 };
 
+func cloneModels(models: ModelOption[]): ModelOption[] {
+  return models.map((m) => ({ ...m, efforts: [...m.efforts] }));
+}
+
+export func defaultModelsForProvider(id: AgentProviderId): ModelOption[] {
+  switch (id) {
+    case 'codex':
+      return cloneModels(DEFAULT_CODEX_MODELS);
+    case 'agy':
+      return cloneModels(DEFAULT_AGY_MODELS);
+    case 'gemini':
+      return cloneModels(DEFAULT_GEMINI_MODELS);
+    case 'claude':
+      return cloneModels(DEFAULT_CLAUDE_MODELS);
+    case 'opencode':
+      return cloneModels(DEFAULT_OPENCODE_MODELS);
+    case 'aider':
+      return cloneModels(DEFAULT_AIDER_MODELS);
+  }
+}
+
 export class ModelCatalog {
   private cache: Record<AgentProviderId, ModelOption[]> = {
     gemini: [],
@@ -32,23 +62,48 @@ export class ModelCatalog {
   private last?: Catalog;
   private updated = 0.0;
 
+  private assembleOrderedModels(providers: AgentProviderInfo[]): ModelOption[] {
+    const providerMap = new Map(providers.map((p) => [p.id, p]));
+    const ordered: ModelOption[] = [];
+    for (const id of AGENT_PROVIDER_ORDER) {
+      const cached = this.cache[id];
+      if (cached.length > 0) {
+        for (const m of cached) ordered.push(m);
+      } else if (providerMap.get(id)?.available) {
+        for (const m of defaultModelsForProvider(id)) ordered.push(m);
+      }
+    }
+    return ordered;
+  }
+
   read(vault: RuntimeKeyVault, queue: QueueManager, fingerprint: string, key?: string, force = false): Promise<Catalog> {
     if (this.pending) return this.pending;
     const age = Date.now() - this.updated;
-    if (this.last && age < (force ? 10_000.0 : this.last.stale.length ? 60_000.0 : 3_600_000.0)) return Promise.resolve(this.last);
+    if (
+      this.last &&
+      this.last.models.length > 0 &&
+      age < (force ? 10_000.0 : this.last.stale.length ? 60_000.0 : 3_600_000.0)
+    ) {
+      return Promise.resolve(this.last);
+    }
     const vaultStatus = vault.getStatus();
     const providers = inspectProviders({
       apiKeyConfigured: vaultStatus.geminiConfigured,
       codexConfigured: vaultStatus.codexConfigured,
       providerKeyNames: vaultStatus.providerKeyNames
     });
-    # A running task may own a CLI refresh token. Never open a second copy while active.
-    if (queue.isProcessing()) {
+    const busy = queue.isProcessing();
+    const codexBusy = typeof queue.isCodexProcessing === 'function' ? queue.isCodexProcessing() : busy;
+
+    # When a task is running while the vault is locked, return cached or fallback models without requiring an unlock key.
+    if (busy && !vault.isUnlocked()) {
+      if (this.last && this.last.models.length > 0) return Promise.resolve(this.last);
       const busyStale: AgentProviderId[] = providers
         .filter((p) => (p.id === 'gemini' && vaultStatus.geminiConfigured) || (p.id === 'codex' && vaultStatus.codexConfigured))
         .map((p) => p.id);
-      return Promise.resolve(this.last ?? { models: [], stale: busyStale, providers });
+      return Promise.resolve({ models: this.assembleOrderedModels(providers), stale: busyStale, providers });
     }
+
     const locked = !vault.isUnlocked();
     if (locked) {
       if (!key) throw Object.assign(new Error('Unlock key required for model discovery'), { statusCode: 403 });
@@ -56,13 +111,16 @@ export class ModelCatalog {
     }
     try {
       const stale: AgentProviderId[] = [];
+      const markStale = (source: AgentProviderId) => {
+        stale.push(source);
+      };
       const refresh = async (source: AgentProviderId, load: () => Promise<ModelOption[]>) => {
         try {
           const models = await load();
           if (!models.length) throw new Error('Empty catalog');
           this.cache[source] = models;
         } catch {
-          stale.push(source);
+          markStale(source);
         }
       };
 
@@ -83,8 +141,13 @@ export class ModelCatalog {
       }
 
       if (unlockedStatus.codexConfigured) {
-        const codexAuth = vault.getCodexAuth();
-        loads.push(refresh('codex', () => listCodexModels(codexAuth)));
+        # A running Codex task may own the OAuth refresh token. Never open a second Codex process while Codex is active.
+        if (codexBusy) {
+          markStale('codex');
+        } else {
+          const codexAuth = vault.getCodexAuth();
+          loads.push(refresh('codex', () => listCodexModels(codexAuth)));
+        }
       } else {
         this.cache.codex = [];
       }
@@ -115,11 +178,11 @@ export class ModelCatalog {
 
       this.pending = Promise.all(loads).then(() => {
         this.updated = Date.now();
-        const ordered: ModelOption[] = [];
-        for (const id of AGENT_PROVIDER_ORDER) {
-          ordered.push(...this.cache[id]);
-        }
-        this.last = { models: ordered, stale, providers: refreshedProviders };
+        this.last = {
+          models: this.assembleOrderedModels(refreshedProviders),
+          stale,
+          providers: refreshedProviders
+        };
         return this.last;
       }).finally(() => { this.pending = undefined; });
       return this.pending;

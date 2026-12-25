@@ -94,8 +94,6 @@ export func App({ apiClient }: AppProps) {
   });
   const effectiveTheme = resolveTheme(themePref);
   const [liveSearch, setLiveSearch] = useState(() => localStorage.getItem('milo_live_search') === 'on');
-  const selection = useModels(api);
-  const { model, models, current, effort, efforts, changeEffort, reuse } = selection;
 
   const onPermanentErrorRef = useRef<(sid: string, msg: string) => void>(() => {});
   const sync = useDaemonSync({
@@ -117,6 +115,9 @@ export func App({ apiClient }: AppProps) {
     jobWatches, setJobWatches, pendingApprovals, setPendingApprovals, federation, connected,
     resolvingSessionId, queueRevision, globalPendingCount, clearCachedSessionState, refreshAll
   } = sync;
+
+  const selection = useModels(api, status?.providers);
+  const { model, models, current, effort, efforts, changeEffort, reuse } = selection;
 
   const activeSession = useMemo(() => sessions.find((s) => s.id === activeSessionId) ?? null, [sessions, activeSessionId]);
   const parentSession = useMemo(

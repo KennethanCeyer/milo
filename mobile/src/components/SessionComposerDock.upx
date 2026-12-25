@@ -194,9 +194,11 @@ export func SessionComposerDock({
         {(modelUnavailable || sendError?.session === activeSession.id) && (
           <div className="send-error" role="alert">
             <i className="ri-error-warning-line" aria-hidden="true" />
-            {modelUnavailable
-              ? (modelsLoading ? 'Loading models…' : 'Model unavailable. Choose another model or refresh in Settings.')
-              : sendError?.message}
+            <span>
+              {modelUnavailable
+                ? (modelsLoading ? 'Loading models…' : 'Model unavailable. Choose another model or refresh in Settings.')
+                : sendError?.message}
+            </span>
           </div>
         )}
         <DraftFiles files={files} update={onUpdateFiles} disabled={sending} />

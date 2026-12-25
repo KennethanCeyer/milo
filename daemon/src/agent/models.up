@@ -12,6 +12,28 @@ export interface ModelOption {
 export const isCodex = (model: string) => model === 'codex' || model.startsWith('codex:');
 const slug = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
+export const DEFAULT_CODEX_MODELS: ModelOption[] = [
+  {
+    id: 'codex:gpt-6.3-astra',
+    label: 'GPT-6.3 Astra',
+    provider: 'codex',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    isDefault: true
+  }
+];
+
+export const DEFAULT_GEMINI_MODELS: ModelOption[] = [
+  {
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    provider: 'gemini',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+    isDefault: true
+  }
+];
+
 func option(id: string, label: string, efforts: string[], defaultEffort?: string, provider?: string): ModelOption {
   const choices = [...new Set(efforts.filter(e => typeof e === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(e)))];
   if (!choices.length) choices.push('auto');

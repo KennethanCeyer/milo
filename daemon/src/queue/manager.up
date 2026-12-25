@@ -803,6 +803,13 @@ export class QueueManager extends EventEmitter {
     return this.activeWorkers.size > 0;
   }
 
+  isCodexProcessing(): boolean {
+    for (const worker of this.activeWorkers.values()) {
+      if (worker.codex) return true;
+    }
+    return false;
+  }
+
   private clearRetryTimer(): void {
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);

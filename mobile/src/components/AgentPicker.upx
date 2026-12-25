@@ -35,13 +35,23 @@ func buildProviderGroups(models: ModelOption[], connected: boolean, providers?: 
 
   for (const id of AGENT_PROVIDER_ORDER) {
     const info = providerMap.get(id);
-    const choices = models.filter((m) => (m.provider ?? detectProvider(m.id)) === id);
+    const choices: ModelOption[] = models.filter((m) => (m.provider ?? detectProvider(m.id)) === id);
     const disabled =
       info !== undefined
         ? !info.available
         : id === 'codex'
           ? !connected
           : false;
+    if (choices.length === 0 && !disabled && info?.defaultModel) {
+      choices.push({
+        id: info.defaultModel,
+        label: modelLabel(info.defaultModel),
+        provider: id,
+        efforts: ['auto'],
+        defaultEffort: 'auto',
+        isDefault: true
+      });
+    }
     const statusText =
       info && !info.available
         ? info.statusDetail

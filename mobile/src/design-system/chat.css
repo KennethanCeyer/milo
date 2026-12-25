@@ -129,6 +129,18 @@
 .send-error {
   color: var(--status-danger);
   font-size: var(--text-sm);
+  line-height: 1.4;
+  align-items: flex-start;
+}
+
+.send-error > i {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.send-error > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .agent-note, .steer-label {

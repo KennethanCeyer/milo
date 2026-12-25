@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { ModelCatalog } from '../src/agent/catalog.js';
 import { codexOptions, geminiOptions, geminiThinking } from '../src/agent/models.js';
@@ -48,5 +51,46 @@ it('coalesces discovery, relocks before network I/O finishes, and rejects unsupp
   } finally {
     process.env.PATH = origPath;
     fetch.mockRestore();
+  }
+});
+
+it('returns selectable fallback and live CLI models while busy on cold start without spawning Codex during active Codex runs', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-catalog-busy-'));
+  const fakeAgy = path.join(dir, 'agy');
+  fs.writeFileSync(
+    fakeAgy,
+    `#!${process.execPath}\nif (process.argv[2] === 'models') { console.log('gemini-4-neon-high\\tGemini Neon (High)'); process.exit(0); }\n`,
+    { mode: 0o755 }
+  );
+  const fp = '2'.repeat(64);
+  const { vault, clientUnlockKeys } = createEncryptedVault('', [{ label: 'pc', fingerprint: fp }]);
+  const runtime = new RuntimeKeyVault(vault);
+  runtime.importCodex(fp, clientUnlockKeys.pc, {
+    accessToken: 'test.' + Buffer.from('{"exp":4102444800}').toString('base64url') + '.sig',
+    chatgptAccountId: 'acct-1'
+  });
+  runtime.unlock(fp, clientUnlockKeys.pc);
+
+  const origPath = process.env.PATH;
+  const origAgyBin = process.env.MILO_AGY_BIN;
+  process.env.PATH = '';
+  process.env.MILO_AGY_BIN = fakeAgy;
+  try {
+    const catalog = new ModelCatalog();
+    const codexBusyQueue = {
+      isProcessing: () => true,
+      isCodexProcessing: () => true
+    } as unknown as QueueManager;
+
+    const result = await catalog.read(runtime, codexBusyQueue, fp);
+    expect(result.stale).toEqual(['codex']);
+    expect(result.models.map((m) => m.id)).toEqual(['codex:gpt-6.3-astra', 'agy:gemini-4-neon']);
+    // Stale fallback must not poison cache-based validation for other valid Codex models.
+    expect(() => catalog.validate('codex:gpt-6.4-pro', 'high')).not.toThrow();
+  } finally {
+    process.env.PATH = origPath;
+    if (origAgyBin === undefined) delete process.env.MILO_AGY_BIN;
+    else process.env.MILO_AGY_BIN = origAgyBin;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

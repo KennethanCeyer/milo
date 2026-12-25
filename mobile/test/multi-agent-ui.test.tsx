@@ -345,4 +345,47 @@ describe('Neutral multi-agent helpers, AgentPicker, and SettingsSheet', () => {
     await waitFor(() => expect(screen.queryByTestId('twofa-confirm-btn')).not.toBeInTheDocument());
     setupSpy.mockRestore();
   });
+
+  it('recovers selectable models and auto-switches off unconfigured Gemini when /api/models returns empty while providers are ready', async () => {
+    localStorage.clear();
+    localStorage.setItem('milo_model_v1', 'gemini-4-neon');
+
+    const readyWithoutGemini = ALL_PROVIDERS.map((p) =>
+      p.id === 'codex' || p.id === 'agy'
+        ? { ...p, available: true, configured: true }
+        : { ...p, available: false, configured: false, statusDetail: 'Not configured' }
+    );
+
+    const api = new DaemonApiClient('', 'unlock-123');
+    const getModelsSpy = vi.spyOn(api, 'getModels').mockResolvedValueOnce({
+      models: [],
+      stale: ['codex'],
+      providers: readyWithoutGemini
+    });
+
+    const { result } = renderHook(() => useModels(api));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.models.map((m) => m.id)).toEqual(['codex:gpt-6.3-astra', 'agy:gemini-4-neon']);
+    expect(result.current.model).toBe('codex:gpt-6.3-astra');
+    expect(result.current.current?.id).toBe('codex:gpt-6.3-astra');
+    getModelsSpy.mockRestore();
+
+    const onChange = vi.fn();
+    render(
+      <AgentPicker
+        compact
+        model="codex:gpt-6.3-astra"
+        models={[]}
+        connected={true}
+        providers={readyWithoutGemini}
+        onChange={onChange}
+      />
+    );
+    const select = screen.getByLabelText('Model') as HTMLSelectElement;
+    const enabledOptions = Array.from(select.querySelectorAll('option')).filter((opt) => !opt.disabled);
+    expect(enabledOptions.map((opt) => opt.value)).toEqual(['codex:gpt-6.3-astra', 'agy:gemini-4-neon']);
+    fireEvent.change(select, { target: { value: 'agy:gemini-4-neon' } });
+    expect(onChange).toHaveBeenCalledWith('agy:gemini-4-neon');
+  });
 });
