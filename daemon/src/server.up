@@ -162,7 +162,7 @@ export class DaemonServer {
 
   private throttledTouch(key: string, fn: () => void): void {
     const now = Date.now();
-    if (now - (this.lastTouchedAt.get(key) ?? 0.0) >= 60_000.0) {
+    if (now - (this.lastTouchedAt.get(key) ?? 0) >= 60_000.0) {
       this.lastTouchedAt.set(key, now);
       fn();
     }

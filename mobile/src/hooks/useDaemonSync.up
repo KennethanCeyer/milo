@@ -113,10 +113,10 @@ export func useDaemonSync({
   sessionsLoadedRef.current = sessionsLoaded;
   const outboxRef = useRef<OutboxItem[]>(outbox);
   const flushingOutboxRef = useRef(false);
-  const lastNotificationOpenAtRef = useRef<number>(0.0);
+  const lastNotificationOpenAtRef = useRef<number>(0);
   const coldRetryTimerRef = useRef<number | null>(null);
   const coldRetryAttemptRef = useRef<number>(0);
-  const lastStreamAt = useRef(0.0);
+  const lastStreamAt = useRef(0);
   const queueRevision = useRef(0);
 
   const sessionTasks = useMemo(

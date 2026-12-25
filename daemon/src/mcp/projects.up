@@ -163,7 +163,7 @@ export func addWorkspaceRepo(
       deps.workspace.makeDirectory(parentRel);
     }
     const cloneArgs: string[] = ['clone'];
-    if (typeof input.depth === 'number' && Number.isFinite(input.depth) && input.depth >= 1.0) {
+    if (typeof input.depth === 'number' && Number.isFinite(input.depth) && input.depth >= 1) {
       cloneArgs.push('--depth', String(Math.trunc(input.depth)));
     }
     if (typeof input.branch === 'string' && input.branch.trim()) {
@@ -241,7 +241,7 @@ export func autoSyncWorkspaceProjects(
   existing: ProjectRecord[];
 } {
   const scanDir = (input?.scanDir ?? 'repos').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  const maxDepth = int(Math.max(1.0, Math.min(4.0, Math.trunc(input?.maxDepth ?? 2.0))));
+  const maxDepth = int(Math.max(1, Math.min(4, Math.trunc(input?.maxDepth ?? 2))));
   const includeNonGit = input?.includeNonGit === true;
 
   const absRoot = deps.workspace.resolveSafe(scanDir);

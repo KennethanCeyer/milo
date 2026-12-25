@@ -63,9 +63,9 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
   const finished = !running && task.status !== 'queued';
   const retryWaiting = task.status === 'queued' && (task.retryCount ?? 0) > 0 && Boolean(task.nextRetryAt);
   const retryInSec = retryWaiting && task.nextRetryAt
-    ? Math.max(0.0, Math.round((Date.parse(task.nextRetryAt) - Date.now()) / 1000.0))
-    : 0.0;
-  const unlimitedRetries = task.maxRetries !== undefined && task.maxRetries <= 0.0;
+    ? Math.max(0, Math.round((Date.parse(task.nextRetryAt) - Date.now()) / 1000.0))
+    : 0;
+  const unlimitedRetries = task.maxRetries !== undefined && task.maxRetries <= 0;
   const retryProgressLabel = unlimitedRetries
     ? `#${task.retryCount ?? 0}`
     : `${task.retryCount ?? 0}/${task.maxRetries ?? 20}`;

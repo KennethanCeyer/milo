@@ -65,7 +65,7 @@ export interface JobSupervisorOptions {
 }
 
 export func formatHumanDuration(totalSec: number): string {
-  const sec = int(Math.max(0.0, Math.round(totalSec)));
+  const sec = int(Math.max(0, Math.round(totalSec)));
   if (sec < 60) return `${sec}s`;
   const mins = int(sec / 60);
   const remSec = sec - mins * 60;
@@ -173,7 +173,7 @@ export class JobSupervisor {
     this.jobs = opts.jobs;
     this.queue = opts.queue;
     this.vault = opts.vault;
-    this.tickMs = Math.max(50.0, opts.tickMs ?? 10_000.0);
+    this.tickMs = Math.max(50, opts.tickMs ?? 10_000.0);
   }
 
   start(): void {
@@ -205,7 +205,7 @@ export class JobSupervisor {
       if (w.status === 'active') {
         const nextMs = Date.parse(w.nextCheckAt);
         if (Number.isFinite(nextMs)) {
-          nextCheckInSec = Math.max(0.0, Math.round((nextMs - nowMs) / 1000.0));
+          nextCheckInSec = Math.max(0, Math.round((nextMs - nowMs) / 1000.0));
         }
       }
       return { ...w, job, nextCheckInSec };
@@ -213,16 +213,16 @@ export class JobSupervisor {
   }
 
   async tick(nowMs = Date.now()): Promise<number> {
-    if (this.ticking) return 0.0;
-    if (this.queue.getLifecycleState() !== 'active') return 0.0;
+    if (this.ticking) return 0;
+    if (this.queue.getLifecycleState() !== 'active') return 0;
     this.ticking = true;
-    let wokeCount = 0.0;
+    let wokeCount = 0;
     try {
       const active = this.db.listJobWatches({ status: 'active', limit: 200 });
       for (const watch of active) {
         const woke = this.evaluateAndMaybeWake(watch, nowMs);
         if (woke) {
-          wokeCount += 1.0;
+          wokeCount += 1;
         }
       }
     } finally {
@@ -269,7 +269,7 @@ export class JobSupervisor {
       const nextMs = Date.parse(current.nextCheckAt);
       const safeNextCheckAt = Number.isFinite(nextMs) && nextMs > nowMs
         ? current.nextCheckAt
-        : new Date(nowMs + current.checkIntervalSec * 1000.0).toISOString();
+        : new Date(nowMs + current.checkIntervalSec * 1000).toISOString();
       current = this.db.updateJobWatch(current.id, {
         activeTaskId: null,
         nextCheckAt: safeNextCheckAt
@@ -318,7 +318,7 @@ export class JobSupervisor {
       if (job.status === 'stopped') {
         return { reason: 'process_stopped', detail: 'Background job was stopped.' };
       }
-      if (job.exitCode !== null && job.exitCode !== 0.0) {
+      if (job.exitCode !== null && job.exitCode !== 0) {
         return {
           reason: 'process_failed',
           detail: `Background job exited with non-zero code ${job.exitCode}.`
@@ -340,7 +340,7 @@ export class JobSupervisor {
       }
     }
 
-    if (watch.stallThresholdSec > 0.0 && job.silentSec >= watch.stallThresholdSec) {
+    if (watch.stallThresholdSec > 0 && job.silentSec >= watch.stallThresholdSec) {
       const alreadyWokeForSameStall =
         watch.lastWakeReason === 'stalled' && watch.lastLogBytes === job.logBytes && !dueScheduled;
       if (!alreadyWokeForSameStall) {
@@ -388,7 +388,7 @@ export class JobSupervisor {
       lastLogBytes: job ? job.logBytes : watch.lastLogBytes,
       lastWakeReason: reason,
       incrementCheck: true,
-      nextCheckAt: new Date(nowMs + watch.checkIntervalSec * 1000.0).toISOString()
+      nextCheckAt: new Date(nowMs + watch.checkIntervalSec * 1000).toISOString()
     })!;
 
     this.queue.notifyJobWatchesChanged();

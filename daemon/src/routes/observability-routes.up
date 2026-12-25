@@ -76,7 +76,7 @@ async func handlePolicyAndApprovalRoutes(
     const approvals = deps.db.listToolApprovals({
       status,
       sessionId: sessionId && sessionId.trim() ? sessionId.trim() : undefined,
-      limit: Number.isFinite(limitRaw) && limitRaw > 0.0 ? limitRaw : 50.0
+      limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50
     });
     sendJson(res, 200, {
       approvals,
@@ -131,7 +131,7 @@ export async func handleObservabilityAndPolicyRoutes(
       sinceIso,
       sessionId: sessionId && sessionId.trim() ? sessionId.trim() : undefined,
       projectId: projectId && projectId.trim() ? projectId.trim() : undefined,
-      limit: Number.isFinite(limitRaw) && limitRaw > 0.0 ? limitRaw : 60.0
+      limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 60
     });
     sendJson(res, 200, summary);
     return true;
@@ -152,7 +152,7 @@ export async func handleObservabilityAndPolicyRoutes(
           status: status && status.trim() ? status.trim() : null,
           since: since && since.trim() ? since.trim() : null,
           until: until && until.trim() ? until.trim() : null,
-          limit: Number.isFinite(limitRaw) && limitRaw > 0.0 ? limitRaw : 30.0
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 30
         })
       : [];
     sendJson(res, 200, { query, total: results.length, results });

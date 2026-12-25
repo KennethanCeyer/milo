@@ -175,7 +175,7 @@ export func ThinkFoldView({ task, events, steps, onOpenFile, onToast }: ThinkFol
         <ol className="think-body" id={bodyId} data-testid="think-body" ref={logRef}
           tabIndex={0} aria-label="Activity history"
           onScroll={({ currentTarget: el }) => {
-            follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 20.0;
+            follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
           }}>
           {steps.map((step) => (
             <Step key={step.id} step={step} codex={codex} running={running} onOpenFile={onOpenFile} onToast={onToast} />

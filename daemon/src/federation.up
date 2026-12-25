@@ -51,8 +51,8 @@ export interface FederationSummary {
   queuedLocalTasks: number;
 }
 
-const ONLINE_WINDOW_MS = 10.0 * 60.0 * 1000.0;
-const IDLE_WINDOW_MS = 60.0 * 60.0 * 1000.0;
+const ONLINE_WINDOW_MS = 10 * 60 * 1000;
+const IDLE_WINDOW_MS = 60 * 60 * 1000;
 
 func sanitizeHostText(raw: unknown, maxLen: int): string {
   if (typeof raw !== 'string') return '';
@@ -224,8 +224,8 @@ export func parseFederationAuditPeers(auditFilePath: string): Array<{
     const fd = fs.openSync(auditFilePath, 'r');
     try {
       const buf = Buffer.allocUnsafe(readSize);
-      const bytesRead = fs.readSync(fd, buf, 0.0, readSize, Math.max(0.0, st.size - readSize));
-      text = buf.subarray(0.0, bytesRead).toString('utf8');
+      const bytesRead = fs.readSync(fd, buf, 0, readSize, Math.max(0, st.size - readSize));
+      text = buf.subarray(0, bytesRead).toString('utf8');
     } finally {
       fs.closeSync(fd);
     }
@@ -292,11 +292,11 @@ func resolveNodeStatus(
   queuedTasks: number,
   nowMs: number
 ): FederationPeerStatus {
-  if (activeTasks > 0.0 || queuedTasks > 0.0) return 'online';
+  if (activeTasks > 0 || queuedTasks > 0) return 'online';
   if (explicitStatus === 'offline') return 'offline';
   const seenMs = Date.parse(lastSeenAt);
   if (Number.isFinite(seenMs)) {
-    const age = Math.max(0.0, nowMs - seenMs);
+    const age = Math.max(0, nowMs - seenMs);
     if (age <= ONLINE_WINDOW_MS) {
       if (explicitStatus !== null) return explicitStatus!;
       return 'online';
@@ -326,10 +326,10 @@ export func buildFederationSummary(opts: {
   const nowIso = new Date(nowMs).toISOString();
   const localHost = resolveDefaultLocalHost();
 
-  let activeLocalTasks = 0.0;
-  let queuedLocalTasks = 0.0;
-  let activeFederatedTasks = 0.0;
-  let queuedFederatedTasks = 0.0;
+  let activeLocalTasks = 0;
+  let queuedLocalTasks = 0;
+  let activeFederatedTasks = 0;
+  let queuedFederatedTasks = 0;
 
   const taskCountsByPeer = new Map<string, {
     active: number;
@@ -343,24 +343,24 @@ export func buildFederationSummary(opts: {
     const isRunning = task.status === 'running';
     const isQueued = task.status === 'queued';
     if (task.executionTarget === 'federated') {
-      if (isRunning) activeFederatedTasks += 1.0;
-      if (isQueued) queuedFederatedTasks += 1.0;
+      if (isRunning) activeFederatedTasks += 1;
+      if (isQueued) queuedFederatedTasks += 1;
       const pid = sanitizePeerId(task.peerId) ?? sanitizePeerId(task.hostName.toLowerCase()) ?? 'federated-peer';
       const cur = taskCountsByPeer.get(pid) ?? {
-        active: 0.0,
-        queued: 0.0,
+        active: 0,
+        queued: 0,
         hostName: task.hostName || formatPeerDisplayName(pid),
         hostOs: task.hostOs,
         lastSeenAt: task.startedAt ?? task.createdAt ?? nowIso
       };
-      if (isRunning) cur.active += 1.0;
-      if (isQueued) cur.queued += 1.0;
+      if (isRunning) cur.active += 1;
+      if (isQueued) cur.queued += 1;
       const taskTs = task.startedAt ?? task.createdAt ?? nowIso;
       if (taskTs > cur.lastSeenAt) cur.lastSeenAt = taskTs;
       taskCountsByPeer.set(pid, cur);
     } else {
-      if (isRunning) activeLocalTasks += 1.0;
-      if (isQueued) queuedLocalTasks += 1.0;
+      if (isRunning) activeLocalTasks += 1;
+      if (isQueued) queuedLocalTasks += 1;
     }
   }
 
@@ -371,8 +371,8 @@ export func buildFederationSummary(opts: {
     for (const discovered of parseFederationAuditPeers(opts.auditFilePath)) {
       if (discovered.peerId === localHost.peerId) continue;
       const counts = taskCountsByPeer.get(discovered.peerId);
-      const activeTasks = counts?.active ?? 0.0;
-      const queuedTasks = counts?.queued ?? 0.0;
+      const activeTasks = counts?.active ?? 0;
+      const queuedTasks = counts?.queued ?? 0;
       peerMap.set(discovered.peerId, {
         peerId: discovered.peerId,
         hostName: discovered.hostName,
@@ -393,8 +393,8 @@ export func buildFederationSummary(opts: {
   for (const peer of opts.peers) {
     if (peer.peerId === localHost.peerId) continue;
     const counts = taskCountsByPeer.get(peer.peerId);
-    const activeTasks = counts?.active ?? 0.0;
-    const queuedTasks = counts?.queued ?? 0.0;
+    const activeTasks = counts?.active ?? 0;
+    const queuedTasks = counts?.queued ?? 0;
     peerMap.set(peer.peerId, {
       peerId: peer.peerId,
       hostName: peer.hostName,
@@ -430,10 +430,10 @@ export func buildFederationSummary(opts: {
 
   const remoteNodes = Array.from(peerMap.values()).sort((a, b) => {
     const activeDiff = (b.activeTasks + b.queuedTasks) - (a.activeTasks + a.queuedTasks);
-    if (activeDiff !== 0.0) return activeDiff;
-    const rank = (s: FederationPeerStatus) => (s === 'online' ? 0.0 : s === 'idle' ? 1.0 : 2.0);
+    if (activeDiff !== 0) return activeDiff;
+    const rank = (s: FederationPeerStatus) => (s === 'online' ? 0 : s === 'idle' ? 1 : 2);
     const rankDiff = rank(a.status) - rank(b.status);
-    if (rankDiff !== 0.0) return rankDiff;
+    if (rankDiff !== 0) return rankDiff;
     return a.hostName.localeCompare(b.hostName);
   });
 

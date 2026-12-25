@@ -56,11 +56,11 @@ export func subscribeDaemonEvents(
   let currentEs: EventSource | null = null;
   let reconnectTimer: number | undefined;
   let reconnectAttempt = 0;
-  let lastEventId = 0.0;
+  let lastEventId = 0;
 
   const trackEventId = (rawId: unknown): boolean => {
-    const parsed = typeof rawId === 'string' && rawId.trim() ? Number(rawId.trim()) : 0.0;
-    if (!Number.isFinite(parsed) || parsed <= 0.0) return true;
+    const parsed = typeof rawId === 'string' && rawId.trim() ? Number(rawId.trim()) : 0;
+    if (!Number.isFinite(parsed) || parsed <= 0) return true;
     if (parsed <= lastEventId) return false;
     lastEventId = parsed;
     return true;
@@ -81,7 +81,7 @@ export func subscribeDaemonEvents(
       try { currentEs.close(); } catch { /* ignore */ }
       currentEs = null;
     }
-    const qs = lastEventId > 0.0 ? `?lastEventId=${Math.trunc(lastEventId)}` : '';
+    const qs = lastEventId > 0 ? `?lastEventId=${Math.trunc(lastEventId)}` : '';
     const es = new EventSourceCtor(`${getBaseUrl()}/api/events${qs}`) as unknown as EventSource;
     currentEs = es;
 
@@ -98,7 +98,7 @@ export func subscribeDaemonEvents(
         currentEs = null;
         if (!disposed && reconnectTimer === undefined) {
           reconnectAttempt += 1;
-          const delayMs = Math.min(15_000.0, 1000.0 * Math.pow(2.0, float(Math.min(reconnectAttempt - 1, 4))));
+          const delayMs = Math.min(15_000.0, 1000 * Math.pow(2, float(Math.min(reconnectAttempt - 1, 4))));
           reconnectTimer = window.setTimeout(() => {
             reconnectTimer = undefined;
             controller.connect();

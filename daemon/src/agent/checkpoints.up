@@ -121,7 +121,7 @@ export func hydrateHistoryFromCheckpoint(
   for (const msg of resumeCp.history) {
     history.push(msg as unknown as AgentMessage);
   }
-  const turn = Math.trunc(Math.max(0.0, Number(resumeCp.turn) || 0.0));
+  const turn = Math.trunc(Math.max(0, Number(resumeCp.turn) || 0));
   const totalAssistantText = typeof resumeCp.totalAssistantText === 'string' ? resumeCp.totalAssistantText : '';
 
   if (Array.isArray(resumeCp.pendingCalls) && resumeCp.pendingCalls.length > 0) {

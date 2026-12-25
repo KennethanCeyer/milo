@@ -104,10 +104,10 @@ export func deriveFederationSummary(
   if (!hasFederated) return null;
 
   const byPeer = new Map<string, FederationNodeInfo>();
-  let activeLocal = 0.0;
-  let queuedLocal = 0.0;
-  let activeFed = 0.0;
-  let queuedFed = 0.0;
+  let activeLocal = 0;
+  let queuedLocal = 0;
+  let activeFed = 0;
+  let queuedFed = 0;
   const nowIso = new Date().toISOString();
 
   for (const task of tasks) {
@@ -120,13 +120,13 @@ export func deriveFederationSummary(
     const isRunning = task.status === 'running';
     const isQueued = task.status === 'queued';
     if (host.isFederated) {
-      if (isRunning) activeFed += 1.0;
-      if (isQueued) queuedFed += 1.0;
+      if (isRunning) activeFed += 1;
+      if (isQueued) queuedFed += 1;
       const pid = host.peerId ?? 'federated-peer';
       const existing = byPeer.get(pid);
       if (existing) {
-        if (isRunning) existing.activeTasks += 1.0;
-        if (isQueued) existing.queuedTasks += 1.0;
+        if (isRunning) existing.activeTasks += 1;
+        if (isQueued) existing.queuedTasks += 1;
       } else {
         byPeer.set(pid, {
           peerId: pid,
@@ -134,15 +134,15 @@ export func deriveFederationSummary(
           hostOs: host.hostOs,
           executionTarget: 'federated',
           status: 'online',
-          activeTasks: isRunning ? 1.0 : 0.0,
-          queuedTasks: isQueued ? 1.0 : 0.0,
+          activeTasks: isRunning ? 1 : 0,
+          queuedTasks: isQueued ? 1 : 0,
           lastSeenAt: task.startedAt ?? task.createdAt ?? nowIso,
           isLocal: false
         });
       }
     } else {
-      if (isRunning) activeLocal += 1.0;
-      if (isQueued) queuedLocal += 1.0;
+      if (isRunning) activeLocal += 1;
+      if (isQueued) queuedLocal += 1;
     }
   }
 

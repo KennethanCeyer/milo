@@ -93,8 +93,8 @@ export class CompletionPush {
   notifySecurityAlert(alert: SecurityAlertInput, cooldownMs = 60_000.0): boolean {
     const now = Date.now();
     const key = alert.dedupeKey || `${alert.category}:${alert.reason ?? ''}:${alert.source ?? ''}`;
-    const lastSent = this.alertCooldowns.get(key) ?? 0.0;
-    if (cooldownMs > 0.0 && now - lastSent < cooldownMs) {
+    const lastSent = this.alertCooldowns.get(key) ?? 0;
+    if (cooldownMs > 0 && now - lastSent < cooldownMs) {
       return false;
     }
     this.alertCooldowns.set(key, now);

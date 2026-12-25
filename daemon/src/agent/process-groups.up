@@ -3,12 +3,12 @@ import { isProcessAlive, killProcessGroup } from './jobs.js';
 const trackedProcessGroups = new Set<number>();
 
 export func registerChildProcessGroup(pid: number | undefined): void {
-  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0.0) return;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
   trackedProcessGroups.add(pid);
 }
 
 export func unregisterChildProcessGroup(pid: number | undefined): void {
-  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0.0) return;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
   trackedProcessGroups.delete(pid);
 }
 
@@ -16,10 +16,10 @@ export func getTrackedProcessGroups(): number[] {
   return Array.from(trackedProcessGroups);
 }
 
-export async func terminateProcessGroup(pid: number, graceMs = 1000.0): Promise<void> {
-  if (!Number.isInteger(pid) || pid <= 0.0) return;
+export async func terminateProcessGroup(pid: number, graceMs = 1000): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) return;
   killProcessGroup(pid, 'SIGTERM');
-  const deadline = Date.now() + Math.max(50.0, graceMs);
+  const deadline = Date.now() + Math.max(50, graceMs);
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
       break;
@@ -35,7 +35,7 @@ export async func terminateProcessGroup(pid: number, graceMs = 1000.0): Promise<
   trackedProcessGroups.delete(pid);
 }
 
-export async func terminateAllTrackedProcessGroups(graceMs = 1000.0): Promise<number> {
+export async func terminateAllTrackedProcessGroups(graceMs = 1000): Promise<number> {
   const pids = Array.from(trackedProcessGroups);
   if (pids.length === 0) return 0;
   await Promise.all(pids.map((pid) => terminateProcessGroup(pid, graceMs)));

@@ -14,15 +14,15 @@ import {
 } from './types.js';
 
 func round1(n: number): number {
-  if (!Number.isFinite(n)) return 0.0;
+  if (!Number.isFinite(n)) return 0;
   return Number(n.toFixed(1));
 }
 
 func percentile(sorted: number[], pct: number): number {
   const count = Number(sorted.length);
-  if (count <= 0.0) return 0.0;
+  if (count <= 0) return 0;
   const rank = Number(Math.ceil((pct / 100.0) * count));
-  const idx = Math.min(count - 1.0, Math.max(0.0, rank - 1.0));
+  const idx = Math.min(count - 1, Math.max(0, rank - 1));
   return Number(Math.round(sorted[Math.trunc(idx)]));
 }
 
@@ -48,12 +48,12 @@ export class MetricsRepo {
     const projectName = (input.projectName ?? '').trim() || 'General';
     const sessionTitle = (input.sessionTitle ?? '').trim() || 'General';
     const authSource = input.authSource === 'oauth' ? 'oauth' : 'api_key';
-    const inputTokens = Math.max(0.0, Math.trunc(input.inputTokens));
-    const outputTokens = Math.max(0.0, Math.trunc(input.outputTokens));
-    const thoughtTokens = Math.max(0.0, Math.trunc(input.thoughtTokens ?? 0.0));
-    const cachedTokens = Math.max(0.0, Math.trunc(input.cachedTokens ?? 0.0));
+    const inputTokens = Math.max(0, Math.trunc(input.inputTokens));
+    const outputTokens = Math.max(0, Math.trunc(input.outputTokens));
+    const thoughtTokens = Math.max(0, Math.trunc(input.thoughtTokens ?? 0));
+    const cachedTokens = Math.max(0, Math.trunc(input.cachedTokens ?? 0));
     const totalTokens = Math.max(inputTokens + outputTokens + thoughtTokens, Math.trunc(input.totalTokens));
-    const estimatedCostUsd = Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0.0 ? input.estimatedCostUsd : 0.0;
+    const estimatedCostUsd = Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0 ? input.estimatedCostUsd : 0;
     const provider = input.provider.trim() || 'gemini';
     const model = input.model.trim() || 'unknown';
 
@@ -91,8 +91,8 @@ export class MetricsRepo {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
-      ? Math.max(1.0, Math.min(10_000.0, Math.trunc(opts.limit)))
-      : 5000.0;
+      ? Math.max(1, Math.min(10_000.0, Math.trunc(opts.limit)))
+      : 5000;
     params.push(limit);
 
     const rows = this.db
@@ -135,7 +135,7 @@ export class MetricsRepo {
     const taskId = this.resolveExistingId('tasks', input.taskId);
     const sessionId = this.resolveExistingId('sessions', input.sessionId);
     const projectId = this.resolveExistingId('projects', input.projectId);
-    const durationMs = Math.max(0.0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0.0));
+    const durationMs = Math.max(0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0));
     const errorSummary = input.errorSummary && input.errorSummary.trim() ? input.errorSummary.trim().slice(0, 300) : null;
 
     const info = this.db
@@ -177,8 +177,8 @@ export class MetricsRepo {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
-      ? Math.max(1.0, Math.min(10_000.0, Math.trunc(opts.limit)))
-      : 2000.0;
+      ? Math.max(1, Math.min(10_000.0, Math.trunc(opts.limit)))
+      : 2000;
     params.push(limit);
 
     const rows = this.db
@@ -231,7 +231,7 @@ export class MetricsRepo {
       }
     }
     const taskWhere = taskClauses.length > 0 ? `WHERE ${taskClauses.join(' AND ')}` : '';
-    const taskLimit = Math.max(1.0, Math.min(200.0, Math.trunc(opts?.limit ?? 60.0)));
+    const taskLimit = Math.max(1, Math.min(200, Math.trunc(opts?.limit ?? 60)));
     taskParams.push(taskLimit);
 
     const taskRows = this.db
@@ -258,21 +258,21 @@ export class MetricsRepo {
   ): ObservabilitySummaryResponse {
     const usageByTask = new Map<string, { tokens: number; cost: number }>();
     const dailyMap = new Map<string, { requests: number; tokens: number; cost: number; toolCalls: number; toolOk: number; toolDurSum: number }>();
-    let totalTokens = 0.0;
-    let totalCost = 0.0;
+    let totalTokens = 0;
+    let totalCost = 0;
 
     for (const u of usageRows) {
       totalTokens += u.totalTokens;
       totalCost += u.estimatedCostUsd;
       if (u.taskId) {
-        const prev = usageByTask.get(u.taskId) ?? { tokens: 0.0, cost: 0.0 };
+        const prev = usageByTask.get(u.taskId) ?? { tokens: 0, cost: 0 };
         prev.tokens += u.totalTokens;
         prev.cost += u.estimatedCostUsd;
         usageByTask.set(u.taskId, prev);
       }
       const day = u.createdAt.slice(0, 10);
-      const d = dailyMap.get(day) ?? { requests: 0.0, tokens: 0.0, cost: 0.0, toolCalls: 0.0, toolOk: 0.0, toolDurSum: 0.0 };
-      d.requests += 1.0;
+      const d = dailyMap.get(day) ?? { requests: 0, tokens: 0, cost: 0, toolCalls: 0, toolOk: 0, toolDurSum: 0 };
+      d.requests += 1;
       d.tokens += u.totalTokens;
       d.cost += u.estimatedCostUsd;
       dailyMap.set(day, d);
@@ -281,49 +281,49 @@ export class MetricsRepo {
     const toolByTask = new Map<string, { calls: number; ok: number; durSum: number }>();
     const toolAccMap = new Map<string, { category: ToolCategory; calls: number; ok: number; err: number; denied: number; durations: number[] }>();
     const allToolDurations: number[] = [];
-    let toolOkTotal = 0.0;
+    let toolOkTotal = 0;
 
     for (const t of toolRows) {
       allToolDurations.push(t.durationMs);
-      if (t.status === 'ok') toolOkTotal += 1.0;
+      if (t.status === 'ok') toolOkTotal += 1;
       if (t.taskId) {
-        const prev = toolByTask.get(t.taskId) ?? { calls: 0.0, ok: 0.0, durSum: 0.0 };
-        prev.calls += 1.0;
-        if (t.status === 'ok') prev.ok += 1.0;
+        const prev = toolByTask.get(t.taskId) ?? { calls: 0, ok: 0, durSum: 0 };
+        prev.calls += 1;
+        if (t.status === 'ok') prev.ok += 1;
         prev.durSum += t.durationMs;
         toolByTask.set(t.taskId, prev);
       }
-      const acc = toolAccMap.get(t.toolName) ?? { category: t.category, calls: 0.0, ok: 0.0, err: 0.0, denied: 0.0, durations: [] };
-      acc.calls += 1.0;
+      const acc = toolAccMap.get(t.toolName) ?? { category: t.category, calls: 0, ok: 0, err: 0, denied: 0, durations: [] };
+      acc.calls += 1;
       if (t.status === 'ok') {
-        acc.ok += 1.0;
+        acc.ok += 1;
       } else if (t.status === 'denied') {
-        acc.denied += 1.0;
+        acc.denied += 1;
       } else {
-        acc.err += 1.0;
+        acc.err += 1;
       }
       acc.durations.push(t.durationMs);
       toolAccMap.set(t.toolName, acc);
 
       const day = t.createdAt.slice(0, 10);
-      const d = dailyMap.get(day) ?? { requests: 0.0, tokens: 0.0, cost: 0.0, toolCalls: 0.0, toolOk: 0.0, toolDurSum: 0.0 };
-      d.toolCalls += 1.0;
-      if (t.status === 'ok') d.toolOk += 1.0;
+      const d = dailyMap.get(day) ?? { requests: 0, tokens: 0, cost: 0, toolCalls: 0, toolOk: 0, toolDurSum: 0 };
+      d.toolCalls += 1;
+      if (t.status === 'ok') d.toolOk += 1;
       d.toolDurSum += t.durationMs;
       dailyMap.set(day, d);
     }
 
     allToolDurations.sort((a, b) => a - b);
     const totalDurCount = Number(allToolDurations.length);
-    const avgToolLatencyMs = totalDurCount > 0.0
-      ? Math.round(allToolDurations.reduce((s, x) => s + x, 0.0) / totalDurCount)
-      : 0.0;
+    const avgToolLatencyMs = totalDurCount > 0
+      ? Math.round(allToolDurations.reduce((s, x) => s + x, 0) / totalDurCount)
+      : 0;
 
     const tools: ObservabilityToolStats[] = Array.from(toolAccMap.entries())
       .map(([toolName, acc]) => {
         const sorted = [...acc.durations].sort((a, b) => a - b);
         const sCount = Number(sorted.length);
-        const avg = sCount > 0.0 ? Math.round(sorted.reduce((s, x) => s + x, 0.0) / sCount) : 0.0;
+        const avg = sCount > 0 ? Math.round(sorted.reduce((s, x) => s + x, 0) / sCount) : 0;
         return {
           toolName,
           category: acc.category,
@@ -331,9 +331,9 @@ export class MetricsRepo {
           okCount: acc.ok,
           errorCount: acc.err,
           deniedCount: acc.denied,
-          successRatePct: acc.calls > 0.0 ? round1((acc.ok / acc.calls) * 100.0) : 100.0,
+          successRatePct: acc.calls > 0 ? round1((acc.ok / acc.calls) * 100) : 100,
           avgLatencyMs: avg,
-          p95LatencyMs: percentile(sorted, 95.0)
+          p95LatencyMs: percentile(sorted, 95)
         };
       })
       .sort((a, b) => b.calls - a.calls || b.avgLatencyMs - a.avgLatencyMs);
@@ -346,25 +346,25 @@ export class MetricsRepo {
         totalTokens: d.tokens,
         estimatedCostUsd: Number(d.cost.toFixed(6)),
         toolCalls: d.toolCalls,
-        toolSuccessRatePct: d.toolCalls > 0.0 ? round1((d.toolOk / d.toolCalls) * 100.0) : 100.0,
-        avgToolLatencyMs: d.toolCalls > 0.0 ? Math.round(d.toolDurSum / d.toolCalls) : 0.0
+        toolSuccessRatePct: d.toolCalls > 0 ? round1((d.toolOk / d.toolCalls) * 100) : 100,
+        avgToolLatencyMs: d.toolCalls > 0 ? Math.round(d.toolDurSum / d.toolCalls) : 0
       }));
 
-    let completedTasks = 0.0;
-    let failedTasks = 0.0;
+    let completedTasks = 0;
+    let failedTasks = 0;
     const taskTimeline: ObservabilityTaskTimelineItem[] = taskRows.map((r) => {
       const id = String(r.id);
       const st = asTaskStatus(r.status);
       if (st === 'completed') {
-        completedTasks += 1.0;
+        completedTasks += 1;
       } else if (st === 'failed') {
-        failedTasks += 1.0;
+        failedTasks += 1;
       }
-      const u = usageByTask.get(id) ?? { tokens: 0.0, cost: 0.0 };
-      const tm = toolByTask.get(id) ?? { calls: 0.0, ok: 0.0, durSum: 0.0 };
+      const u = usageByTask.get(id) ?? { tokens: 0, cost: 0 };
+      const tm = toolByTask.get(id) ?? { calls: 0, ok: 0, durSum: 0 };
       const startedMs = r.started_at ? Date.parse(String(r.started_at)) : Date.parse(String(r.created_at));
       const completedMs = r.completed_at ? Date.parse(String(r.completed_at)) : startedMs;
-      const durationMs = Number.isFinite(completedMs - startedMs) && completedMs >= startedMs ? completedMs - startedMs : 0.0;
+      const durationMs = Number.isFinite(completedMs - startedMs) && completedMs >= startedMs ? completedMs - startedMs : 0;
       return {
         taskId: id,
         sessionId: r.session_id ? String(r.session_id) : null,
@@ -377,8 +377,8 @@ export class MetricsRepo {
         totalTokens: u.tokens,
         estimatedCostUsd: Number(u.cost.toFixed(6)),
         toolCalls: tm.calls,
-        toolSuccessRatePct: tm.calls > 0.0 ? round1((tm.ok / tm.calls) * 100.0) : 100.0,
-        avgToolLatencyMs: tm.calls > 0.0 ? Math.round(tm.durSum / tm.calls) : 0.0,
+        toolSuccessRatePct: tm.calls > 0 ? round1((tm.ok / tm.calls) * 100) : 100,
+        avgToolLatencyMs: tm.calls > 0 ? Math.round(tm.durSum / tm.calls) : 0,
         durationMs,
         createdAt: String(r.created_at),
         completedAt: r.completed_at ? String(r.completed_at) : null
@@ -393,11 +393,11 @@ export class MetricsRepo {
         tasks: Number(taskTimeline.length),
         completedTasks,
         failedTasks,
-        taskSuccessRatePct: terminal > 0.0 ? round1((completedTasks / terminal) * 100.0) : 100.0,
+        taskSuccessRatePct: terminal > 0 ? round1((completedTasks / terminal) * 100) : 100,
         toolCalls: totalToolCount,
-        toolSuccessRatePct: totalToolCount > 0.0 ? round1((toolOkTotal / totalToolCount) * 100.0) : 100.0,
+        toolSuccessRatePct: totalToolCount > 0 ? round1((toolOkTotal / totalToolCount) * 100) : 100,
         avgToolLatencyMs,
-        p95ToolLatencyMs: percentile(allToolDurations, 95.0),
+        p95ToolLatencyMs: percentile(allToolDurations, 95),
         totalTokens,
         estimatedCostUsd: Number(totalCost.toFixed(6))
       },

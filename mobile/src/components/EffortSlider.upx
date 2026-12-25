@@ -51,9 +51,9 @@ func TouchTicks({ efforts, index, onChange }: {
         onPointerMove={event => {
           const touch = drag.current;
           if (!touch || touch.id !== event.pointerId || !event.buttons || !touch.step) return;
-          if (!touch.moved && Math.abs(touch.start - event.clientX) < 5.0) return;
+          if (!touch.moved && Math.abs(touch.start - event.clientX) < 5) return;
           touch.moved = true;
-          const next = int(Math.min(float(last), Math.max(0.0, float(Math.round((event.clientX - touch.left) / touch.step)))));
+          const next = int(Math.min(float(last), Math.max(0, float(Math.round((event.clientX - touch.left) / touch.step)))));
           if (next === touch.current) return;
           touch.current = next;
           touch.checked = !touch.checked;
@@ -78,7 +78,7 @@ export func EffortSlider({ value, onChange, compact, efforts, onClose }: EffortS
     label: effortLabel(id),
     description: descriptions[id] ?? 'Model-specific reasoning level'
   }));
-  const index = int(Math.max(0.0, float(options.findIndex((option) => option.id === value))));
+  const index = int(Math.max(0, float(options.findIndex((option) => option.id === value))));
 
   return (
     <StepSlider

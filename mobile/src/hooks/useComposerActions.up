@@ -92,7 +92,7 @@ export func useComposerActions({
   const updateFiles = useCallback((next: File[]) => {
     const sid = routeStateRef.current.route.sessionId;
     if (!sid) return;
-    if (next.length > 6 || next.some((f) => !f.size) || next.reduce((n, f) => n + f.size, 0.0) > float(maxBytes)) {
+    if (next.length > 6 || next.some((f) => !f.size) || next.reduce((n, f) => n + f.size, 0) > float(maxBytes)) {
       setSendError({ session: sid, message: 'Choose up to 6 non-empty files, 10 MB total.' });
       return;
     }

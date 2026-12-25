@@ -167,7 +167,7 @@ export async func handleInternalRoute(
     try {
       const body = await readJsonBody(req, 4096);
       if (typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)) {
-        timeoutMs = Math.max(500.0, Math.min(25_000.0, body.timeoutMs));
+        timeoutMs = Math.max(500, Math.min(25_000.0, body.timeoutMs));
       }
     } catch {
       # Allow empty POST body
@@ -194,12 +194,12 @@ export async func handleInternalRoute(
     }
     res.setHeader('Cache-Control', 'private, no-store');
     let allowIdleTakeover = false;
-    let retryMs = 0.0;
+    let retryMs = 0;
     try {
       const body = await readJsonBody(req, 4096);
       allowIdleTakeover = Boolean(body.allowIdleTakeover);
       if (typeof body.retryMs === 'number' && Number.isFinite(body.retryMs)) {
-        retryMs = Math.max(0.0, Math.min(10_000.0, body.retryMs));
+        retryMs = Math.max(0, Math.min(10_000.0, body.retryMs));
       }
     } catch {
       # Allow empty POST body

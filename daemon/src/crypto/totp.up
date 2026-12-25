@@ -3,12 +3,12 @@ import QRCode from 'qrcode';
 import type { DaemonDatabase } from '../db/database.js';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-const DEFAULT_PERIOD_SEC = 30.0;
-const DEFAULT_DIGITS = 6.0;
-const DEFAULT_WINDOW = 1.0;
+const DEFAULT_PERIOD_SEC = 30;
+const DEFAULT_DIGITS = 6;
+const DEFAULT_WINDOW = 1;
 const PENDING_TTL_MS = 600_000.0;
 const SESSION_TTL_MS = 43_200_000.0;
-const MAX_ATTEMPTS_BEFORE_LOCK = 5.0;
+const MAX_ATTEMPTS_BEFORE_LOCK = 5;
 const BASE_LOCK_MS = 60_000.0;
 const MAX_LOCK_MS = 900_000.0;
 const SCRYPT_N = 16384;
@@ -109,8 +109,8 @@ export func base32Decode(input: string): Buffer {
   return Buffer.from(bytes);
 }
 
-export func generateTotpSecret(byteLength = 20.0): string {
-  const len = int(Math.max(16.0, Math.min(64.0, Math.trunc(byteLength))));
+export func generateTotpSecret(byteLength = 20): string {
+  const len = int(Math.max(16, Math.min(64, Math.trunc(byteLength))));
   return base32Encode(crypto.randomBytes(len));
 }
 
@@ -142,7 +142,7 @@ export func computeHotp(secretBase32: string, counter: number, opts?: TotpOption
   const key = base32Decode(secretBase32);
   const counterBuf = Buffer.alloc(8);
   const hi = Math.floor(counter / 4294967296.0);
-  const lo = Math.floor(counter - float(hi) * 4294967296.0);
+  const lo = Math.floor(counter - float(hi) * 4294967296);
   counterBuf.writeUInt32BE(hi >>> 0, 0);
   counterBuf.writeUInt32BE(lo >>> 0, 4);
 
@@ -154,13 +154,13 @@ export func computeHotp(secretBase32: string, counter: number, opts?: TotpOption
     ((hmac[offset + 1] & 0xff) << 16) |
     ((hmac[offset + 2] & 0xff) << 8) |
     (hmac[offset + 3] & 0xff);
-  const mod = int(Math.pow(10.0, digits));
+  const mod = int(Math.pow(10, digits));
   return String(binCode % mod).padStart(int(digits), '0');
 }
 
 export func generateTotp(secretBase32: string, nowMs = Date.now(), opts?: TotpOptions): string {
   const period = opts?.period ?? DEFAULT_PERIOD_SEC;
-  const step = float(Math.floor(nowMs / (period * 1000.0)));
+  const step = float(Math.floor(nowMs / (period * 1000)));
   return computeHotp(secretBase32, step, opts);
 }
 
@@ -175,7 +175,7 @@ export func verifyTotpCode(
   secretBase32: string,
   rawCode: string,
   nowMs = Date.now(),
-  lastUsedStep = -1.0,
+  lastUsedStep = -1,
   opts?: TotpOptions & { window?: number }
 ): { valid: boolean; matchedStep: number | null; replayed: boolean } {
   const digits = opts?.digits ?? DEFAULT_DIGITS;
@@ -187,13 +187,13 @@ export func verifyTotpCode(
     return { valid: false, matchedStep: null, replayed: false };
   }
 
-  const currentStep = Math.floor(nowMs / (period * 1000.0));
+  const currentStep = Math.floor(nowMs / (period * 1000));
   let matchedStep: number | null = null;
   let replayed = false;
 
   for (let delta = -window; delta <= window; delta++) {
     const step = float(currentStep + delta);
-    if (step < 0.0) continue;
+    if (step < 0) continue;
     const expected = computeHotp(secretBase32, step, hotpOpts);
     if (constantTimeStringEqual(expected, clean)) {
       if (step <= lastUsedStep) {
@@ -310,7 +310,7 @@ export class TwoFactorManager {
     const lockedMs = Date.parse(attempt.lockedUntil);
     const now = this.now();
     if (Number.isFinite(lockedMs) && lockedMs > now) {
-      const retryAfterSec = Math.max(1.0, Math.ceil((lockedMs - now) / 1000.0));
+      const retryAfterSec = Math.max(1, Math.ceil((lockedMs - now) / 1000.0));
       throw Object.assign(
         new Error(`Too many failed 2FA attempts. Try again in ${retryAfterSec}s.`),
         { statusCode: 429, retryAfterSec }
@@ -320,12 +320,12 @@ export class TwoFactorManager {
 
   private recordFailure(fingerprint: string): { failedAttempts: number; lockedUntil: string | null; retryAfterSec: number } {
     const prev = this.db.getTwoFactorAttempt(fingerprint);
-    const failedAttempts = (prev?.failedAttempts ?? 0.0) + 1.0;
+    const failedAttempts = (prev?.failedAttempts ?? 0) + 1;
     let lockedUntil: string | null = null;
-    let retryAfterSec = 0.0;
+    let retryAfterSec = 0;
     if (failedAttempts >= MAX_ATTEMPTS_BEFORE_LOCK) {
-      const exponent = Math.min(6.0, failedAttempts - MAX_ATTEMPTS_BEFORE_LOCK);
-      const lockMs = Math.min(MAX_LOCK_MS, BASE_LOCK_MS * Math.pow(2.0, exponent));
+      const exponent = Math.min(6, failedAttempts - MAX_ATTEMPTS_BEFORE_LOCK);
+      const lockMs = Math.min(MAX_LOCK_MS, BASE_LOCK_MS * Math.pow(2, exponent));
       lockedUntil = new Date(this.now() + lockMs).toISOString() as string;
       retryAfterSec = float(Math.ceil(lockMs / 1000.0));
     }
@@ -395,7 +395,7 @@ export class TwoFactorManager {
     const counts = this.db.countRecoveryCodes();
     const attempt = this.db.getTwoFactorAttempt(fingerprint);
     const now = this.now();
-    const lockedMs = attempt?.lockedUntil ? Date.parse(attempt.lockedUntil) : 0.0;
+    const lockedMs = attempt?.lockedUntil ? Date.parse(attempt.lockedUntil) : 0;
     const isLocked = Number.isFinite(lockedMs) && lockedMs > now;
     const enabled = Boolean(cfg?.enabled && cfg?.secret);
     const pendingValid = Boolean(
@@ -413,7 +413,7 @@ export class TwoFactorManager {
       totalRecoveryCodes: counts.total,
       enabledAt: cfg?.enabledAt ?? null,
       lockedUntil: isLocked ? attempt!.lockedUntil : null,
-      retryAfterSec: isLocked ? Math.max(1.0, Math.ceil((lockedMs - now) / 1000.0)) : 0.0,
+      retryAfterSec: isLocked ? Math.max(1, Math.ceil((lockedMs - now) / 1000.0)) : 0,
       hasPendingSetup: pendingValid
     };
   }
@@ -486,10 +486,10 @@ export class TwoFactorManager {
       throw Object.assign(new Error('Pending 2FA setup expired. Start setup again.'), { statusCode: 400 });
     }
 
-    const check = verifyTotpCode(cfg.pendingSecret, input.code, this.now(), -1.0);
+    const check = verifyTotpCode(cfg.pendingSecret, input.code, this.now(), -1);
     if (!check.valid || check.matchedStep === null) {
       const fail = this.recordFailure(input.fingerprint);
-      if (fail.retryAfterSec > 0.0) {
+      if (fail.retryAfterSec > 0) {
         throw Object.assign(
           new Error(`Invalid verification code. Locked for ${fail.retryAfterSec}s.`),
           { statusCode: 429, retryAfterSec: fail.retryAfterSec }
@@ -552,7 +552,7 @@ export class TwoFactorManager {
       const reason = check.replayed
         ? 'This 2FA code was already used. Wait for the next 30-second code.'
         : 'Invalid 2FA code.';
-      if (fail.retryAfterSec > 0.0) {
+      if (fail.retryAfterSec > 0) {
         throw Object.assign(new Error(`${reason} Locked for ${fail.retryAfterSec}s.`), {
           statusCode: 429,
           retryAfterSec: fail.retryAfterSec
@@ -580,7 +580,7 @@ export class TwoFactorManager {
     }
 
     const fail = this.recordFailure(fingerprint);
-    if (fail.retryAfterSec > 0.0) {
+    if (fail.retryAfterSec > 0) {
       throw Object.assign(
         new Error(`Invalid ${allowRecovery ? '2FA or recovery' : '2FA'} code. Locked for ${fail.retryAfterSec}s.`),
         { statusCode: 429, retryAfterSec: fail.retryAfterSec }
@@ -629,7 +629,7 @@ export class TwoFactorManager {
     }
     if (matchedId === null) {
       const fail = this.recordFailure(input.fingerprint);
-      if (fail.retryAfterSec > 0.0) {
+      if (fail.retryAfterSec > 0) {
         throw Object.assign(new Error(`Invalid recovery code. Locked for ${fail.retryAfterSec}s.`), {
           statusCode: 429,
           retryAfterSec: fail.retryAfterSec

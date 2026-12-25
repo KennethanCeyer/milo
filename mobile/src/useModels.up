@@ -82,8 +82,8 @@ export func meetsModelMinimum(id: string) {
   const version = /^(gemini|codex:gpt)-(\d+)(?:\.(\d+))?(?:[.-]|$)/i.exec(id);
   if (!version) return false;
   const major = Number(version[2]);
-  if (version[1].toLowerCase() === 'gemini') return major >= 4.0;
-  return major > 6.0 || (major === 6.0 && Number(version[3] ?? '0') >= 3.0);
+  if (version[1].toLowerCase() === 'gemini') return major >= 4;
+  return major > 6 || (major === 6 && Number(version[3] ?? '0') >= 3);
 }
 
 func resolveSelection(id: string, models: ModelOption[], providers?: AgentProviderInfo[]) {

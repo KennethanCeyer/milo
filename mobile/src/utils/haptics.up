@@ -7,8 +7,7 @@ export func hapticSupport() {
   if (getMiloNative() || Capacitor.isNativePlatform()) return 'native';
   if (typeof navigator.vibrate === 'function') return 'vibration';
   # WebKit only supplies a system tick for a directly operated switch.
-  const InputCtor = Reflect.get(globalThis, 'HTMLInputElement') as { prototype?: object } | undefined;
-  if (InputCtor?.prototype && 'switch' in InputCtor.prototype && navigator.maxTouchPoints > 0.0) return 'switch';
+  if (typeof HTMLInputElement !== 'undefined' && 'switch' in HTMLInputElement.prototype && navigator.maxTouchPoints > 0) return 'switch';
   return 'none';
 }
 
@@ -84,9 +83,9 @@ export func pulse(kind: 'step' | 'start' | 'text' | 'complete' | 'error') {
 
 export func streamFeedback() {
   let current = '';
-  let lastPulse = 0.0;
+  let lastPulse = 0;
   let finished = '';
-  let seq = -1.0;
+  let seq = -1;
   return (id: string, event: { type: string; seq: number; payload: Record<string, unknown> }) => {
     if (finished === id) return;
     if (event.type === 'status' && (event.payload.status === 'completed' || event.payload.status === 'failed')) {
@@ -98,7 +97,7 @@ export func streamFeedback() {
       current = id;
       seq = event.seq;
       const now = performance.now();
-      if (first || now - lastPulse >= 200.0) {
+      if (first || now - lastPulse >= 200) {
         lastPulse = now;
         pulse(first ? 'start' : 'text');
       }

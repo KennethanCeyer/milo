@@ -467,7 +467,7 @@ async func runCliSubprocess(params: {
   onLine: (line: string) => void;
 }): Promise<{ exitCode: number | null; stderr: string }> {
   params.signal.throwIfAborted();
-  const timeoutMs = params.timeoutMs ?? 30.0 * 60_000.0;
+  const timeoutMs = params.timeoutMs ?? 30 * 60_000.0;
 
   return new Promise<{ exitCode: number | null; stderr: string }>((resolve, reject) => {
     const child = spawn(params.bin, params.args, {
@@ -498,7 +498,7 @@ async func runCliSubprocess(params: {
     let timer: NodeJS.Timeout | null = null;
     const armInactivityTimer = () => {
       if (timer) clearTimeout(timer);
-      if (timeoutMs <= 0.0) return;
+      if (timeoutMs <= 0) return;
       timer = setTimeout(() => {
         timedOut = true;
         stopChild();
@@ -561,8 +561,8 @@ func extractClaudeUsage(raw: unknown): TokenUsageMetrics | null {
     output_tokens: obj.output_tokens,
     reasoning_tokens: obj.reasoning_tokens,
     cached_input_tokens:
-      (typeof obj.cache_read_input_tokens === 'number' ? obj.cache_read_input_tokens : 0.0) +
-      (typeof obj.cache_creation_input_tokens === 'number' ? obj.cache_creation_input_tokens : 0.0)
+      (typeof obj.cache_read_input_tokens === 'number' ? obj.cache_read_input_tokens : 0) +
+      (typeof obj.cache_creation_input_tokens === 'number' ? obj.cache_creation_input_tokens : 0)
   });
   return direct;
 }
@@ -592,7 +592,7 @@ export async func runAgy(workspace: WorkspaceManager, task: CliAgentTaskParams):
     } else {
       args.push('--dangerously-skip-permissions');
     }
-    if (task.timeoutMs && task.timeoutMs > 0.0) {
+    if (task.timeoutMs && task.timeoutMs > 0) {
       args.push('--print-timeout', `${Math.max(1.0, Math.ceil(task.timeoutMs / 1000.0))}s`);
     }
     if (rawModel) {
@@ -647,7 +647,7 @@ export async func runAgy(workspace: WorkspaceManager, task: CliAgentTaskParams):
           }
           const stepType = String(su.step_type ?? '');
           const state = String(su.state ?? '');
-          const stepIdx = typeof su.step_index === 'number' ? su.step_index : -1.0;
+          const stepIdx = typeof su.step_index === 'number' ? su.step_index : -1;
 
           if (typeof su.thought_delta === 'string' && su.thought_delta.length > 0) {
             task.callbacks.onThoughtDelta(su.thought_delta);
@@ -661,8 +661,8 @@ export async func runAgy(workspace: WorkspaceManager, task: CliAgentTaskParams):
             const toolInfo = (su.tool_info && typeof su.tool_info === 'object' ? su.tool_info : {}) as Record<string, unknown>;
             const toolName = String(su.tool_name ?? toolInfo.name ?? 'tool');
             const toolParams = (toolInfo.parameters && typeof toolInfo.parameters === 'object' ? toolInfo.parameters : {}) as Record<string, unknown>;
-            if (stepIdx < 0.0 || !seenToolSteps.has(stepIdx)) {
-              if (stepIdx >= 0.0) seenToolSteps.add(stepIdx);
+            if (stepIdx < 0 || !seenToolSteps.has(stepIdx)) {
+              if (stepIdx >= 0) seenToolSteps.add(stepIdx);
               task.callbacks.onToolCall(toolName, toolParams);
             }
             if (state === 'DONE') {
@@ -1065,8 +1065,8 @@ export func parseAiderTokenLine(line: string): TokenUsageMetrics | null {
   const inputTokens = scale(m[1], m[2]);
   const outputTokens = scale(m[3], m[4]);
   const totalTokens = inputTokens + outputTokens;
-  if (totalTokens <= 0.0) return null;
-  return { inputTokens, outputTokens, thoughtTokens: 0.0, cachedTokens: 0.0, totalTokens };
+  if (totalTokens <= 0) return null;
+  return { inputTokens, outputTokens, thoughtTokens: 0, cachedTokens: 0, totalTokens };
 }
 
 export async func runAider(workspace: WorkspaceManager, task: CliAgentTaskParams): Promise<void> {

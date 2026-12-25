@@ -301,9 +301,9 @@ export async func handleQueueAndPlatformRoutes(
     const limit = Number(url.searchParams.get('limit') ?? '100');
     const sessionId = url.searchParams.get('sessionId') ?? undefined;
     const recentCompletedRaw = Number(url.searchParams.get('includeRecentCompleted') ?? '0');
-    const includeRecentCompleted = Number.isFinite(recentCompletedRaw) && recentCompletedRaw > 0.0 ? recentCompletedRaw : 0.0;
+    const includeRecentCompleted = Number.isFinite(recentCompletedRaw) && recentCompletedRaw > 0 ? recentCompletedRaw : 0;
     sendJson(res, 200, {
-      tasks: deps.queue.listTasks(Number.isFinite(limit) ? limit : 100.0, sessionId, includeRecentCompleted),
+      tasks: deps.queue.listTasks(Number.isFinite(limit) ? limit : 100, sessionId, includeRecentCompleted),
       activeTaskId: deps.queue.getActiveTaskId(),
       activeTaskIds: deps.queue.getActiveTaskIds(),
       concurrency: deps.queue.getConcurrencyConfig(),

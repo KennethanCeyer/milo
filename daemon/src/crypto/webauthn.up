@@ -105,7 +105,7 @@ export func parseCookies(cookieHeader: string | undefined): Record<string, strin
   return out;
 }
 
-export func buildSessionCookie(token: string | null, maxAgeSec = 604800.0): string {
+export func buildSessionCookie(token: string | null, maxAgeSec = 604800): string {
   if (!token) {
     return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
   }
@@ -558,7 +558,7 @@ export func verifyWebAuthnAuthentication(input: VerifyAuthenticationInput): Veri
 
   # Strict signCount replay protection: if either stored or incoming counter is non-zero,
   # incoming counter MUST strictly exceed storedSignCount (cloned authenticator detection).
-  if ((input.storedSignCount > 0.0 || parsed.signCount > 0.0) && parsed.signCount <= input.storedSignCount) {
+  if ((input.storedSignCount > 0 || parsed.signCount > 0) && parsed.signCount <= input.storedSignCount) {
     throw new Error('WebAuthn signCount replay detected');
   }
 
@@ -568,9 +568,9 @@ export func verifyWebAuthnAuthentication(input: VerifyAuthenticationInput): Veri
   const keyObj = crypto.createPublicKey(input.publicKeyPem);
 
   let ok = false;
-  if (input.algorithm === -7.0 || input.algorithm === -257.0) {
+  if (input.algorithm === -7 || input.algorithm === -257) {
     ok = crypto.verify('sha256', signedPayload, keyObj, sigBuf);
-  } else if (input.algorithm === -8.0) {
+  } else if (input.algorithm === -8) {
     ok = crypto.verify(null, signedPayload, keyObj, sigBuf);
   } else {
     throw new Error(`Unsupported WebAuthn algorithm: ${input.algorithm}`);

@@ -108,9 +108,9 @@ async func handlePasskeyLogin(deps: AuthRouteDeps, req: http.IncomingMessage, re
 
   const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
   const session = deps.db.createAuthSession({
-    idHash: sessionHash, principalId, principalLabel: cred.label, scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 604800.0
+    idHash: sessionHash, principalId, principalLabel: cred.label, scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 604800
   });
-  res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800.0));
+  res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800));
   deps.db.logAudit(sha256Hex(principalId), cred.label, 'passkey_login', `cred=${cred.id.slice(0, 12)}`);
   sendJson(res, 200, {
     authenticated: true,
@@ -211,8 +211,8 @@ async func handlePasskeyRegister(
   }
   if (inviteCodeHash) {
     const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
-    deps.db.createAuthSession({ idHash: sessionHash, principalId, principalLabel: cred.label, scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 604800.0 });
-    res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800.0));
+    deps.db.createAuthSession({ idHash: sessionHash, principalId, principalLabel: cred.label, scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 604800 });
+    res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 604800));
   }
   deps.db.logAudit(auth ? auth.fingerprint : sha256Hex(principalId), auth ? auth.clientCn : cred.label, 'passkey_register', `${cred.label}:${cred.id.slice(0, 12)}`);
   sendJson(res, 201, {
@@ -291,8 +291,8 @@ export async func handlePreAuthRoutes(
       deps.vault.unlockWithPassphrase(passphrase);
       const principalId = 'recovery:primary';
       const { raw: sessionRaw, hash: sessionHash } = mintOpaqueSecret(32);
-      const session = deps.db.createAuthSession({ idHash: sessionHash, principalId, principalLabel: 'Emergency Recovery', scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 3600.0 });
-      res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 3600.0));
+      const session = deps.db.createAuthSession({ idHash: sessionHash, principalId, principalLabel: 'Emergency Recovery', scopes: [...ALL_AUTH_SCOPES], ttlSeconds: 3600 });
+      res.setHeader('Set-Cookie', buildSessionCookie(sessionRaw, 3600));
       deps.db.logAudit(sha256Hex(principalId), 'Emergency Recovery', 'auth_recovery_unlock', 'passphrase');
       deps.queue.triggerWorker();
       void deps.supervisor?.tick();
@@ -543,10 +543,10 @@ export async func handleProtectedAuthAndVaultRoutes(
     let expiresAt: string | null = null;
     if (body.ttlDays !== null && body.ttlDays !== undefined && body.ttlDays !== 0) {
       const days = Number(body.ttlDays);
-      if (!Number.isFinite(days) || days < 1.0 || days > 3650.0) { sendJson(res, 400, { error: 'ttlDays must be between 1 and 3650' }); return true; }
-      expiresAt = new Date(Date.now() + Math.trunc(days) * 86400.0 * 1000.0).toISOString() as string;
+      if (!Number.isFinite(days) || days < 1 || days > 3650) { sendJson(res, 400, { error: 'ttlDays must be between 1 and 3650' }); return true; }
+      expiresAt = new Date(Date.now() + Math.trunc(days) * 86400 * 1000).toISOString() as string;
     } else if (body.ttlDays === undefined) {
-      expiresAt = new Date(Date.now() + 90.0 * 86400.0 * 1000.0).toISOString() as string;
+      expiresAt = new Date(Date.now() + 90 * 86400 * 1000).toISOString() as string;
     }
     const minted = mintDeviceToken();
     const record = deps.db.createDeviceToken({ id: minted.id, label, tokenHash: minted.tokenHash, scopes, createdBy: auth.principalId, expiresAt });

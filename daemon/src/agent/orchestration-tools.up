@@ -23,7 +23,7 @@ import {
 } from './inter-session.js';
 import type { BackgroundJobManager } from './jobs.js';
 
-export const MAX_AGENT_ENQUEUES_PER_TASK: number = 50.0;
+export const MAX_AGENT_ENQUEUES_PER_TASK: number = 50;
 
 export interface SessionQueueOrchestrator {
   listProjects: () => ProjectRecord[];
@@ -116,8 +116,8 @@ func execListSessions(args: Record<string, unknown>, ctx: ToolExecutionContext):
   const queue = ctx.queue!;
   const filter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
   const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
-    ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit)))
-    : 50.0;
+    ? Math.max(1, Math.min(200, Math.trunc(args.limit)))
+    : 50;
   const allProjects = queue.listProjects();
   const projects = filter
     ? allProjects.filter((p) => p.name.toLowerCase().includes(filter) || p.directory.toLowerCase().includes(filter))
@@ -269,7 +269,7 @@ func execListQueueTasks(args: Record<string, unknown>, ctx: ToolExecutionContext
   const projectFilter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
   const statusFilter = typeof args.status === 'string' && args.status.trim() ? args.status.trim().toLowerCase() : 'all';
   const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
-    ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit))) : 50.0;
+    ? Math.max(1, Math.min(200, Math.trunc(args.limit))) : 50;
 
   const sessionsById = new Map<string, SessionRecord>();
   for (const s of queue.listSessions()) sessionsById.set(s.id, s);

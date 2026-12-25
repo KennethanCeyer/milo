@@ -60,7 +60,7 @@ export class ModelCatalog {
   };
   private pending?: Promise<Catalog>;
   private last?: Catalog;
-  private updated = 0.0;
+  private updated = 0;
 
   private assembleOrderedModels(providers: AgentProviderInfo[]): ModelOption[] {
     const providerMap = new Map(providers.map((p) => [p.id, p]));

@@ -215,10 +215,10 @@ export async func listLiveFederationPeers(opts?: {
   execFileFn?: FederationExecFileFn;
   binPath?: string;
 }): Promise<string[]> {
-  const timeoutSec = Math.max(5.0, Math.min(30.0, opts?.timeoutSec ?? 10.0));
+  const timeoutSec = Math.max(5, Math.min(30, opts?.timeoutSec ?? 10));
   const res = await runMiloFedCommand(['peers'], {
     dataDir: opts?.dataDir,
-    timeoutMs: Math.trunc(timeoutSec * 1000.0),
+    timeoutMs: Math.trunc(timeoutSec * 1000),
     execFileFn: opts?.execFileFn,
     binPath: opts?.binPath
   });
@@ -241,10 +241,10 @@ export async func invokeFederationCall(input: {
   if (!ALLOWED_CALL_ACTIONS.has(action)) {
     throw new Error(`Unsupported federation action: ${action}`);
   }
-  const timeoutSec = Math.max(5.0, Math.min(120.0, Math.trunc(input.timeoutSec ?? 25.0)));
+  const timeoutSec = Math.max(5, Math.min(120, Math.trunc(input.timeoutSec ?? 25)));
   const res = await runMiloFedCommand(['call', peer, action, '--timeout', String(timeoutSec)], {
     dataDir: input.dataDir,
-    timeoutMs: Math.trunc((timeoutSec + 25.0) * 1000.0),
+    timeoutMs: Math.trunc((timeoutSec + 25) * 1000),
     execFileFn: input.execFileFn,
     binPath: input.binPath
   });
@@ -280,7 +280,7 @@ export async func invokeFederationSession(input: {
   if (!ALLOWED_FED_MODES.has(mode)) {
     throw new Error(`Unsupported federation mode: ${mode}`);
   }
-  const timeoutSec = Math.max(30.0, Math.min(3600.0, Math.trunc(input.timeoutSec ?? 600.0)));
+  const timeoutSec = Math.max(30, Math.min(3600, Math.trunc(input.timeoutSec ?? 600)));
   const wait = input.wait !== false;
 
   const args = [
@@ -299,10 +299,10 @@ export async func invokeFederationSession(input: {
     args.push('--no-wait');
   }
 
-  const execTimeoutSec = wait ? timeoutSec + 40.0 : 65.0;
+  const execTimeoutSec = wait ? timeoutSec + 40 : 65;
   const res = await runMiloFedCommand(args, {
     dataDir: input.dataDir,
-    timeoutMs: Math.trunc(execTimeoutSec * 1000.0),
+    timeoutMs: Math.trunc(execTimeoutSec * 1000),
     execFileFn: input.execFileFn,
     binPath: input.binPath
   });
@@ -323,10 +323,10 @@ export async func invokeFederationSessionStatus(input: {
 }): Promise<Record<string, unknown>> {
   const peer = validateFederationPeerId(input.peer);
   const sessionId = validateFederationSessionId(input.sessionId);
-  const timeoutSec = Math.max(5.0, Math.min(60.0, Math.trunc(input.timeoutSec ?? 25.0)));
+  const timeoutSec = Math.max(5, Math.min(60, Math.trunc(input.timeoutSec ?? 25)));
   const res = await runMiloFedCommand(['status', peer, sessionId, '--timeout', String(timeoutSec)], {
     dataDir: input.dataDir,
-    timeoutMs: Math.trunc((timeoutSec + 25.0) * 1000.0),
+    timeoutMs: Math.trunc((timeoutSec + 25) * 1000),
     execFileFn: input.execFileFn,
     binPath: input.binPath
   });
@@ -343,10 +343,10 @@ export async func invokeFederationSessionStop(input: {
 }): Promise<Record<string, unknown>> {
   const peer = validateFederationPeerId(input.peer);
   const sessionId = validateFederationSessionId(input.sessionId);
-  const timeoutSec = Math.max(5.0, Math.min(60.0, Math.trunc(input.timeoutSec ?? 25.0)));
+  const timeoutSec = Math.max(5, Math.min(60, Math.trunc(input.timeoutSec ?? 25)));
   const res = await runMiloFedCommand(['stop', peer, sessionId, '--timeout', String(timeoutSec)], {
     dataDir: input.dataDir,
-    timeoutMs: Math.trunc((timeoutSec + 25.0) * 1000.0),
+    timeoutMs: Math.trunc((timeoutSec + 25) * 1000),
     execFileFn: input.execFileFn,
     binPath: input.binPath
   });
@@ -408,7 +408,7 @@ export class FederationHubSync {
       });
 
       const existingById = new Map(this.opts.db.listFederationPeers().map((p) => [p.peerId, p]));
-      const probeRefreshMs = Math.max(60_000.0, this.opts.probeRefreshMs ?? 5.0 * 60.0 * 1000.0);
+      const probeRefreshMs = Math.max(60_000.0, this.opts.probeRefreshMs ?? 5 * 60 * 1000);
       const nowMs = Date.now();
       const synced: string[] = [];
       const offline: string[] = [];
@@ -416,7 +416,7 @@ export class FederationHubSync {
 
       for (const peerId of livePeers) {
         const existing = existingById.get(peerId);
-        const lastProbe = this.lastProbeAt.get(peerId) ?? 0.0;
+        const lastProbe = this.lastProbeAt.get(peerId) ?? 0;
         const needsProbe = !existing || !existing.arch || existing.agents.length === 0 || (nowMs - lastProbe) >= probeRefreshMs;
 
         let hostOs = existing?.hostOs ?? normalizeHostOs(undefined, 'federated', peerId);

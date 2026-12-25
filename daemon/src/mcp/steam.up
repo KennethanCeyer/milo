@@ -194,7 +194,7 @@ export function parseSteamAppInfoOutput(rawOutput: string, appId: string): Parse
         result.branches[branchName] = {
           buildid: typeof b.buildid === 'string' ? b.buildid : '',
           timeupdated: Number.isFinite(ts) ? ts : undefined,
-          timeupdatedIso: ts != null && Number.isFinite(ts) && ts !== 0.0 ? new Date(ts * 1000.0).toISOString() : undefined,
+          timeupdatedIso: ts != null && Number.isFinite(ts) && ts !== 0 ? new Date(ts * 1000).toISOString() : undefined,
           description: typeof b.description === 'string' ? b.description : undefined,
           pwdrequired: b.pwdrequired === '1' || b.pwdrequired === 'true'
         };

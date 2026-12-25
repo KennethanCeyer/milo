@@ -126,9 +126,9 @@ const BASENAME_INFO: Record<string, { kind: FileKind; mime: string; lang: string
 func isLikelyTextFile(absPath: string): boolean {
   try {
     const stat = fs.statSync(absPath);
-    if (!stat.isFile() || stat.size > 2.0 * 1024.0 * 1024.0) return false;
-    if (stat.size === 0.0) return true;
-    const len = int(Math.min(stat.size, 4096.0));
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return false;
+    if (stat.size === 0) return true;
+    const len = int(Math.min(stat.size, 4096));
     const buf = Buffer.allocUnsafe(len);
     const fd = fs.openSync(absPath, 'r');
     try {

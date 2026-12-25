@@ -26,7 +26,7 @@ export class AuthStore {
   }): WebAuthnCredentialRecord {
     const now = new Date().toISOString();
     const transports = Array.isArray(input.transports) ? input.transports.map(String) : [];
-    const signCount = Number.isFinite(input.signCount) ? Math.max(0.0, Math.trunc(input.signCount!)) : 0.0;
+    const signCount = Number.isFinite(input.signCount) ? Math.max(0, Math.trunc(input.signCount!)) : 0;
     this.db
       .prepare(
         `INSERT INTO webauthn_credentials (id, label, public_key_pem, algorithm, sign_count, transports_json, prf_supported, created_at)
@@ -66,11 +66,11 @@ export class AuthStore {
     if (typeof prfSupported === 'boolean') {
       this.db
         .prepare(`UPDATE webauthn_credentials SET sign_count = ?, prf_supported = ?, last_used_at = ? WHERE id = ?`)
-        .run(Math.max(0.0, Math.trunc(signCount)), prfSupported ? 1 : 0, now, id);
+        .run(Math.max(0, Math.trunc(signCount)), prfSupported ? 1 : 0, now, id);
     } else {
       this.db
         .prepare(`UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?`)
-        .run(Math.max(0.0, Math.trunc(signCount)), now, id);
+        .run(Math.max(0, Math.trunc(signCount)), now, id);
     }
   }
 
@@ -79,7 +79,7 @@ export class AuthStore {
     const res = this.db
       .prepare(`UPDATE webauthn_credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
       .run(now, id);
-    return Number(res.changes) > 0.0;
+    return Number(res.changes) > 0;
   }
 
   createAuthChallenge(input: {
@@ -90,7 +90,7 @@ export class AuthStore {
   }): AuthChallengeRecord {
     const nowMs = Date.now();
     const id = `chg_${crypto.randomBytes(12).toString('hex')}`;
-    const ttlMs = Math.max(30.0, Math.min(3600.0, Math.trunc(input.ttlSeconds ?? 300.0))) * 1000.0;
+    const ttlMs = Math.max(30, Math.min(3600, Math.trunc(input.ttlSeconds ?? 300))) * 1000;
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     # opportunistic cleanup of stale challenges
     this.db.prepare(`DELETE FROM auth_challenges WHERE expires_at < ?`).run(new Date(nowMs - 60_000.0).toISOString());
@@ -122,7 +122,7 @@ export class AuthStore {
     const res = this.db
       .prepare(`UPDATE auth_challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
       .run(now, id);
-    if (Number(res.changes) === 0.0) return null;
+    if (Number(res.changes) === 0) return null;
     let metadata: Record<string, unknown> = {};
     if (row.metadata_json) {
       try { metadata = JSON.parse(String(row.metadata_json)) as Record<string, unknown>; } catch { /* ignore */ }
@@ -146,7 +146,7 @@ export class AuthStore {
   }): AuthSessionRecord {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
-    const ttlMs = Math.max(300.0, Math.trunc(input.ttlSeconds ?? 604800.0)) * 1000.0;
+    const ttlMs = Math.max(300, Math.trunc(input.ttlSeconds ?? 604800)) * 1000;
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     this.db
       .prepare(
@@ -200,7 +200,7 @@ export class AuthStore {
     const res = this.db
       .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE id_hash = ? AND revoked_at IS NULL`)
       .run(now, idHash);
-    return Number(res.changes) > 0.0;
+    return Number(res.changes) > 0;
   }
 
   revokeAuthSessionsByPrincipal(principalId: string): number {
@@ -263,7 +263,7 @@ export class AuthStore {
     const res = this.db
       .prepare(`UPDATE device_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
       .run(now, id);
-    return Number(res.changes) > 0.0;
+    return Number(res.changes) > 0;
   }
 
   createAuthInvite(input: {
@@ -275,7 +275,7 @@ export class AuthStore {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const id = `inv_${crypto.randomBytes(8).toString('hex')}`;
-    const ttlMs = Math.max(60.0, Math.min(86400.0, Math.trunc(input.ttlSeconds ?? 600.0))) * 1000.0;
+    const ttlMs = Math.max(60, Math.min(86400, Math.trunc(input.ttlSeconds ?? 600))) * 1000;
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     this.db
       .prepare(
@@ -312,7 +312,7 @@ export class AuthStore {
     const res = this.db
       .prepare(`UPDATE auth_invites SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
       .run(now, String(row.id));
-    if (Number(res.changes) === 0.0) return null;
+    if (Number(res.changes) === 0) return null;
     return { ...this.mapAuthInvite(row), consumedAt: now };
   }
 
@@ -329,7 +329,7 @@ export class AuthStore {
     const res = this.db
       .prepare(`UPDATE auth_invites SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
       .run(now, id);
-    return Number(res.changes) > 0.0;
+    return Number(res.changes) > 0;
   }
 
   private mapWebAuthnCredential(r: Record<string, unknown>): WebAuthnCredentialRecord {
@@ -344,7 +344,7 @@ export class AuthStore {
       algorithm: Number(r.algorithm),
       signCount: Number(r.sign_count ?? 0),
       transports,
-      prfSupported: Number(r.prf_supported ?? 0) === 1.0,
+      prfSupported: Number(r.prf_supported ?? 0) === 1,
       createdAt: String(r.created_at),
       lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
       revokedAt: r.revoked_at ? String(r.revoked_at) : null

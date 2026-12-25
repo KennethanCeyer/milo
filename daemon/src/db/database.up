@@ -98,7 +98,7 @@ export class DaemonDatabase {
     }
     const envBusyRaw = process.env.MILO_DB_BUSY_TIMEOUT_MS ?? process.env.AGY_DB_BUSY_TIMEOUT_MS;
     const envBusy = envBusyRaw ? Number(envBusyRaw) : Number.NaN;
-    const busyTimeoutMs = opts?.busyTimeoutMs ?? (Number.isFinite(envBusy) && envBusy > 0.0 ? envBusy : DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
+    const busyTimeoutMs = opts?.busyTimeoutMs ?? (Number.isFinite(envBusy) && envBusy > 0 ? envBusy : DEFAULT_SQLITE_BUSY_TIMEOUT_MS);
     this.db = new DatabaseSync(dbPath);
     initializeDatabaseSchema(this.db, busyTimeoutMs);
     this.authStore = new AuthStore(this.db);

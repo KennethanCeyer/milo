@@ -106,7 +106,7 @@ async func handleQueueMcpTools(
     return { handled: true, result: task };
   }
   if (name === 'agent_list_queue') {
-    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit))) : 50.0;
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.min(200, Math.trunc(args.limit))) : 50;
     const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : undefined;
     const projectFilter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
     const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : 'all';
@@ -221,7 +221,7 @@ export async func tryCallSessionOrProjectMcpTool(
     if (!deps.db) throw new Error('Sessions database is unavailable');
     const filter = typeof args.project === 'string' ? args.project.trim().toLowerCase() : '';
     const filterProjectId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
-    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1.0, Math.min(200.0, Math.trunc(args.limit))) : 50.0;
+    const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.min(200, Math.trunc(args.limit))) : 50;
     const byProj = filterProjectId ? deps.db.listSessions().filter((s) => s.projectId === filterProjectId) : deps.db.listSessions();
     const sessions = filter
       ? byProj.filter((s) => s.projectName.toLowerCase().includes(filter) || s.projectDirectory.toLowerCase().includes(filter) || s.title.toLowerCase().includes(filter))

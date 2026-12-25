@@ -229,7 +229,7 @@ export func SessionComposerDock({
           onFocus={onComposerFocus}
           onChange={(e) => onComposerChange(e.target.value)}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229.0 || e.repeat) return;
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
             if (e.key !== 'Enter' || e.shiftKey) return;
             if (e.altKey && !e.ctrlKey && !e.metaKey) {
               e.preventDefault();

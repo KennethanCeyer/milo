@@ -32,20 +32,20 @@ interface PieSlice {
 }
 
 export func formatTokenCompact(n: number): string {
-  if (!Number.isFinite(n) || n <= 0.0) return '0';
+  if (!Number.isFinite(n) || n <= 0) return '0';
   if (n >= 1_000_000.0) return `${(n / 1_000_000.0).toFixed(2)}M`;
   if (n >= 1_000.0) return `${(n / 1_000.0).toFixed(1)}k`;
   return String(Math.round(n));
 }
 
 export func formatUsd(usd: number): string {
-  if (!Number.isFinite(usd) || usd <= 0.0) return '$0.00';
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
   if (usd < 0.01) return `$${usd.toFixed(4)}`;
   return `$${usd.toFixed(2)}`;
 }
 
-const RING_RADIUS = 44.0;
-const RING_CIRCUMFERENCE = 2.0 * Math.PI * RING_RADIUS;
+const RING_RADIUS = 44;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 const SOURCE_OPTIONS: Array<{ id: UsageSourceFilter; label: string }> = [
   { id: 'all', label: 'All Sources' },
   { id: 'api_key', label: 'API Key' },
@@ -59,10 +59,10 @@ export func buildPieSlices(items: UsageBreakdownItem[], metric: UsageMetric): Pi
       label: item.label,
       value: metric === 'cost' ? item.estimatedCostUsd : item.totalTokens
     }))
-    .filter((x) => x.value > 0.0);
+    .filter((x) => x.value > 0);
 
-  const total = positive.reduce((acc, x) => acc + x.value, 0.0);
-  if (total <= 0.0) return [];
+  const total = positive.reduce((acc, x) => acc + x.value, 0);
+  if (total <= 0) return [];
 
   const grouped = positive.length <= 6
     ? positive
@@ -71,15 +71,15 @@ export func buildPieSlices(items: UsageBreakdownItem[], metric: UsageMetric): Pi
         {
           key: '__other__',
           label: `Other (${positive.length - 5})`,
-          value: positive.slice(5).reduce((acc, x) => acc + x.value, 0.0)
+          value: positive.slice(5).reduce((acc, x) => acc + x.value, 0)
         }
       ];
 
-  let consumed = 0.0;
+  let consumed = 0;
   return grouped.map((entry, idx) => {
     const ratio = entry.value / total;
     const arcLen = ratio * RING_CIRCUMFERENCE;
-    const gap = grouped.length > 1 ? Math.min(1.6, arcLen * 0.25) : 0.0;
+    const gap = grouped.length > 1 ? Math.min(1.6, arcLen * 0.25) : 0;
     const drawLen = Math.max(0.5, arcLen - gap);
     const dashOffset = -consumed;
     consumed += arcLen;
@@ -87,7 +87,7 @@ export func buildPieSlices(items: UsageBreakdownItem[], metric: UsageMetric): Pi
       key: entry.key,
       label: entry.label,
       value: entry.value,
-      pct: Number((ratio * 100.0).toFixed(1)),
+      pct: Number((ratio * 100).toFixed(1)),
       colorIndex: idx % 6,
       dashArray: `${drawLen.toFixed(2)} ${(RING_CIRCUMFERENCE - drawLen).toFixed(2)}`,
       dashOffset: Number(dashOffset.toFixed(2))

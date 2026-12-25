@@ -47,8 +47,8 @@ export class CheckpointsRepo {
     historyJson?: string | null;
   }): TaskStepSnapshotRecord {
     const now = new Date().toISOString();
-    const stepIndex = Math.max(0.0, Math.trunc(input.stepIndex));
-    const turn = Math.max(0.0, Math.trunc(input.turn));
+    const stepIndex = Math.max(0, Math.trunc(input.stepIndex));
+    const turn = Math.max(0, Math.trunc(input.turn));
     const toolName = input.toolName ? input.toolName.trim().slice(0, 80) : null;
     const summary = input.summary.trim().slice(0, 300);
     const assistantText = input.assistantText.slice(-4000);
@@ -142,16 +142,16 @@ export class CheckpointsRepo {
     const sourceSessionId = meta?.sourceSessionId ?? null;
     const sourceTaskId = meta?.sourceTaskId ?? null;
     const hopDepth =
-      typeof meta?.hopDepth === 'number' && Number.isFinite(meta.hopDepth) && meta.hopDepth > 0.0
+      typeof meta?.hopDepth === 'number' && Number.isFinite(meta.hopDepth) && meta.hopDepth > 0
         ? Math.trunc(meta.hopDepth)
-        : 0.0;
+        : 0;
     this.db
       .prepare(`
         INSERT INTO steering_messages (id, task_id, content, source_session_id, source_task_id, hop_depth, applied, created_at, client_request_id)
         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
       `)
       .run(id, taskId, content, sourceSessionId, sourceTaskId, hopDepth, now, cleanReqId);
-    if (hopDepth > 0.0) {
+    if (hopDepth > 0) {
       this.db
         .prepare(`UPDATE tasks SET injection_depth = MAX(COALESCE(injection_depth, 0), ?) WHERE id = ?`)
         .run(hopDepth, taskId);
@@ -209,7 +209,7 @@ export class CheckpointsRepo {
       sourceSessionId: r.source_session_id ? String(r.source_session_id) : null,
       sourceTaskId: r.source_task_id ? String(r.source_task_id) : null,
       hopDepth: Number(r.hop_depth ?? 0),
-      applied: Number(r.applied) === 1.0,
+      applied: Number(r.applied) === 1,
       createdAt: String(r.created_at),
       appliedAt: r.applied_at ? String(r.applied_at) : null
     };

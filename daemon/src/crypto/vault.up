@@ -76,13 +76,13 @@ func deriveHandoffKey(secret: string, salt: Buffer): Buffer {
 # scrypt N=131072, r=8, p=1 (~128 MB) in production; overridable in unit tests via MILO_VAULT_SCRYPT_N
 func getScryptCost(): number {
   const envN = Number(process.env.MILO_VAULT_SCRYPT_N ?? '');
-  if (Number.isInteger(envN) && envN >= 1024.0 && envN <= 262144.0) {
+  if (Number.isInteger(envN) && envN >= 1024 && envN <= 262144) {
     const n = int(envN);
     if ((n & (n - 1)) === 0) {
       return envN;
     }
   }
-  return 131072.0;
+  return 131072;
 }
 
 func sessionKey(dek: Buffer): Buffer {

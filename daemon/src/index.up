@@ -76,7 +76,7 @@ async func main(): Promise<void> {
   const runner = new AgentRunner({
     workspace,
     jobs,
-    streamInactivityTimeoutMs: Number.isFinite(streamInactivityTimeoutRaw) && streamInactivityTimeoutRaw >= 0.0
+    streamInactivityTimeoutMs: Number.isFinite(streamInactivityTimeoutRaw) && streamInactivityTimeoutRaw >= 0
       ? streamInactivityTimeoutRaw
       : 180_000.0,
     failoverModels
@@ -91,14 +91,14 @@ async func main(): Promise<void> {
     workspaceDir,
     defaultModel,
     autoLockOnDrain,
-    maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7,
+    maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0 ? Math.trunc(maxConcurrentSessions) : 7,
     allowConcurrentCodex,
-    defaultMaxTaskRetries: Number.isFinite(maxTaskRetriesRaw) && maxTaskRetriesRaw >= 0.0 ? Math.trunc(maxTaskRetriesRaw) : 0,
-    retryMaxDelayMs: Number.isFinite(retryMaxDelayRaw) && retryMaxDelayRaw >= 1000.0 ? retryMaxDelayRaw : 300_000.0,
+    defaultMaxTaskRetries: Number.isFinite(maxTaskRetriesRaw) && maxTaskRetriesRaw >= 0 ? Math.trunc(maxTaskRetriesRaw) : 0,
+    retryMaxDelayMs: Number.isFinite(retryMaxDelayRaw) && retryMaxDelayRaw >= 1000 ? retryMaxDelayRaw : 300_000.0,
     federationAuditPath: path.join(dataDir, '.local', 'state', 'milo-federation', 'audit.jsonl'),
     slotPort: port,
     startInStandby,
-    workerLeaseTtlMs: Number.isFinite(workerLeaseTtlRaw) && workerLeaseTtlRaw >= 1000.0 ? workerLeaseTtlRaw : 30_000.0
+    workerLeaseTtlMs: Number.isFinite(workerLeaseTtlRaw) && workerLeaseTtlRaw >= 1000 ? workerLeaseTtlRaw : 30_000.0
   });
   const supervisorTickMs = Number(getEnvFirst(['MILO_SUPERVISOR_TICK_MS', 'AGY_SUPERVISOR_TICK_MS'], '10000'));
   const supervisor = new JobSupervisor({
@@ -106,7 +106,7 @@ async func main(): Promise<void> {
     jobs,
     queue,
     vault,
-    tickMs: Number.isFinite(supervisorTickMs) && supervisorTickMs >= 1000.0 ? supervisorTickMs : 10_000.0
+    tickMs: Number.isFinite(supervisorTickMs) && supervisorTickMs >= 1000 ? supervisorTickMs : 10_000.0
   });
   if (queue.getLifecycleState() === 'active') {
     supervisor.start();
@@ -189,7 +189,7 @@ async func main(): Promise<void> {
 
   let bound: { host: string; port: number };
   if (upliftBin && trustedProxySecret) {
-    const upstreamPort = Math.trunc(Number(getEnvFirst(['MILO_UPSTREAM_PORT', 'AGY_UPSTREAM_PORT'], String(port + 100.0))));
+    const upstreamPort = Math.trunc(Number(getEnvFirst(['MILO_UPSTREAM_PORT', 'AGY_UPSTREAM_PORT'], String(port + 100))));
     const workers = Number(getEnvFirst(['MILO_WORKERS', 'AGY_WORKERS'], '2'));
     const backendBound = await server.listen(upstreamPort, '127.0.0.1');
     upliftEdge = new UpliftEdgeProcess();
@@ -197,7 +197,7 @@ async func main(): Promise<void> {
       binPath: upliftBin,
       host,
       port,
-      workers: Number.isFinite(workers) && workers > 0.0 ? Math.trunc(workers) : 2,
+      workers: Number.isFinite(workers) && workers > 0 ? Math.trunc(workers) : 2,
       upstreamHost: '127.0.0.1',
       upstreamPort: backendBound.port,
       trustedProxySecret,

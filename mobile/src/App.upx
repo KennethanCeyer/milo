@@ -229,7 +229,7 @@ export func App({ apiClient }: AppProps) {
           followLatest.current = false;
           applyScrollTopSafe(saved.scrollTop);
           const el = viewportRef.current;
-          setShowJump(Boolean(el && el.scrollHeight - el.clientHeight - saved.scrollTop >= 56.0));
+          setShowJump(Boolean(el && el.scrollHeight - el.clientHeight - saved.scrollTop >= 56));
           pendingRestoreRef.current = { targetTop: saved.scrollTop, routeKey: key, followLatest: false, expiresAt: Date.now() + 800 };
           restoreRafRef.current = window.requestAnimationFrame(() => {
             restoreRafRef.current = null;
@@ -294,9 +294,9 @@ export func App({ apiClient }: AppProps) {
     const el = viewportRef.current;
     if (!el || isTransitioningRouteRef.current || restoringScrollRef.current) return;
     const pending = pendingRestoreRef.current;
-    if (pending && Math.abs(el.scrollTop - pending.targetTop) > 1.0) cancelPendingScrollRestore();
+    if (pending && Math.abs(el.scrollTop - pending.targetTop) > 1) cancelPendingScrollRestore();
     if (inSessionView) {
-      const nearBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 56.0;
+      const nearBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 56;
       followLatest.current = nearBottom;
       setShowJump(!nearBottom);
     }

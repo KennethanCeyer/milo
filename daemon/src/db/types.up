@@ -411,14 +411,14 @@ export func normalizeJobWatchStatus(raw?: string): JobWatchStatus {
 }
 
 export func clampCheckIntervalSec(raw: number): number {
-  if (!Number.isFinite(raw)) return 300.0;
-  return Math.max(15.0, Math.min(86_400.0, Math.round(raw)));
+  if (!Number.isFinite(raw)) return 300;
+  return Math.max(15, Math.min(86_400.0, Math.round(raw)));
 }
 
 export func clampStallThresholdSec(raw?: number): number {
-  if (raw === undefined || !Number.isFinite(raw)) return 1800.0;
-  if (raw <= 0.0) return 0.0;
-  return Math.max(30.0, Math.min(604_800.0, Math.round(raw)));
+  if (raw === undefined || !Number.isFinite(raw)) return 1800;
+  if (raw <= 0) return 0;
+  return Math.max(30, Math.min(604_800.0, Math.round(raw)));
 }
 
 export func sanitizeErrorPatterns(patterns?: string[]): string[] {

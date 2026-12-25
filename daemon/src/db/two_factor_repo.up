@@ -36,13 +36,13 @@ export class TwoFactorRepo {
     const row = this.db.prepare(`SELECT * FROM two_factor_config WHERE id = 1`).get() as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
-      enabled: Number(row.enabled ?? 0) === 1.0,
+      enabled: Number(row.enabled ?? 0) === 1,
       secret: row.secret ? String(row.secret) : null,
       label: String(row.label ?? 'Authenticator App'),
       account: String(row.account ?? 'operator'),
       issuer: String(row.issuer ?? 'Milo'),
       lastUsedStep: Number(row.last_used_step ?? -1),
-      enforceOnMcp: Number(row.enforce_on_mcp ?? 1) === 1.0,
+      enforceOnMcp: Number(row.enforce_on_mcp ?? 1) === 1,
       enabledAt: row.enabled_at ? String(row.enabled_at) : null,
       pendingSecret: row.pending_secret ? String(row.pending_secret) : null,
       pendingLabel: row.pending_label ? String(row.pending_label) : null,
@@ -227,7 +227,7 @@ export class TwoFactorRepo {
     const info = this.db
       .prepare(`UPDATE two_factor_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL`)
       .run(usedAt, id);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   createTwoFactorSession(input: { id: string; fingerprint: string; tokenHash: string; expiresAt: string }): void {

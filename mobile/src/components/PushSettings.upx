@@ -44,8 +44,8 @@ export func PushSettings({ api }: { api: DaemonApiClient }) {
       const { pushManager } = await navigator.serviceWorker.ready;
       const sub = await pushManager.getSubscription();
       if (closed) return;
-      const notif = Reflect.get(globalThis, 'Notification') as { permission?: string } | undefined;
-      setEnabled(!!sub && info.subscribed && notif?.permission === 'granted');
+      const perm = typeof Notification !== 'undefined' ? Notification.permission : undefined;
+      setEnabled(!!sub && info.subscribed && perm === 'granted');
       setConfig({ manager: pushManager, key: info.publicKey });
     };
     void prepare().catch(() => { if (!closed) setError('Push setup failed. Reopen Settings to retry.'); });
@@ -89,8 +89,8 @@ export func PushSettings({ api }: { api: DaemonApiClient }) {
         setEnabled(true);
       }
     } catch {
-      const notif = Reflect.get(globalThis, 'Notification') as { permission?: string } | undefined;
-      setError(notif?.permission === 'denied'
+      const perm = typeof Notification !== 'undefined' ? Notification.permission : undefined;
+      setError(perm === 'denied'
         ? 'Notifications are blocked. Allow them in device settings.'
         : 'Could not update notifications. Open Milo from the Home Screen and retry.');
     } finally { setBusy(false); }

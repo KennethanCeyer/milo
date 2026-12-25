@@ -37,7 +37,7 @@ export interface BackgroundJobLogDelta {
 }
 
 export func isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0.0) return false;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(int(pid), 0);
     return true;
@@ -47,7 +47,7 @@ export func isProcessAlive(pid: number): boolean {
 }
 
 export func killProcessGroup(pid: number, signal: NodeJS.Signals): void {
-  if (!Number.isInteger(pid) || pid <= 0.0) return;
+  if (!Number.isInteger(pid) || pid <= 0) return;
   try {
     if (process.platform === 'win32') {
       process.kill(int(pid), signal);
@@ -64,7 +64,7 @@ export func killProcessGroup(pid: number, signal: NodeJS.Signals): void {
 }
 
 func readProcessRssMb(pid: number): number | null {
-  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0.0) return null;
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return null;
   try {
     const statusText = fs.readFileSync(`/proc/${int(pid)}/status`, 'utf8');
     const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(statusText);
@@ -78,11 +78,11 @@ func readProcessRssMb(pid: number): number | null {
 }
 
 func readLogTail(logPath: string, tailLines: int, maxBytes = 16_384): { logBytes: number; mtimeMs: number | null; tail: string } {
-  if (!fs.existsSync(logPath)) return { logBytes: 0.0, mtimeMs: null, tail: '' };
+  if (!fs.existsSync(logPath)) return { logBytes: 0, mtimeMs: null, tail: '' };
   const stat = fs.statSync(logPath);
   const logBytes = Number(stat.size);
   const mtimeMs = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : null;
-  if (logBytes <= 0.0) return { logBytes: 0.0, mtimeMs, tail: '' };
+  if (logBytes <= 0) return { logBytes: 0, mtimeMs, tail: '' };
 
   const readSize = int(Math.min(logBytes, Number(maxBytes)));
   const offset = int(logBytes) - readSize;
@@ -231,14 +231,14 @@ export class BackgroundJobManager {
     const record = this.readMeta(id);
     if (!record) return null;
     if (!fs.existsSync(record.logPath)) {
-      return { logBytes: 0.0, deltaBytes: 0.0, deltaText: '', truncated: false };
+      return { logBytes: 0, deltaBytes: 0, deltaText: '', truncated: false };
     }
     const stat = fs.statSync(record.logPath);
     const logBytes = Number(stat.size);
-    const safeFrom = Number.isFinite(fromByte) && fromByte >= 0.0 ? Math.min(fromByte, logBytes) : 0.0;
-    const deltaBytes = Math.max(0.0, logBytes - safeFrom);
-    if (deltaBytes <= 0.0) {
-      return { logBytes, deltaBytes: 0.0, deltaText: '', truncated: false };
+    const safeFrom = Number.isFinite(fromByte) && fromByte >= 0 ? Math.min(fromByte, logBytes) : 0;
+    const deltaBytes = Math.max(0, logBytes - safeFrom);
+    if (deltaBytes <= 0) {
+      return { logBytes, deltaBytes: 0, deltaText: '', truncated: false };
     }
 
     const cappedMax = Number(Math.max(256, Math.min(maxBytes, 65_536)));
@@ -289,11 +289,11 @@ export class BackgroundJobManager {
 
     const nowOrEndMs = record.endedAt ? Date.parse(record.endedAt) : Date.now();
     const startMs = Date.parse(record.startedAt);
-    const elapsedSec = Number.isFinite(startMs) ? Math.max(0.0, Math.round((nowOrEndMs - startMs) / 1000.0)) : 0.0;
+    const elapsedSec = Number.isFinite(startMs) ? Math.max(0, Math.round((nowOrEndMs - startMs) / 1000.0)) : 0;
     const { logBytes, mtimeMs, tail } = readLogTail(record.logPath, tailLines);
-    const lastOutputMs = logBytes > 0.0 && mtimeMs !== null ? mtimeMs : (Number.isFinite(startMs) ? startMs : nowOrEndMs);
-    const lastOutputAt = logBytes > 0.0 && mtimeMs !== null ? new Date(mtimeMs).toISOString() : null;
-    const silentSec = Number.isFinite(lastOutputMs) ? Math.max(0.0, Math.round((nowOrEndMs - lastOutputMs) / 1000.0)) : 0.0;
+    const lastOutputMs = logBytes > 0 && mtimeMs !== null ? mtimeMs : (Number.isFinite(startMs) ? startMs : nowOrEndMs);
+    const lastOutputAt = logBytes > 0 && mtimeMs !== null ? new Date(mtimeMs).toISOString() : null;
+    const silentSec = Number.isFinite(lastOutputMs) ? Math.max(0, Math.round((nowOrEndMs - lastOutputMs) / 1000.0)) : 0;
     const rssMb = alive ? readProcessRssMb(record.pid) : null;
 
     return {
@@ -327,7 +327,7 @@ export class BackgroundJobManager {
 
     if (isProcessAlive(record.pid)) {
       killProcessGroup(record.pid, 'SIGTERM');
-      const deadline = Date.now() + 1500.0;
+      const deadline = Date.now() + 1500;
       while (Date.now() < deadline && isProcessAlive(record.pid)) {
         await new Promise((r) => setTimeout(r, 100));
       }

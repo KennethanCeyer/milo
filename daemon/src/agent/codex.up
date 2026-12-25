@@ -256,7 +256,7 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
       ? task.checkpoint!.codexToolSummary.slice(-40)
       : [];
     const priorOutput = task.checkpoint?.engine === 'codex' ? (task.checkpoint.totalAssistantText || '') : '';
-    let turnCount: number = task.checkpoint?.engine === 'codex' ? Math.max(0.0, Number(task.checkpoint.turn) || 0.0) : 0.0;
+    let turnCount: number = task.checkpoint?.engine === 'codex' ? Math.max(0, Number(task.checkpoint.turn) || 0) : 0;
     const persistCodexCheckpoint = () => {
       if (!task.onCheckpoint) return;
       const combinedOut = [priorOutput, output].filter(Boolean).join('\n\n').slice(-6000);
@@ -370,7 +370,7 @@ export async func runCodex(workspace: WorkspaceManager, auth: CodexCredential, t
         }
         if (method === 'turn/completed') {
           turnId = '';
-          turnCount += 1.0;
+          turnCount += 1;
           persistCodexCheckpoint();
           const turnUsage = normalizeUsageMetadata(p?.turn?.usage ?? p?.usage ?? p?.tokenUsage) ?? latestUsage;
           if (turnUsage) {

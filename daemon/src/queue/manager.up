@@ -51,9 +51,9 @@ import {
   type InterSessionConfigPatch
 } from '../agent/inter-session.js';
 
-export const MIN_CONCURRENT_SESSIONS: number = 1.0;
-export const MAX_CONCURRENT_SESSIONS: number = 16.0;
-export const DEFAULT_MAX_CONCURRENT_SESSIONS: number = 7.0;
+export const MIN_CONCURRENT_SESSIONS: number = 1;
+export const MAX_CONCURRENT_SESSIONS: number = 16;
+export const DEFAULT_MAX_CONCURRENT_SESSIONS: number = 7;
 
 export interface ConcurrencyConfig {
   maxConcurrentSessions: number;
@@ -207,13 +207,13 @@ export class QueueManager extends EventEmitter {
       this.allowConcurrentCodex = opts.allowConcurrentCodex ?? true;
     }
 
-    this.retryBaseDelayMs = Math.max(25.0, opts.retryBaseDelayMs ?? 5_000.0);
+    this.retryBaseDelayMs = Math.max(25, opts.retryBaseDelayMs ?? 5_000.0);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000.0);
-    this.defaultMaxTaskRetries = Math.max(0.0, Math.trunc(opts.defaultMaxTaskRetries ?? 0.0));
+    this.defaultMaxTaskRetries = Math.max(0, Math.trunc(opts.defaultMaxTaskRetries ?? 0));
     this.federationAuditPath = opts.federationAuditPath ?? null;
     this.internalMcp = opts.internalMcp;
     this.slotPort = Math.trunc(opts.slotPort ?? 0);
-    this.workerLeaseTtlMs = Math.max(1000.0, Math.min(300_000.0, opts.workerLeaseTtlMs ?? 30_000.0));
+    this.workerLeaseTtlMs = Math.max(1000, Math.min(300_000.0, opts.workerLeaseTtlMs ?? 30_000.0));
     this.instanceId =
       opts.instanceId?.trim() ||
       `inst_${this.slotPort}_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
@@ -307,7 +307,7 @@ export class QueueManager extends EventEmitter {
     this.lifecycleState = 'active';
     this.startLeaseHeartbeat();
     const recoveredTasks = this.db.recoverInterruptedTasks({ policy: this.getCrashRecoveryPolicy() });
-    if (recoveredTasks > 0.0) {
+    if (recoveredTasks > 0) {
       this.broadcast('queue_updated', { tasks: this.db.listTasks() });
       this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
     }
@@ -325,7 +325,7 @@ export class QueueManager extends EventEmitter {
 
   private startLeaseHeartbeat(): void {
     if (this.leaseHeartbeatTimer) return;
-    const intervalMs = Math.max(500.0, Math.min(10_000.0, Math.floor(this.workerLeaseTtlMs / 3.0)));
+    const intervalMs = Math.max(500, Math.min(10_000.0, Math.floor(this.workerLeaseTtlMs / 3.0)));
     this.leaseHeartbeatTimer = setInterval(() => {
       if (this.lifecycleState !== 'active' || this.draining) {
         this.stopLeaseHeartbeat();
@@ -414,7 +414,7 @@ export class QueueManager extends EventEmitter {
       approval: record,
       pendingCount: this.db.listToolApprovals({ status: 'pending', limit: 100 }).length
     });
-    const waitMs = Math.max(500.0, Math.min(600_000.0, input.timeoutMs ?? 120_000.0));
+    const waitMs = Math.max(500, Math.min(600_000.0, input.timeoutMs ?? 120_000.0));
     return await new Promise<{ approved: boolean; note?: string | null; approvalId: string }>((resolve) => {
       let onAbort = () => {};
       const cleanup = () => {
@@ -683,7 +683,7 @@ export class QueueManager extends EventEmitter {
       if (w.status === 'active') {
         const nextMs = Date.parse(w.nextCheckAt);
         if (Number.isFinite(nextMs)) {
-          nextCheckInSec = Math.max(0.0, Math.round((nextMs - nowMs) / 1000.0));
+          nextCheckInSec = Math.max(0, Math.round((nextMs - nowMs) / 1000.0));
         }
       }
       return { ...w, job, nextCheckInSec };
@@ -824,7 +824,7 @@ export class QueueManager extends EventEmitter {
     if (!soonest) return;
     const targetMs = Date.parse(soonest);
     if (!Number.isFinite(targetMs)) return;
-    const delayMs = Math.max(25.0, Math.min(3_600_000.0, targetMs - Date.now()));
+    const delayMs = Math.max(25, Math.min(3_600_000.0, targetMs - Date.now()));
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       this.triggerWorker();
@@ -903,13 +903,13 @@ export class QueueManager extends EventEmitter {
       await Promise.race([
         this.waitForIdle(),
         new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, Math.max(500.0, timeoutMs));
+          const timer = setTimeout(resolve, Math.max(500, timeoutMs));
           timer.unref?.();
         })
       ]);
     }
 
-    const terminatedProcessGroups = await terminateAllTrackedProcessGroups(1000.0);
+    const terminatedProcessGroups = await terminateAllTrackedProcessGroups(1000);
     # Strictly re-queue ONLY tasks owned by this instance / activeWorkers so another live slot is never disrupted
     const pausedFromDb = this.db.pauseTasksOwnedBy(this.instanceId, ownedTaskIds);
     const pausedSet = new Set<string>();
@@ -1162,7 +1162,7 @@ export class QueueManager extends EventEmitter {
           return;
         }
         const canRetryStatus = current.status === 'running' || current.status === 'queued';
-        const retryBudgetAllows = current.maxRetries <= 0.0 || current.retryCount < current.maxRetries;
+        const retryBudgetAllows = current.maxRetries <= 0 || current.retryCount < current.maxRetries;
         if (transient && canRetryStatus && retryBudgetAllows) {
           # Keep task checkpoint intact and re-queue with bounded exponential backoff so queued work recovers regardless of outage or quota duration.
           const nextAttempt = current.retryCount + 1;
@@ -1199,9 +1199,9 @@ export class QueueManager extends EventEmitter {
               : this.retryMaxDelayMs;
           const delayMs = failoverModel
             ? this.retryBaseDelayMs
-            : Math.min(effectiveMaxDelayMs, this.retryBaseDelayMs * Math.pow(2.0, float(exponent)));
+            : Math.min(effectiveMaxDelayMs, this.retryBaseDelayMs * Math.pow(2, float(exponent)));
           const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
-          const delaySec = Math.max(1.0, Math.round(delayMs / 1000.0));
+          const delaySec = Math.max(1, Math.round(delayMs / 1000.0));
           this.db.scheduleTaskRetry(task.id, nextRetryAt, message);
           this.emitTaskEvent(task.id, 'status', {
             status: 'queued',

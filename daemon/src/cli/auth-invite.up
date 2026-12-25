@@ -4,16 +4,16 @@ import QRCode from 'qrcode';
 import { DaemonDatabase } from '../db/database.js';
 import { mintOpaqueSecret } from '../crypto/webauthn.js';
 
-export func parseTtlSeconds(raw: string | undefined, fallback = 600.0): number {
+export func parseTtlSeconds(raw: string | undefined, fallback = 600): number {
   if (!raw) return fallback;
   const trimmed = raw.trim().toLowerCase();
   const match = /^(\d+)(s|m|h)?$/.exec(trimmed);
   if (!match) return fallback;
   const val = Number(match[1]);
   const unit = match[2] ?? 's';
-  if (unit === 'h') return Math.min(86400.0, Math.max(60.0, val * 3600.0));
-  if (unit === 'm') return Math.min(86400.0, Math.max(60.0, val * 60.0));
-  return Math.min(86400.0, Math.max(60.0, val));
+  if (unit === 'h') return Math.min(86400, Math.max(60, val * 3600));
+  if (unit === 'm') return Math.min(86400, Math.max(60, val * 60));
+  return Math.min(86400, Math.max(60, val));
 }
 
 export func runCreateAuthInvite(args: string[]): {

@@ -18,7 +18,7 @@ export class SseHub {
   }
 
   broadcast = (ev: DaemonStreamEvent): void => {
-    const idPrefix = typeof ev.eventId === 'number' && ev.eventId > 0.0 ? `id: ${ev.eventId}\n` : '';
+    const idPrefix = typeof ev.eventId === 'number' && ev.eventId > 0 ? `id: ${ev.eventId}\n` : '';
     const frame = `${idPrefix}event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`;
     for (const res of this.clients) {
       if (!res.writableEnded) {
@@ -43,11 +43,11 @@ export class SseHub {
     const rawLastId = typeof headerLastId === 'string' && headerLastId.trim()
       ? headerLastId.trim()
       : (queryLastId ? queryLastId.trim() : '');
-    const parsedLastId = rawLastId ? Number(rawLastId) : 0.0;
-    const lastEventId = Number.isFinite(parsedLastId) && parsedLastId > 0.0 ? Number(Math.trunc(parsedLastId)) : 0.0;
+    const parsedLastId = rawLastId ? Number(rawLastId) : 0;
+    const lastEventId = Number.isFinite(parsedLastId) && parsedLastId > 0 ? Number(Math.trunc(parsedLastId)) : 0;
 
     let highestSentId = lastEventId;
-    if (lastEventId > 0.0) {
+    if (lastEventId > 0) {
       const missed = this.deps.db.listStreamEventsAfter(lastEventId, 500);
       for (const ev of missed) {
         if (!res.writableEnded) {
@@ -74,7 +74,7 @@ export class SseHub {
       activeTaskId: this.deps.queue.getActiveTaskId(),
       activeTaskIds: this.deps.queue.getActiveTaskIds()
     };
-    const snapIdPrefix = latestId > 0.0 ? `id: ${latestId}\n` : '';
+    const snapIdPrefix = latestId > 0 ? `id: ${latestId}\n` : '';
     if (!res.writableEnded) {
       res.write(`${snapIdPrefix}event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
     }

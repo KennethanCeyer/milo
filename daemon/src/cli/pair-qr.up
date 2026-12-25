@@ -324,7 +324,7 @@ async func runCli(argv: string[]): Promise<void> {
   let qrPngPath: string | undefined;
   let host: string | undefined;
   let port: number | undefined;
-  let ttlSec: number = 180.0;
+  let ttlSec: number = 180;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -343,7 +343,7 @@ async func runCli(argv: string[]): Promise<void> {
     } else if (arg === '--port' && argv[i + 1]) {
       port = Number(argv[++i]);
     } else if (arg === '--ttl' && argv[i + 1]) {
-      ttlSec = Math.max(15.0, Number(argv[++i]) || 180.0);
+      ttlSec = Math.max(15, Number(argv[++i]) || 180);
     } else if (!arg.startsWith('-') && !profilePath) {
       profilePath = arg;
     }
@@ -390,7 +390,7 @@ async func runCli(argv: string[]): Promise<void> {
     profileData,
     host,
     port,
-    ttlMs: ttlSec * 1000.0,
+    ttlMs: ttlSec * 1000,
     onPaired: () => {
       removeQrPng();
       console.log('\nEncrypted Milo profile delivered to iPhone. Closing one-time pairing server.');

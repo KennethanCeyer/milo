@@ -98,8 +98,8 @@ func decodeDxtColorBlock(
 
 func decodeDxt(data: Uint8Array, width: int, height: int, format: 0 | 1 | 2): Uint8Array {
   const rgba = new Uint8Array(width * height * 4);
-  const bw = int(Math.max(1.0, Math.ceil(float(width) / 4.0)));
-  const bh = int(Math.max(1.0, Math.ceil(float(height) / 4.0)));
+  const bw = int(Math.max(1, Math.ceil(float(width) / 4.0)));
+  const bh = int(Math.max(1, Math.ceil(float(height) / 4.0)));
   const blockSize = format === 0 ? 8 : 16;
   const colors = new Uint8Array(16);
   const alphas = new Uint8Array(8);

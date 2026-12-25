@@ -81,7 +81,7 @@ export class SecurityMonitor {
         this.cursors.set(p, { offset: 0, partial: '' });
       }
     }
-    const intervalMs = Math.max(1000.0, this.opts.pollIntervalMs ?? 2000.0);
+    const intervalMs = Math.max(1000, this.opts.pollIntervalMs ?? 2000);
     this.timer = setInterval(() => this.pollInboxFiles(), intervalMs);
     this.timer.unref();
   }

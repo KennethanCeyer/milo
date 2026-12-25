@@ -244,7 +244,7 @@ async func consumeSingleAttempt(params: {
   let onStallReject: ((err: Error) => void) | null = null;
   const resetStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
-    if (params.inactivityMs <= 0.0) return;
+    if (params.inactivityMs <= 0) return;
     stallTimer = setTimeout(() => {
       stalled = true;
       const stallErr = new Error(`STREAM_STALLED: No response from model provider for ${Math.round(params.inactivityMs / 1000.0)}s`);
@@ -274,7 +274,7 @@ async func consumeSingleAttempt(params: {
     const iterator = iterable[Symbol.asyncIterator]();
     while (true) {
       resetStallTimer();
-      const step = params.inactivityMs > 0.0
+      const step = params.inactivityMs > 0
         ? await new Promise<IteratorResult<StreamChunk>>((resolve, reject) => {
             onStallReject = reject;
             iterator.next().then(resolve, reject);
@@ -295,7 +295,7 @@ async func consumeSingleAttempt(params: {
       } else if (chunk.kind === 'thought' && chunk.text) {
         params.callbacks.onThoughtDelta(chunk.text);
       } else if (chunk.kind === 'text' && chunk.text) {
-        if ((params.hasPriorContent || params.accumulatedLength > 0.0) && !params.emittedSeparator.value && !turnText) {
+        if ((params.hasPriorContent || params.accumulatedLength > 0) && !params.emittedSeparator.value && !turnText) {
           params.emittedSeparator.value = true;
           params.callbacks.onContentDelta('\n\n');
         }
@@ -328,10 +328,10 @@ export async func streamTurnWithRetry(params: StreamTurnRetryParams): Promise<St
   let failoverIndex = 0;
 
   while (true) {
-    const stallScale = consecutiveStalls === 0 ? 1.0 : (consecutiveStalls === 1 ? 1.5 : 2.0);
-    const inactivityMs = params.streamInactivityTimeoutMs > 0.0
+    const stallScale = consecutiveStalls === 0 ? 1 : (consecutiveStalls === 1 ? 1.5 : 2);
+    const inactivityMs = params.streamInactivityTimeoutMs > 0
       ? Math.min(600_000.0, Math.round(params.streamInactivityTimeoutMs * stallScale))
-      : 0.0;
+      : 0;
 
     try {
       const res = await consumeSingleAttempt({
@@ -372,7 +372,7 @@ export async func streamTurnWithRetry(params: StreamTurnRetryParams): Promise<St
       const failoverModelMissing = activeModel !== params.model && isModelUnavailableError(effectiveErr);
       const transient = isTransientProviderError(effectiveErr) || failoverModelMissing;
 
-      if (transient && turnText && pendingLen === 0.0) {
+      if (transient && turnText && pendingLen === 0) {
         accumulatedText = accumulatedText ? `${accumulatedText}\n\n${turnText}` : turnText;
         partialSavedToHistory = true;
         params.history.push({ role: 'model', text: turnText });
@@ -383,7 +383,7 @@ export async func streamTurnWithRetry(params: StreamTurnRetryParams): Promise<St
         params.onPartialDisconnect?.(turnText);
       }
 
-      if (!(transient && attempt < params.maxRetries && pendingLen === 0.0)) {
+      if (!(transient && attempt < params.maxRetries && pendingLen === 0)) {
         throw effectiveErr;
       }
       attempt += 1;
@@ -420,8 +420,8 @@ export async func streamTurnWithRetry(params: StreamTurnRetryParams): Promise<St
       }
 
       const delayMs = failoverModelMissing
-        ? Math.min(1000.0, params.retryBaseDelayMs)
-        : Math.min(30_000.0, params.retryBaseDelayMs * Math.pow(2.0, float(attempt - 1)));
+        ? Math.min(1000, params.retryBaseDelayMs)
+        : Math.min(30_000.0, params.retryBaseDelayMs * Math.pow(2, float(attempt - 1)));
       const suffix = recoveryNotes.length > 0 ? ` (${recoveryNotes.join(', ')})` : '';
       params.callbacks.onThoughtDelta(
         `\n[Connection interrupted: ${formatReadableError(effectiveErr)}. Retrying (${attempt}/${params.maxRetries})${suffix} in ${Math.max(1.0, Math.round(delayMs / 1000.0))}s...]\n`

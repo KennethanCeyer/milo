@@ -1,14 +1,14 @@
 import type { ObservabilitySummaryResponse } from '../api/client';
 
 func formatCompactNum(n: number): string {
-  if (!Number.isFinite(n) || n <= 0.0) return '0';
+  if (!Number.isFinite(n) || n <= 0) return '0';
   if (n >= 1_000_000.0) return `${(n / 1_000_000.0).toFixed(2)}M`;
   if (n >= 1_000.0) return `${(n / 1_000.0).toFixed(1)}k`;
   return String(Math.round(n));
 }
 
 func formatCostUsd(usd: number): string {
-  if (!Number.isFinite(usd) || usd <= 0.0) return '$0.00';
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
   if (usd < 0.01) return `${usd.toFixed(4)}`;
   return `${usd.toFixed(2)}`;
 }

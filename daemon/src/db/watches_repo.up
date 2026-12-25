@@ -125,8 +125,8 @@ export class WatchesRepo {
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
-      ? Math.max(1.0, Math.min(500.0, Math.trunc(filter.limit)))
-      : 200.0;
+      ? Math.max(1, Math.min(500, Math.trunc(filter.limit)))
+      : 200;
     params.push(limit);
 
     const rows = this.db
@@ -178,7 +178,7 @@ export class WatchesRepo {
 
   deleteHostAction(id: string): boolean {
     const info = this.db.prepare(`DELETE FROM host_actions WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   countPendingHostActions(): number {
@@ -221,23 +221,23 @@ export class WatchesRepo {
     const sessionId = this.resolveExistingSessionId(input.sessionId);
     const model = input.model.trim() || 'gemini-4-neon';
     const thinkingBudget = typeof input.thinkingBudget === 'number' && Number.isFinite(input.thinkingBudget)
-      ? Math.max(0.0, Math.round(input.thinkingBudget))
-      : 4096.0;
+      ? Math.max(0, Math.round(input.thinkingBudget))
+      : 4096;
     const effort = input.effort && input.effort.trim() ? input.effort.trim() : null;
     const clientCn = (input.clientCn ?? 'supervisor').trim() || 'supervisor';
     const notifyFp = input.notifyFingerprint && input.notifyFingerprint.trim() ? input.notifyFingerprint.trim() : null;
     const label = (input.label ?? '').trim() || goal.slice(0, 60);
     const handoffNote = (input.handoffNote ?? '').trim();
     const checkIntervalSec = clampCheckIntervalSec(input.checkIntervalSec);
-    const nextCheckAt = new Date(nowMs + checkIntervalSec * 1000.0).toISOString();
+    const nextCheckAt = new Date(nowMs + checkIntervalSec * 1000).toISOString();
     const stallThresholdSec = clampStallThresholdSec(input.stallThresholdSec);
     const errorPatterns = sanitizeErrorPatterns(input.errorPatterns);
     const maxRestarts = typeof input.maxRestarts === 'number' && Number.isFinite(input.maxRestarts)
-      ? Math.max(0.0, Math.min(20.0, Math.round(input.maxRestarts)))
-      : 3.0;
-    const initialLogBytes = typeof input.initialLogBytes === 'number' && Number.isFinite(input.initialLogBytes) && input.initialLogBytes >= 0.0
+      ? Math.max(0, Math.min(20, Math.round(input.maxRestarts)))
+      : 3;
+    const initialLogBytes = typeof input.initialLogBytes === 'number' && Number.isFinite(input.initialLogBytes) && input.initialLogBytes >= 0
       ? Math.round(input.initialLogBytes)
-      : 0.0;
+      : 0;
 
     this.db
       .prepare(`
@@ -289,8 +289,8 @@ export class WatchesRepo {
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
-      ? Math.max(1.0, Math.min(200.0, Math.trunc(filter.limit)))
-      : 100.0;
+      ? Math.max(1, Math.min(200, Math.trunc(filter.limit)))
+      : 100;
     params.push(limit);
 
     const rows = this.db
@@ -325,7 +325,7 @@ export class WatchesRepo {
     const nextCheckAt = patch.nextCheckAt !== undefined
       ? patch.nextCheckAt
       : patch.checkIntervalSec !== undefined
-        ? new Date(nowMs + checkIntervalSec * 1000.0).toISOString()
+        ? new Date(nowMs + checkIntervalSec * 1000).toISOString()
         : existing.nextCheckAt;
     const stallThresholdSec = patch.stallThresholdSec !== undefined
       ? clampStallThresholdSec(patch.stallThresholdSec)
@@ -334,17 +334,17 @@ export class WatchesRepo {
       ? sanitizeErrorPatterns(patch.errorPatterns)
       : existing.errorPatterns;
     const maxRestarts = patch.maxRestarts !== undefined && Number.isFinite(patch.maxRestarts)
-      ? Math.max(0.0, Math.min(20.0, Math.round(patch.maxRestarts)))
+      ? Math.max(0, Math.min(20, Math.round(patch.maxRestarts)))
       : existing.maxRestarts;
     const restartCount = patch.restartCount !== undefined
-      ? Math.max(0.0, Math.round(patch.restartCount))
-      : existing.restartCount + (patch.incrementRestart ? 1.0 : 0.0);
+      ? Math.max(0, Math.round(patch.restartCount))
+      : existing.restartCount + (patch.incrementRestart ? 1 : 0);
     const checkCount = patch.checkCount !== undefined
-      ? Math.max(0.0, Math.round(patch.checkCount))
-      : existing.checkCount + (patch.incrementCheck ? 1.0 : 0.0);
+      ? Math.max(0, Math.round(patch.checkCount))
+      : existing.checkCount + (patch.incrementCheck ? 1 : 0);
     const lastCheckedAt = patch.lastCheckedAt !== undefined ? patch.lastCheckedAt : existing.lastCheckedAt;
     const lastLogBytes = patch.lastLogBytes !== undefined && Number.isFinite(patch.lastLogBytes)
-      ? Math.max(0.0, Math.round(patch.lastLogBytes))
+      ? Math.max(0, Math.round(patch.lastLogBytes))
       : existing.lastLogBytes;
     const lastWakeReason = patch.lastWakeReason !== undefined ? patch.lastWakeReason : existing.lastWakeReason;
     const activeTaskId = patch.activeTaskId !== undefined ? patch.activeTaskId : existing.activeTaskId;
@@ -371,7 +371,7 @@ export class WatchesRepo {
 
   deleteJobWatch(id: string): boolean {
     const info = this.db.prepare(`DELETE FROM job_watches WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   countActiveJobWatches(): number {

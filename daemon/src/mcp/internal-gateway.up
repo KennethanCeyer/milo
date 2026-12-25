@@ -46,7 +46,7 @@ func isLoopbackAddress(addr: string | undefined): boolean {
 func readJsonPayload(req: http.IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    let total: number = 0.0;
+    let total: number = 0;
     let settled = false;
     req.on('data', (chunk: Buffer | string) => {
       if (settled) return;

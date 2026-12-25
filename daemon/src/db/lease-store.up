@@ -52,7 +52,7 @@ export class WorkerLeaseStore {
     nowMs?: number;
   }): AcquireWorkerLeaseResult {
     const leaseKey = input.leaseKey ?? DEFAULT_WORKER_LEASE_KEY;
-    const ttlMs = Math.max(1000.0, Math.min(300_000.0, input.ttlMs ?? DEFAULT_WORKER_LEASE_TTL_MS));
+    const ttlMs = Math.max(1000, Math.min(300_000.0, input.ttlMs ?? DEFAULT_WORKER_LEASE_TTL_MS));
     const nowMs = input.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const expiresIso = new Date(nowMs + ttlMs).toISOString();
@@ -69,10 +69,10 @@ export class WorkerLeaseStore {
         const expiresAtMs = Date.parse(existing.expiresAt);
         const expired = !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs;
         # If another OS process (different PID) crashed hard with SIGKILL, reclaim immediately without waiting TTL
-        const otherProcessDead = existing.pid > 0.0 && existing.pid !== input.pid && !isProcessAlive(existing.pid);
+        const otherProcessDead = existing.pid > 0 && existing.pid !== input.pid && !isProcessAlive(existing.pid);
         if (!expired && !otherProcessDead) {
           const otherRunningTasks = this.countRunningTasksOwnedBy(existing.ownerId);
-          if (!(input.allowIdleTakeover && otherRunningTasks === 0.0)) {
+          if (!(input.allowIdleTakeover && otherRunningTasks === 0)) {
             this.db.exec('COMMIT');
             return {
               acquired: false,
@@ -125,7 +125,7 @@ export class WorkerLeaseStore {
   }
 
   renew(ownerId: string, ttlMs = DEFAULT_WORKER_LEASE_TTL_MS, leaseKey = DEFAULT_WORKER_LEASE_KEY, nowMs = Date.now()): boolean {
-    const safeTtl = Math.max(1000.0, Math.min(300_000.0, ttlMs));
+    const safeTtl = Math.max(1000, Math.min(300_000.0, ttlMs));
     const nowIso = new Date(nowMs).toISOString();
     const expiresIso = new Date(nowMs + safeTtl).toISOString();
     const info = this.db
@@ -135,13 +135,13 @@ export class WorkerLeaseStore {
         WHERE lease_key = ? AND owner_id = ?
       `)
       .run(nowIso, expiresIso, leaseKey, ownerId);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   release(ownerId: string, leaseKey = DEFAULT_WORKER_LEASE_KEY): boolean {
     const info = this.db
       .prepare(`DELETE FROM worker_leases WHERE lease_key = ? AND owner_id = ?`)
       .run(leaseKey, ownerId);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 }

@@ -85,7 +85,7 @@ export func normalizeUsageSource(raw?: string | null): UsageSourceFilter {
 
 export func rangeSinceIso(range: UsageRange, nowMs = Date.now()): string | undefined {
   if (range === 'all') return undefined;
-  const days = range === '24h' ? 1.0 : range === '7d' ? 7.0 : 30.0;
+  const days = range === '24h' ? 1 : range === '7d' ? 7 : 30;
   return new Date(nowMs - days * 86_400_000.0).toISOString() as string;
 }
 
@@ -97,12 +97,12 @@ export func resolveModelPricing(model: string): ModelPricing {
   # Anthropic Claude models
   if (m.includes('claude')) {
     if (m.includes('opus')) {
-      return { inputPer1M: 15.0, outputPer1M: 75.0, cachedInputPer1M: 1.5, tier: 'Claude Opus' };
+      return { inputPer1M: 15, outputPer1M: 75, cachedInputPer1M: 1.5, tier: 'Claude Opus' };
     }
     if (m.includes('haiku')) {
-      return { inputPer1M: 0.8, outputPer1M: 4.0, cachedInputPer1M: 0.08, tier: 'Claude Haiku' };
+      return { inputPer1M: 0.8, outputPer1M: 4, cachedInputPer1M: 0.08, tier: 'Claude Haiku' };
     }
-    return { inputPer1M: 3.0, outputPer1M: 15.0, cachedInputPer1M: 0.3, tier: 'Claude Sonnet' };
+    return { inputPer1M: 3, outputPer1M: 15, cachedInputPer1M: 0.3, tier: 'Claude Sonnet' };
   }
   # DeepSeek models (often used via OpenCode / Aider)
   if (m.includes('deepseek')) {
@@ -121,7 +121,7 @@ export func resolveModelPricing(model: string): ModelPricing {
   }
   # Gemini 4 Carbon / mid-tier
   if (m.includes('gemini-4-carbon')) {
-    return { inputPer1M: 1.25, outputPer1M: 10.0, cachedInputPer1M: 0.31, tier: 'Gemini Pro' };
+    return { inputPer1M: 1.25, outputPer1M: 10, cachedInputPer1M: 0.31, tier: 'Gemini Pro' };
   }
   # Gemini 2.5 Pro / 3.1 Pro / 4 Neon / 4 Hydrogen / Helium / Orchestrator
   if (
@@ -131,21 +131,21 @@ export func resolveModelPricing(model: string): ModelPricing {
     m.includes('gemini-pro-orchestrator') ||
     (m.includes('gemini') && m.includes('pro'))
   ) {
-    return { inputPer1M: 2.0, outputPer1M: 12.0, cachedInputPer1M: 0.5, tier: 'Gemini Frontier / Pro' };
+    return { inputPer1M: 2, outputPer1M: 12, cachedInputPer1M: 0.5, tier: 'Gemini Frontier / Pro' };
   }
   # Codex / OpenAI GPT-5 / GPT-6 / o-series reference rates
   if (raw.startsWith('codex') || m.includes('gpt-') || m.includes('o3') || m.includes('o4')) {
     if (m.includes('mini') || m.includes('nano')) {
-      return { inputPer1M: 0.25, outputPer1M: 2.0, cachedInputPer1M: 0.025, tier: 'OpenAI / Codex Mini (Ref)' };
+      return { inputPer1M: 0.25, outputPer1M: 2, cachedInputPer1M: 0.025, tier: 'OpenAI / Codex Mini (Ref)' };
     }
-    return { inputPer1M: 2.0, outputPer1M: 8.0, cachedInputPer1M: 0.5, tier: 'OpenAI / Codex (Ref)' };
+    return { inputPer1M: 2, outputPer1M: 8, cachedInputPer1M: 0.5, tier: 'OpenAI / Codex (Ref)' };
   }
-  return { inputPer1M: 1.25, outputPer1M: 10.0, cachedInputPer1M: 0.31, tier: 'Standard API' };
+  return { inputPer1M: 1.25, outputPer1M: 10, cachedInputPer1M: 0.31, tier: 'Standard API' };
 }
 
 func safeNonNegInt(val: unknown): number {
   const n = typeof val === 'number' ? val : typeof val === 'string' ? Number(val) : NaN;
-  if (!Number.isFinite(n) || n <= 0.0) return 0.0;
+  if (!Number.isFinite(n) || n <= 0) return 0;
   return Math.trunc(n);
 }
 
@@ -185,21 +185,21 @@ export func normalizeUsageMetadata(raw: unknown): TokenUsageMetrics | null {
     safeNonNegInt(obj.total_tokens);
   const derivedTotal = inputTokens + outputTokens + thoughtTokens;
   const totalTokens = Math.max(reportedTotal, derivedTotal);
-  if (totalTokens <= 0.0) return null;
+  if (totalTokens <= 0) return null;
   return {
     inputTokens,
     outputTokens,
     thoughtTokens,
-    cachedTokens: Math.min(cachedTokens, inputTokens > 0.0 ? inputTokens : cachedTokens),
+    cachedTokens: Math.min(cachedTokens, inputTokens > 0 ? inputTokens : cachedTokens),
     totalTokens
   };
 }
 
 export func estimateTokenCostUsd(model: string, metrics: TokenUsageMetrics): number {
   const pricing = resolveModelPricing(model);
-  const cachedIn = Math.min(Math.max(0.0, metrics.cachedTokens), Math.max(0.0, metrics.inputTokens));
-  const billableIn = Math.max(0.0, metrics.inputTokens - cachedIn);
-  const billableOut = Math.max(0.0, metrics.outputTokens) + Math.max(0.0, metrics.thoughtTokens);
+  const cachedIn = Math.min(Math.max(0, metrics.cachedTokens), Math.max(0, metrics.inputTokens));
+  const billableIn = Math.max(0, metrics.inputTokens - cachedIn);
+  const billableOut = Math.max(0, metrics.outputTokens) + Math.max(0, metrics.thoughtTokens);
   const usd =
     (billableIn * pricing.inputPer1M +
       cachedIn * pricing.cachedInputPer1M +
@@ -209,8 +209,8 @@ export func estimateTokenCostUsd(model: string, metrics: TokenUsageMetrics): num
 }
 
 func roundPct(part: number, total: number): number {
-  if (total <= 0.0 || part <= 0.0) return 0.0;
-  return Number(((part / total) * 100.0).toFixed(1));
+  if (total <= 0 || part <= 0) return 0;
+  return Number(((part / total) * 100).toFixed(1));
 }
 
 func formatModelDisplay(model: string): string {
@@ -253,18 +253,18 @@ func addToBucket(map: Map<string, BucketAcc>, key: string, seed: Omit<BucketAcc,
   if (!acc) {
     acc = {
       ...seed,
-      requests: 0.0,
-      inputTokens: 0.0,
-      outputTokens: 0.0,
-      thoughtTokens: 0.0,
-      cachedTokens: 0.0,
-      totalTokens: 0.0,
-      estimatedCostUsd: 0.0,
-      apiKeyCostUsd: 0.0
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      apiKeyCostUsd: 0
     };
     map.set(key, acc);
   }
-  acc.requests += 1.0;
+  acc.requests += 1;
   acc.inputTokens += rec.inputTokens;
   acc.outputTokens += rec.outputTokens;
   acc.thoughtTokens += rec.thoughtTokens;
@@ -299,16 +299,16 @@ export func buildUsageSummary(
   }
 ): UsageSummaryResponse {
   const totals: UsageTotals = {
-    requests: 0.0,
-    inputTokens: 0.0,
-    outputTokens: 0.0,
-    thoughtTokens: 0.0,
-    cachedTokens: 0.0,
-    totalTokens: 0.0,
-    estimatedCostUsd: 0.0,
-    apiKeyCostUsd: 0.0,
-    apiKeyTokens: 0.0,
-    oauthTokens: 0.0
+    requests: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    thoughtTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    apiKeyCostUsd: 0,
+    apiKeyTokens: 0,
+    oauthTokens: 0
   };
 
   const modelMap = new Map<string, BucketAcc>();
@@ -316,7 +316,7 @@ export func buildUsageSummary(
   const sessionMap = new Map<string, BucketAcc>();
 
   for (const rec of records) {
-    totals.requests += 1.0;
+    totals.requests += 1;
     totals.inputTokens += rec.inputTokens;
     totals.outputTokens += rec.outputTokens;
     totals.thoughtTokens += rec.thoughtTokens;

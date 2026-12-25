@@ -65,7 +65,7 @@ export func NewSessionSheet({
       if (!list || !item) return;
       const itemTop = item.offsetTop - list.offsetTop;
       const centeredTop = itemTop - (list.clientHeight - item.clientHeight) / 2.0;
-      list.scrollTop = Math.max(0.0, centeredTop);
+      list.scrollTop = Math.max(0, centeredTop);
       if (typeof item.scrollIntoView === 'function') {
         item.scrollIntoView({ block: 'center', behavior: 'auto' });
       }

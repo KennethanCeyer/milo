@@ -97,7 +97,7 @@ export class SessionsRepo {
 
   deleteProject(id: string): boolean {
     const info = this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   # ---- Sessions & Branching ----
@@ -191,8 +191,8 @@ export class SessionsRepo {
     if (!parent) throw new Error('Parent session not found');
 
     const limit = typeof input.contextLimit === 'number' && Number.isFinite(input.contextLimit)
-      ? Math.max(1.0, Math.min(20.0, Math.trunc(input.contextLimit)))
-      : 8.0;
+      ? Math.max(1, Math.min(20, Math.trunc(input.contextLimit)))
+      : 8;
 
     let resolvedFromTaskId: string | null = null;
     let cutoffCreatedAt: string | null = null;
@@ -266,7 +266,7 @@ export class SessionsRepo {
       cutoffTaskId !== null &&
       typeof fromStepIndex === 'number' &&
       Number.isFinite(fromStepIndex) &&
-      fromStepIndex >= 0.0;
+      fromStepIndex >= 0;
 
     const priorRows = cutoffCreatedAt
       ? (this.db
@@ -320,7 +320,7 @@ export class SessionsRepo {
   deleteSession(id: string): boolean {
     const info = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
     this.search.removeSession(id);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   getSessionPriorTurns(sessionId: string, excludeTaskId: string, limit = 8): ConversationTurn[] {
@@ -394,7 +394,7 @@ export class SessionsRepo {
 
   deleteFederationPeer(peerId: string): boolean {
     const info = this.db.prepare(`DELETE FROM federation_peers WHERE peer_id = ?`).run(peerId);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   private mapProject(r: Record<string, unknown>): ProjectRecord {

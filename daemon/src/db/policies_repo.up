@@ -150,8 +150,8 @@ export class PoliciesRepo {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
-      ? Math.max(1.0, Math.min(200.0, Math.trunc(filter.limit)))
-      : 50.0;
+      ? Math.max(1, Math.min(200, Math.trunc(filter.limit)))
+      : 50;
     params.push(limit);
 
     const rows = this.db
@@ -193,7 +193,7 @@ export class PoliciesRepo {
       writePolicy: normalizeToolPolicyAction(String(r.write_policy ?? 'allow')),
       shellPolicy: normalizeToolPolicyAction(String(r.shell_policy ?? 'allow')),
       pushPolicy: normalizeToolPolicyAction(String(r.push_policy ?? 'allow')),
-      requireDangerousShellApproval: Number(r.require_dangerous_shell_approval ?? 0) === 1.0,
+      requireDangerousShellApproval: Number(r.require_dangerous_shell_approval ?? 0) === 1,
       updatedAt: String(r.updated_at ?? '')
     };
   }

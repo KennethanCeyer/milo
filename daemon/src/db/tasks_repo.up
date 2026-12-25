@@ -106,7 +106,7 @@ export class TasksRepo {
         WHERE id = ? AND status = 'queued'
       `)
       .run(now, ownerId, id);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   pauseTaskForRestart(id: string, ownerId?: string): TaskRecord | null {
@@ -150,7 +150,7 @@ export class TasksRepo {
       `);
       for (const id of candidates) {
         const info = updateStmt.run(id, ownerId);
-        if (Number(info.changes) > 0.0) paused.push(id);
+        if (Number(info.changes) > 0) paused.push(id);
       }
       this.db.exec('COMMIT');
       return paused;
@@ -237,11 +237,11 @@ export class TasksRepo {
     const maxRow = this.db
       .prepare(`SELECT COALESCE(MAX(position), 0) AS max_pos FROM tasks WHERE status = 'queued'`)
       .get() as { max_pos: number };
-    const position = Number(maxRow.max_pos) + 1.0;
+    const position = Number(maxRow.max_pos) + 1;
     const sessionId = input.sessionId ?? null;
     const maxRetries = typeof input.maxRetries === 'number' && Number.isFinite(input.maxRetries)
-      ? Math.max(0.0, Math.trunc(input.maxRetries))
-      : 0.0;
+      ? Math.max(0, Math.trunc(input.maxRetries))
+      : 0;
     const existingSession = sessionId ? this.sessions.getSession(sessionId) : null;
     const hasExplicitHost =
       input.executionTarget !== undefined ||
@@ -265,9 +265,9 @@ export class TasksRepo {
           : normalizeExecutionHost(undefined));
 
     const injectionDepth =
-      typeof input.injectionDepth === 'number' && Number.isFinite(input.injectionDepth) && input.injectionDepth > 0.0
+      typeof input.injectionDepth === 'number' && Number.isFinite(input.injectionDepth) && input.injectionDepth > 0
         ? Math.trunc(input.injectionDepth)
-        : 0.0;
+        : 0;
     const injectionSourceSessionId = input.injectionSourceSessionId ?? null;
 
     this.db
@@ -351,7 +351,7 @@ export class TasksRepo {
   }
 
   listRecentTerminalTasks(limit = 20): TaskRecord[] {
-    const safeLimit = Math.max(1.0, Math.min(100.0, Math.trunc(limit)));
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
     const rows = this.db
       .prepare(`SELECT * FROM tasks WHERE status IN ('completed', 'failed') ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC LIMIT ?`)
       .all(safeLimit) as Array<Record<string, unknown>>;
@@ -453,7 +453,7 @@ export class TasksRepo {
   deleteTask(id: string): boolean {
     const info = this.db.prepare(`DELETE FROM tasks WHERE id = ?`).run(id);
     this.search.removeTask(id);
-    return Number(info.changes) > 0.0;
+    return Number(info.changes) > 0;
   }
 
   getTaskDetail(id: string): TaskDetail | null {

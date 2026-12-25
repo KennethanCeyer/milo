@@ -14,7 +14,7 @@ const NAV_INTENT_TTL_MS = 20_000.0;
 const SW_UPDATE_THROTTLE_MS = 300_000.0;
 
 let swRegistration: ServiceWorkerRegistration | null = null;
-let lastSwUpdateCheckAt = 0.0;
+let lastSwUpdateCheckAt = 0;
 let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
 let installCaptureInitialized = false;
 const installListeners = new Set<() => void>();
@@ -114,8 +114,7 @@ export func consumeNativePendingOpen(): string | null {
 }
 
 func getCacheStorage(): CacheStorage | null {
-  const c = Reflect.get(globalThis, 'caches') as CacheStorage | undefined;
-  return c && typeof c.open === 'function' ? c : null;
+  return typeof caches !== 'undefined' && typeof caches.open === 'function' ? caches : null;
 }
 
 export func ackNotificationOpen(nonce?: string | null, source?: MessageEventSource | null): void {
@@ -176,8 +175,7 @@ export async func claimPendingNotificationOpen(): Promise<string | null> {
   }
 
   # 2. Fallback handshake with active Service Worker memory
-  const messageChannelCtor = Reflect.get(globalThis, 'MessageChannel') as unknown;
-  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof messageChannelCtor !== 'function') {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || typeof MessageChannel !== 'function') {
     return null;
   }
   const targetSw = navigator.serviceWorker.controller ?? swRegistration?.active ?? null;
@@ -192,10 +190,7 @@ export async func claimPendingNotificationOpen(): Promise<string | null> {
     };
     const timer = window.setTimeout(() => finish(null), 250);
     try {
-      const channel = Reflect.construct(messageChannelCtor as Function, []) as {
-        port1: MessagePort;
-        port2: MessagePort;
-      };
+      const channel = new MessageChannel();
       channel.port1.onmessage = (event: MessageEvent) => {
         window.clearTimeout(timer);
         const d = event.data as { type?: unknown; sessionId?: unknown; nonce?: unknown } | null;
@@ -261,7 +256,7 @@ export func usePwaInstall() {
 
 export func _resetPwaStateForTests(): void {
   swRegistration = null;
-  lastSwUpdateCheckAt = 0.0;
+  lastSwUpdateCheckAt = 0;
   deferredInstallPrompt = null;
   installCaptureInitialized = false;
   installListeners.clear();

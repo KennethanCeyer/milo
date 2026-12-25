@@ -327,7 +327,7 @@ export async func tryCallOpsMcpTool(
     validateModelId(effectiveModel);
     const checkIntervalSec = typeof args.checkIntervalSec === 'number' && Number.isFinite(args.checkIntervalSec)
       ? args.checkIntervalSec
-      : 300.0;
+      : 300;
     const sessionId = typeof args.sessionId === 'string' && args.sessionId.trim()
       ? args.sessionId.trim()
       : (auth.currentSessionId ?? null);

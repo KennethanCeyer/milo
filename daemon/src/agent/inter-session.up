@@ -1,19 +1,19 @@
 import type { DaemonDatabase, SessionRecord, SteeringRecord, TaskRecord } from '../db/database.js';
 
-export const DEFAULT_INTER_SESSION_MAX_CHARS: number = 600.0;
-export const MIN_INTER_SESSION_MAX_CHARS: number = 120.0;
-export const MAX_INTER_SESSION_MAX_CHARS: number = 2000.0;
+export const DEFAULT_INTER_SESSION_MAX_CHARS: number = 600;
+export const MIN_INTER_SESSION_MAX_CHARS: number = 120;
+export const MAX_INTER_SESSION_MAX_CHARS: number = 2000;
 
-export const DEFAULT_INTER_SESSION_MAX_HOPS: number = 2.0;
-export const MIN_INTER_SESSION_MAX_HOPS: number = 1.0;
-export const MAX_INTER_SESSION_MAX_HOPS: number = 5.0;
+export const DEFAULT_INTER_SESSION_MAX_HOPS: number = 2;
+export const MIN_INTER_SESSION_MAX_HOPS: number = 1;
+export const MAX_INTER_SESSION_MAX_HOPS: number = 5;
 
-export const DEFAULT_INTER_SESSION_PER_MIN_SOURCE: number = 6.0;
-export const DEFAULT_INTER_SESSION_PER_MIN_GLOBAL: number = 20.0;
+export const DEFAULT_INTER_SESSION_PER_MIN_SOURCE: number = 6;
+export const DEFAULT_INTER_SESSION_PER_MIN_GLOBAL: number = 20;
 export const DEFAULT_INTER_SESSION_PAIR_COOLDOWN_MS: number = 15_000.0;
-export const DEFAULT_INTER_SESSION_MAX_PENDING_TARGET: number = 3.0;
+export const DEFAULT_INTER_SESSION_MAX_PENDING_TARGET: number = 3;
 
-export const MAX_TRACKED_KEYS: number = 512.0;
+export const MAX_TRACKED_KEYS: number = 512;
 
 export type CrossSessionMode = 'auto' | 'steer_only' | 'enqueue';
 
@@ -142,7 +142,7 @@ export func compactCrossSessionMessage(raw: string, maxChars: number): { text: s
   if (!cleaned) return { text: '', truncated: false };
   if (Number(cleaned.length) <= maxChars) return { text: cleaned, truncated: false };
   const suffix = '… [truncated]';
-  const keep = Math.max(16.0, maxChars - Number(suffix.length));
+  const keep = Math.max(16, maxChars - Number(suffix.length));
   return { text: cleaned.slice(0, keep).trimEnd() + suffix, truncated: true };
 }
 
@@ -206,26 +206,26 @@ export class InterSessionCoordinator {
       maxPerMinutePerSource: parseIntSetting(
         db.getSetting('inter_session_rate_source'),
         opts?.initialConfig?.maxPerMinutePerSource ?? DEFAULT_INTER_SESSION_PER_MIN_SOURCE,
-        1.0,
-        60.0
+        1,
+        60
       ),
       maxPerMinuteGlobal: parseIntSetting(
         db.getSetting('inter_session_rate_global'),
         opts?.initialConfig?.maxPerMinuteGlobal ?? DEFAULT_INTER_SESSION_PER_MIN_GLOBAL,
-        1.0,
-        120.0
+        1,
+        120
       ),
       pairCooldownMs: parseIntSetting(
         db.getSetting('inter_session_pair_cooldown_ms'),
         opts?.initialConfig?.pairCooldownMs ?? DEFAULT_INTER_SESSION_PAIR_COOLDOWN_MS,
-        0.0,
+        0,
         300_000.0
       ),
       maxPendingPerTargetTask: parseIntSetting(
         db.getSetting('inter_session_max_pending_target'),
         opts?.initialConfig?.maxPendingPerTargetTask ?? DEFAULT_INTER_SESSION_MAX_PENDING_TARGET,
-        1.0,
-        10.0
+        1,
+        10
       )
     };
   }
@@ -261,7 +261,7 @@ export class InterSessionCoordinator {
     }
     if (patch.maxPerMinutePerSource !== undefined) {
       const val = Number(patch.maxPerMinutePerSource);
-      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1.0 || val > 60.0) {
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1 || val > 60) {
         throw new Error('maxPerMinutePerSource must be an integer between 1 and 60');
       }
       this.config.maxPerMinutePerSource = val;
@@ -269,7 +269,7 @@ export class InterSessionCoordinator {
     }
     if (patch.maxPerMinuteGlobal !== undefined) {
       const val = Number(patch.maxPerMinuteGlobal);
-      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1.0 || val > 120.0) {
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1 || val > 120) {
         throw new Error('maxPerMinuteGlobal must be an integer between 1 and 120');
       }
       this.config.maxPerMinuteGlobal = val;
@@ -277,7 +277,7 @@ export class InterSessionCoordinator {
     }
     if (patch.pairCooldownMs !== undefined) {
       const val = Number(patch.pairCooldownMs);
-      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 0.0 || val > 300_000.0) {
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 0 || val > 300_000.0) {
         throw new Error('pairCooldownMs must be an integer between 0 and 300000');
       }
       this.config.pairCooldownMs = val;
@@ -285,7 +285,7 @@ export class InterSessionCoordinator {
     }
     if (patch.maxPendingPerTargetTask !== undefined) {
       const val = Number(patch.maxPendingPerTargetTask);
-      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1.0 || val > 10.0) {
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1 || val > 10) {
         throw new Error('maxPendingPerTargetTask must be an integer between 1 and 10');
       }
       this.config.maxPendingPerTargetTask = val;
@@ -302,8 +302,8 @@ export class InterSessionCoordinator {
     };
   }
 
-  listSessionSummaries(excludeSessionId?: string | null, limit = 30.0): ActiveSessionSummary[] {
-    const cap = Math.max(1.0, Math.min(100.0, Math.trunc(limit)));
+  listSessionSummaries(excludeSessionId?: string | null, limit = 30): ActiveSessionSummary[] {
+    const cap = Math.max(1, Math.min(100, Math.trunc(limit)));
     const sessions = this.db.listSessions();
     const out: ActiveSessionSummary[] = [];
     for (const s of sessions) {
@@ -314,7 +314,7 @@ export class InterSessionCoordinator {
         projectId: s.projectId,
         projectName: s.projectName,
         parentSessionId: s.parentSessionId,
-        status: s.runningCount > 0.0 ? 'running' : s.queuedCount > 0.0 ? 'queued' : 'idle',
+        status: s.runningCount > 0 ? 'running' : s.queuedCount > 0 ? 'queued' : 'idle',
         runningCount: s.runningCount,
         queuedCount: s.queuedCount,
         taskCount: s.taskCount,
@@ -338,10 +338,10 @@ export class InterSessionCoordinator {
     const sizeNum = Number(map.size);
     if (sizeNum <= MAX_TRACKED_KEYS) return;
     const toDelete = sizeNum - MAX_TRACKED_KEYS;
-    let removed = 0.0;
+    let removed = 0;
     for (const key of map.keys()) {
       map.delete(key);
-      removed += 1.0;
+      removed += 1;
       if (removed >= toDelete) break;
     }
   }
@@ -350,7 +350,7 @@ export class InterSessionCoordinator {
     const startedAt = this.nowFn();
     const finish = (res: Omit<CrossSessionInjectResult, 'latencyMs'>): CrossSessionInjectResult => ({
       ...res,
-      latencyMs: Math.max(0.0, this.nowFn() - startedAt)
+      latencyMs: Math.max(0, this.nowFn() - startedAt)
     });
 
     const targetSessionId = (req.targetSessionId ?? '').trim();
@@ -412,8 +412,8 @@ export class InterSessionCoordinator {
 
     # 1. Hop depth guard (prevents multi-hop / infinite ping-pong loops)
     const sourceTask = sourceTaskId ? this.db.getTask(sourceTaskId) : null;
-    const sourceDepth = sourceTask?.injectionDepth ?? 0.0;
-    const nextHopDepth = sourceDepth + 1.0;
+    const sourceDepth = sourceTask?.injectionDepth ?? 0;
+    const nextHopDepth = sourceDepth + 1;
     if (nextHopDepth > this.config.maxHops) {
       return finish({
         ok: false,
@@ -427,10 +427,10 @@ export class InterSessionCoordinator {
 
     # 2. Reverse-pair cooldown guard (blocks immediate A <-> B ping-pong oscillation)
     const now = this.nowFn();
-    if (sourceSessionId && this.config.pairCooldownMs > 0.0) {
+    if (sourceSessionId && this.config.pairCooldownMs > 0) {
       const reversePairKey = `${targetSessionId}->${sourceSessionId}`;
       const reverseSentAt = this.pairLastSent.get(reversePairKey);
-      if (reverseSentAt !== undefined && now - reverseSentAt < this.config.pairCooldownMs && sourceDepth > 0.0) {
+      if (reverseSentAt !== undefined && now - reverseSentAt < this.config.pairCooldownMs && sourceDepth > 0) {
         return finish({
           ok: false,
           delivered: false,
