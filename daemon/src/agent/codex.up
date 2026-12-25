@@ -79,7 +79,10 @@ func failure(reason: unknown): Error {
   # Never forward raw server errors, stderr or RPC payloads to SQLite or mobile clients.
   const message = JSON.stringify(reason) ?? '';
   if (/401|unauthorized|authenticat|expired/i.test(message)) return new Error('Codex login expired. Reconnect Codex in the Milo vault.');
-  if (/429|usageLimit|rate.limit|quota/i.test(message)) return new Error('Codex usage limit reached. Try again later.');
+  if (/429|usageLimit|rate.limit|quota|too many requests|overloaded/i.test(message)) return new Error('Codex usage limit reached. Try again later.');
+  if (/500|502|503|504|unavailable|timeout|timed out|econnreset|socket|network|temporarily|try again/i.test(message)) {
+    return new Error('Codex temporarily unavailable or connection interrupted. Try again later.');
+  }
   return new Error('Codex could not complete this request. Check the daemon CLI and connection.');
 }
 

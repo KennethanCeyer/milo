@@ -74,6 +74,10 @@ describe('Network resilience, mid-stream recovery, task retry backoff, and API i
     expect(isTransientProviderError(new Error('429 Too Many Requests'))).toBe(true);
     expect(isTransientProviderError(new Error('Codex disconnected before completion.'))).toBe(true);
     expect(isTransientProviderError(new Error('Codex usage limit reached. Try again later.'))).toBe(true);
+    expect(isTransientProviderError(new Error('AGY rate limit or quota reached. Try again later.'))).toBe(true);
+    expect(isTransientProviderError(new Error('Quota exhausted for project'))).toBe(true);
+    expect(isTransientProviderError(new Error('AGY returned no response. Try again.'))).toBe(true);
+    expect(isTransientProviderError(new Error('database is locked'))).toBe(true);
 
     expect(isTransientProviderError(new Error('401 Unauthorized: API_KEY_INVALID'))).toBe(false);
     expect(isTransientProviderError(new Error('403 Permission denied'))).toBe(false);
@@ -590,6 +594,90 @@ describe('Network resilience, mid-stream recovery, task retry backoff, and API i
     } finally {
       await queue.beginGracefulDrain(1000);
       db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps retrying transient rate-limit/quota failures indefinitely by default (maxRetries=0) until recovery', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-unlimited-retry-'));
+    const ws = new WorkspaceManager(tmp);
+    const db = new DaemonDatabase(':memory:');
+    const fp = '6'.repeat(64);
+    const { vault: vaultFile, clientUnlockKeys } = createEncryptedVault('gemini-key', [
+      { label: 'dev', fingerprint: fp }
+    ]);
+    const vault = new RuntimeKeyVault(vaultFile);
+    vault.unlock(fp, clientUnlockKeys.dev);
+
+    let attempts = 0;
+    const fakeRunner = {
+      getWorkspace: () => ws,
+      async runTask(params: { callbacks: { onContentDelta: (t: string) => void } }): Promise<void> {
+        attempts += 1;
+        if (attempts <= 23) {
+          throw new Error('AGY rate limit or quota reached. Try again later.');
+        }
+        params.callbacks.onContentDelta(`Recovered after ${attempts - 1} retries.`);
+      }
+    } as unknown as AgentRunner;
+
+    const queue = new QueueManager({
+      db,
+      vault,
+      runner: fakeRunner,
+      autoLockOnDrain: false,
+      retryBaseDelayMs: 25,
+      retryMaxDelayMs: 25
+    });
+
+    try {
+      const task = queue.enqueue({
+        prompt: 'Never give up on prolonged AGY quota limit',
+        clientCn: 'dev',
+        model: 'agy:gemini-4-neon',
+        effort: 'high'
+      });
+      expect(task.maxRetries).toBe(0);
+
+      await waitFor(() => db.getTask(task.id)?.status === 'completed', 5000);
+
+      const detail = db.getTaskDetail(task.id)!;
+      expect(detail.status).toBe('completed');
+      expect(detail.retryCount).toBe(23);
+      expect(detail.maxRetries).toBe(0);
+      expect(attempts).toBe(24);
+      const output = detail.events
+        .filter((e) => e.type === 'content_delta')
+        .map((e) => String(e.payload.text))
+        .join('');
+      expect(output).toContain('Recovered after 23 retries.');
+    } finally {
+      await queue.beginGracefulDrain(1000);
+      db.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades legacy active tasks with max_retries=20 to unlimited (0) on database init', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-migrate-retries-'));
+    const dbPath = path.join(tmp, 'daemon.sqlite');
+    const db1 = new DaemonDatabase(dbPath);
+    const task = db1.createTask({
+      prompt: 'Legacy queued task',
+      model: 'agy:gemini-4-neon',
+      thinkingBudget: 4096,
+      clientCn: 'dev',
+      maxRetries: 20
+    });
+    expect(task.maxRetries).toBe(20);
+    db1.close();
+
+    const db2 = new DaemonDatabase(dbPath);
+    try {
+      const migrated = db2.getTask(task.id)!;
+      expect(migrated.maxRetries).toBe(0);
+    } finally {
+      db2.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

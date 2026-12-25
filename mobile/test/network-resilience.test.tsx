@@ -210,4 +210,40 @@ describe('Mobile network resilience, offline outbox, SSE auto-reconnect, and bac
     fireEvent.click(screen.getByRole('button', { name: /Retry now/i }));
     expect(onRetryNow).toHaveBeenCalledWith('tsk_retry_1');
   });
+
+  it('renders unlimited retry progress without /0 when maxRetries is 0 and shows rate-limit label', () => {
+    const unlimitedTask: TaskRecord = {
+      id: 'tsk_retry_inf',
+      sessionId: 'ses_1',
+      prompt: 'Wait out AGY quota',
+      status: 'queued',
+      position: 1,
+      model: 'agy:gemini-4-neon',
+      thinkingBudget: 4096,
+      clientCn: 'phone',
+      retryCount: 25,
+      maxRetries: 0,
+      nextRetryAt: new Date(Date.now() + 60_000).toISOString(),
+      lastError: 'AGY rate limit or quota reached. Try again later.',
+      createdAt: '2026-12-25T00:00:00.000Z',
+      startedAt: null,
+      completedAt: null,
+      error: null
+    };
+
+    render(
+      <TaskTurn
+        task={unlimitedTask}
+        events={[]}
+        onOpenFile={vi.fn()}
+        onReuse={vi.fn()}
+        onRetryNow={vi.fn()}
+        onToast={vi.fn()}
+        sending={false}
+      />
+    );
+
+    expect(screen.getByText('Retrying #25')).toBeTruthy();
+    expect(screen.getByText(/Rate limit reached - Auto-retrying \(#25\)/i)).toBeTruthy();
+  });
 });

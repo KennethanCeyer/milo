@@ -81,6 +81,8 @@ async func main(): Promise<void> {
       : 180_000.0,
     failoverModels
   });
+  const maxTaskRetriesRaw = Number(getEnvFirst(['MILO_MAX_TASK_RETRIES', 'AGY_MAX_TASK_RETRIES'], '0'));
+  const retryMaxDelayRaw = Number(getEnvFirst(['MILO_RETRY_MAX_DELAY_MS', 'AGY_RETRY_MAX_DELAY_MS'], '300000'));
   const queue = new QueueManager({
     db,
     vault,
@@ -91,6 +93,8 @@ async func main(): Promise<void> {
     autoLockOnDrain,
     maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0.0 ? Math.trunc(maxConcurrentSessions) : 7,
     allowConcurrentCodex,
+    defaultMaxTaskRetries: Number.isFinite(maxTaskRetriesRaw) && maxTaskRetriesRaw >= 0.0 ? Math.trunc(maxTaskRetriesRaw) : 0,
+    retryMaxDelayMs: Number.isFinite(retryMaxDelayRaw) && retryMaxDelayRaw >= 1000.0 ? retryMaxDelayRaw : 300_000.0,
     federationAuditPath: path.join(dataDir, '.local', 'state', 'milo-federation', 'audit.jsonl'),
     slotPort: port,
     startInStandby,

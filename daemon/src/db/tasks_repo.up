@@ -240,8 +240,8 @@ export class TasksRepo {
     const position = Number(maxRow.max_pos) + 1.0;
     const sessionId = input.sessionId ?? null;
     const maxRetries = typeof input.maxRetries === 'number' && Number.isFinite(input.maxRetries)
-      ? Math.max(0.0, Math.min(100.0, Math.trunc(input.maxRetries)))
-      : 20.0;
+      ? Math.max(0.0, Math.trunc(input.maxRetries))
+      : 0.0;
     const existingSession = sessionId ? this.sessions.getSession(sessionId) : null;
     const hasExplicitHost =
       input.executionTarget !== undefined ||
@@ -497,7 +497,7 @@ export class TasksRepo {
       injectionDepth: Number(r.injection_depth ?? 0),
       injectionSourceSessionId: r.injection_source_session_id ? String(r.injection_source_session_id) : null,
       retryCount: Number(r.retry_count ?? 0),
-      maxRetries: Number(r.max_retries ?? 20),
+      maxRetries: Number(r.max_retries ?? 0),
       nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
       lastError: r.last_error ? String(r.last_error) : null,
       ownerId: r.owner_id ? String(r.owner_id) : null,

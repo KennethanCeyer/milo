@@ -109,7 +109,7 @@ export interface QueueManagerOptions {
   retryBaseDelayMs?: number;
   /** Maximum backoff delay in ms between automatic task retries (default 300000ms = 5m). */
   retryMaxDelayMs?: number;
-  /** Default maximum automatic retries per queued task for transient errors (default 20). */
+  /** Default maximum automatic retries per queued task for transient errors (0 = unlimited, default 0). */
   defaultMaxTaskRetries?: number;
   /** Workspace root used to verify that extracted notification media paths exist on disk. */
   workspaceDir?: string;
@@ -209,7 +209,7 @@ export class QueueManager extends EventEmitter {
 
     this.retryBaseDelayMs = Math.max(25.0, opts.retryBaseDelayMs ?? 5_000.0);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000.0);
-    this.defaultMaxTaskRetries = Math.max(0.0, Math.min(100.0, opts.defaultMaxTaskRetries ?? 20.0));
+    this.defaultMaxTaskRetries = Math.max(0.0, Math.trunc(opts.defaultMaxTaskRetries ?? 0.0));
     this.federationAuditPath = opts.federationAuditPath ?? null;
     this.internalMcp = opts.internalMcp;
     this.slotPort = Math.trunc(opts.slotPort ?? 0);
@@ -1155,13 +1155,21 @@ export class QueueManager extends EventEmitter {
           return;
         }
         const canRetryStatus = current.status === 'running' || current.status === 'queued';
-        if (transient && canRetryStatus && current.retryCount < current.maxRetries) {
-          # Keep task checkpoint intact and re-queue with exponential backoff so queued work survives long network outages or stream stalls.
+        const retryBudgetAllows = current.maxRetries <= 0.0 || current.retryCount < current.maxRetries;
+        if (transient && canRetryStatus && retryBudgetAllows) {
+          # Keep task checkpoint intact and re-queue with bounded exponential backoff so queued work recovers regardless of outage or quota duration.
           const nextAttempt = current.retryCount + 1;
           const lowerMsg = message.toLowerCase();
+          const rateLimited =
+            lowerMsg.includes('rate limit') ||
+            lowerMsg.includes('quota') ||
+            lowerMsg.includes('usage limit') ||
+            lowerMsg.includes('too many requests') ||
+            lowerMsg.includes('resource_exhausted') ||
+            lowerMsg.includes('429');
           const codexRateLimited =
             detectModelProvider(current.model) === 'codex' &&
-            (lowerMsg.includes('codex usage limit reached') || lowerMsg.includes('rate limit') || lowerMsg.includes('too many requests'));
+            (lowerMsg.includes('codex usage limit reached') || rateLimited);
           let failoverModel: string | null = null;
           if (codexRateLimited && nextAttempt >= 2 && this.vault.isUnlocked()) {
             const geminiKey = this.vault.getOptionalDecryptedKey();
@@ -1178,9 +1186,13 @@ export class QueueManager extends EventEmitter {
             }
           }
           const exponent = Math.min(nextAttempt - 1, 10);
+          const effectiveMaxDelayMs =
+            rateLimited && nextAttempt > 12 && this.retryMaxDelayMs >= 60_000.0
+              ? Math.max(this.retryMaxDelayMs, 600_000.0)
+              : this.retryMaxDelayMs;
           const delayMs = failoverModel
             ? this.retryBaseDelayMs
-            : Math.min(this.retryMaxDelayMs, this.retryBaseDelayMs * Math.pow(2.0, float(exponent)));
+            : Math.min(effectiveMaxDelayMs, this.retryBaseDelayMs * Math.pow(2.0, float(exponent)));
           const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
           const delaySec = Math.max(1.0, Math.round(delayMs / 1000.0));
           this.db.scheduleTaskRetry(task.id, nextRetryAt, message);

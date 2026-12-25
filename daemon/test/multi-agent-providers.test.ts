@@ -235,6 +235,22 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
         console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: '429 quota exceeded' } }));
         process.exit(1);
       }
+      if (prompt.includes('__AGY_503__')) {
+        console.error('HTTP 503 Service Unavailable: upstream ECONNRESET');
+        process.exit(1);
+      }
+      if (prompt.includes('__AGY_STREAMING_SLOW__')) {
+        (async () => {
+          console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-slow' }));
+          for (let i = 1; i <= 4; i++) {
+            await new Promise((r) => setTimeout(r, 140));
+            console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-slow', step_index: i, state: 'ACTIVE', step_type: 'thought', text_delta: 'tick ' + i } }));
+          }
+          console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-slow', status: 'SUCCESS', response: 'Slow active stream finished' } }));
+          process.exit(0);
+        })();
+        return;
+      }
       if (prompt.includes('__AGY_EMPTY__')) {
         console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '' } }));
         process.exit(0);
@@ -336,7 +352,19 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
 
     await expect(runAgy(ws, { prompt: '__AGY_AUTH_ERR__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/authentication failed/i);
     await expect(runAgy(ws, { prompt: '__AGY_QUOTA__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/rate limit or quota/i);
+    await expect(runAgy(ws, { prompt: '__AGY_503__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/temporarily unavailable/i);
     await expect(runAgy(ws, { prompt: '__AGY_EMPTY__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/returned no response/i);
+
+    const slowOut: string[] = [];
+    await runAgy(ws, {
+      prompt: '__AGY_STREAMING_SLOW__',
+      model: 'agy',
+      thinkingBudget: 0,
+      timeoutMs: 350,
+      signal: new AbortController().signal,
+      callbacks: { ...noopCb(), onContentDelta: (c) => slowOut.push(c) }
+    });
+    expect(slowOut.join('')).toBe('Slow active stream finished');
 
     vi.stubEnv('MILO_AGY_BIN', path.join(dir, 'missing-agy'));
     expect(await listAgyModels()).toEqual([]);
@@ -531,6 +559,10 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
         console.log(JSON.stringify({ type: 'error', error: { data: { message: '500 boom' } } }));
         process.exit(1);
       }
+      if (prompt.includes('__OC_ERR_GENERIC__')) {
+        console.log(JSON.stringify({ type: 'error', error: { data: { message: 'invalid workspace config' } } }));
+        process.exit(1);
+      }
       if (prompt.includes('__OC_ERR_STR__')) {
         console.log(JSON.stringify({ type: 'error', error: '401 invalid api key' }));
         process.exit(1);
@@ -602,7 +634,8 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
       onSteeringApplied: () => {}
     });
 
-    await expect(runOpenCode(ws, { prompt: '__OC_ERR_EVENT__', model: 'opencode', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/exited with status 1/i);
+    await expect(runOpenCode(ws, { prompt: '__OC_ERR_EVENT__', model: 'opencode', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/temporarily unavailable/i);
+    await expect(runOpenCode(ws, { prompt: '__OC_ERR_GENERIC__', model: 'opencode', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/exited with status 1/i);
     await expect(runOpenCode(ws, { prompt: '__OC_ERR_STR__', model: 'opencode', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/authentication failed/i);
     await expect(runOpenCode(ws, { prompt: '__OC_EMPTY__', model: 'opencode', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/returned no response/i);
 

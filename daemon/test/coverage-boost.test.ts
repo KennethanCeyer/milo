@@ -604,6 +604,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       await expect(listCodexModels(auth)).rejects.toThrow(/usage limit/);
 
       vi.stubEnv('AGY_CODEX_BIN', mkCli('c500', JSON.stringify({ code: 500, message: 'boom' })));
+      await expect(listCodexModels(auth)).rejects.toThrow(/temporarily unavailable/);
+
+      vi.stubEnv('AGY_CODEX_BIN', mkCli('c400', JSON.stringify({ code: 400, message: 'bad payload' })));
       await expect(listCodexModels(auth)).rejects.toThrow(/could not complete/);
 
       vi.stubEnv('AGY_CODEX_BIN', path.join(root, 'does-not-exist-codex'));

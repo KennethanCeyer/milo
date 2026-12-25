@@ -118,9 +118,16 @@ export func isTransientProviderError(err: unknown): boolean {
     combined.includes('gateway timeout') ||
     combined.includes('service unavailable') ||
     combined.includes('rate limit') ||
+    combined.includes('quota') ||
+    combined.includes('usage limit') ||
+    combined.includes('retry limit') ||
+    combined.includes('capacity') ||
     combined.includes('too many requests') ||
     combined.includes('temporarily') ||
     combined.includes('try again') ||
+    combined.includes('returned no response') ||
+    combined.includes('database is locked') ||
+    combined.includes('sqlite_busy') ||
     combined.includes('codex disconnected before completion') ||
     combined.includes('codex usage limit reached') ||
     /\b(408|425|429|500|502|503|504)\b/.test(combined)

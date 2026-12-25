@@ -443,7 +443,7 @@ func applyTaskAndSteeringMigrations(db: DatabaseSync): void {
     ['host_os', `TEXT NOT NULL DEFAULT 'cloud'`],
     ['peer_id', `TEXT`],
     ['retry_count', `INTEGER NOT NULL DEFAULT 0`],
-    ['max_retries', `INTEGER NOT NULL DEFAULT 20`],
+    ['max_retries', `INTEGER NOT NULL DEFAULT 0`],
     ['next_retry_at', `TEXT`],
     ['last_error', `TEXT`],
     ['injection_depth', `INTEGER NOT NULL DEFAULT 0`],
@@ -453,6 +453,7 @@ func applyTaskAndSteeringMigrations(db: DatabaseSync): void {
   for (const [col, def] of taskAdditions) {
     if (!cols.has(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${def}`);
   }
+  db.exec(`UPDATE tasks SET max_retries = 0 WHERE status IN ('queued', 'running') AND max_retries = 20`);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_req ON tasks(client_request_id) WHERE client_request_id IS NOT NULL;

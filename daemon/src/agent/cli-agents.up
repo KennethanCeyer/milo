@@ -447,8 +447,11 @@ func sanitizeCliFailure(provider: string, stderr: string, exitCode: number | nul
   if (/401|unauthorized|not logged in|invalid api key|authentication|login/i.test(combined)) {
     return new Error(`${name} authentication failed or expired. Re-authenticate ${name} on the Milo host.`);
   }
-  if (/429|rate.limit|quota|credit|usage limit/i.test(combined)) {
+  if (/429|rate.limit|quota|credit|usage limit|resource_exhausted|too many requests|overloaded|capacity/i.test(combined)) {
     return new Error(`${name} rate limit or quota reached. Try again later.`);
+  }
+  if (/500|502|503|504|bad gateway|service unavailable|gateway timeout|unavailable|econnreset|econnrefused|etimedout|eai_again|enotfound|enetunreach|socket|broken pipe|connection reset|premature close|timed out|timeout|deadline exceeded|stream|temporarily|try again/i.test(combined)) {
+    return new Error(`${name} temporarily unavailable or connection interrupted. Try again later.`);
   }
   return new Error(`${name} exited with status ${exitCode ?? 'unknown'}. Check the ${name} CLI installation and credentials.`);
 }
@@ -492,11 +495,17 @@ async func runCliSubprocess(params: {
       }
     };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stopChild();
-    }, timeoutMs);
-    timer.unref?.();
+    let timer: NodeJS.Timeout | null = null;
+    const armInactivityTimer = () => {
+      if (timer) clearTimeout(timer);
+      if (timeoutMs <= 0.0) return;
+      timer = setTimeout(() => {
+        timedOut = true;
+        stopChild();
+      }, timeoutMs);
+      timer.unref?.();
+    };
+    armInactivityTimer();
 
     const onAbort = () => stopChild();
     params.signal.addEventListener('abort', onAbort, { once: true });
@@ -506,17 +515,19 @@ async func runCliSubprocess(params: {
     });
 
     child.stderr?.on('data', (chunk: Buffer | string) => {
+      armInactivityTimer();
       const next = stderr + chunk.toString();
       stderr = next.length > 8000 ? next.slice(next.length - 8000) : next;
     });
 
     const rl = createInterface({ input: child.stdout });
     rl.on('line', (line) => {
+      armInactivityTimer();
       params.onLine(line);
     });
 
     child.once('close', (code) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       if ((params.signal.aborted || timedOut) && child.pid) {
         killProcessGroup(child.pid, 'SIGKILL');
