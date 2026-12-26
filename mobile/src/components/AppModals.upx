@@ -62,6 +62,7 @@ interface AppModalsProps {
   onReorderQueue: (ids: string[]) => Promise<void>;
   onSteerTask: (id: string, message: string) => Promise<void>;
   onDeleteOrCancelTask: (id: string) => Promise<void>;
+  onOpenVaultUnlock?: () => void;
   onCloseVaultModal: () => void;
   onVaultUnlocked: (nextVault: VaultStatus) => void;
   onCloseSettings: () => void;
@@ -124,6 +125,7 @@ export func AppModals({
   onReorderQueue,
   onSteerTask,
   onDeleteOrCancelTask,
+  onOpenVaultUnlock,
   onCloseVaultModal,
   onVaultUnlocked,
   onCloseSettings,
@@ -164,6 +166,8 @@ export func AppModals({
         open={queueSheetOpen}
         tasks={sessionTasks}
         federation={federation}
+        vaultUnlocked={status ? status.vault.unlocked : true}
+        onUnlockVault={onOpenVaultUnlock}
         onReorder={onReorderQueue}
         onSteer={onSteerTask}
         onDeleteOrCancel={onDeleteOrCancelTask}

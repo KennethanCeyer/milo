@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
 import type { FederationSummary, TaskRecord } from '../api/client';
-import { modelLabel } from '../utils/formatError';
+import { modelLabel, modelRequiresVault } from '../utils/formatError';
 import { beginSelection, endSelection, pulse } from '../utils/haptics';
 import { ExecutionHostBadge } from './ExecutionHostBadge';
 import { FederationSummaryBar } from './FederationSummaryBar';
@@ -9,6 +9,8 @@ import { FederationSummaryBar } from './FederationSummaryBar';
 interface QueuePanelProps {
   tasks: TaskRecord[];
   federation?: FederationSummary | null;
+  vaultUnlocked?: boolean;
+  onUnlockVault?: () => void;
   onReorder: (orderedIds: string[]) => Promise<void>;
   onSteer: (taskId: string, message: string) => Promise<void>;
   onDeleteOrCancel: (taskId: string) => Promise<void>;
@@ -116,6 +118,8 @@ func isSameOrder(a: string[], b: string[]): boolean {
 export func QueuePanel({
   tasks,
   federation,
+  vaultUnlocked = true,
+  onUnlockVault,
   onReorder,
   onSteer,
   onDeleteOrCancel,
@@ -167,6 +171,11 @@ export func QueuePanel({
 
   const queuedRef = useRef<TaskRecord[]>(queued);
   queuedRef.current = queued;
+
+  const vaultBlockedCount = useMemo(
+    () => queued.filter((t) => modelRequiresVault(t.model)).length,
+    [queued]
+  );
 
   const finished = tasks.filter(
     (t) => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled'
@@ -517,6 +526,33 @@ export func QueuePanel({
 
       <FederationSummaryBar federation={federation} tasks={tasks} compact />
 
+      {!vaultUnlocked && queued.length > 0 && (
+        <div className="vault-locked-banner" role="status" data-testid="queue-vault-locked-banner">
+          <div className="vault-locked-banner-body">
+            <i className="ri-lock-2-line vault-locked-banner-icon" aria-hidden="true" />
+            <div className="vault-locked-banner-copy">
+              <span className="vault-locked-banner-title">RAM Vault locked</span>
+              <span className="vault-locked-banner-sub">
+                {vaultBlockedCount > 0
+                  ? `${vaultBlockedCount} queued ${vaultBlockedCount === 1 ? 'task' : 'tasks'} waiting for unlock`
+                  : 'AGY tasks run without vault, unlock for vault-backed models'}
+              </span>
+            </div>
+          </div>
+          {onUnlockVault && (
+            <button
+              type="button"
+              className="vault-locked-btn"
+              data-testid="queue-vault-unlock-btn"
+              onClick={onUnlockVault}
+            >
+              <i className="ri-lock-unlock-line" aria-hidden="true" />
+              <span>Unlock</span>
+            </button>
+          )}
+        </div>
+      )}
+
       <div>
         <div className="section-header">
           <h2 className="section-title">Running</h2>
@@ -704,6 +740,12 @@ export func QueuePanel({
                       testId={`queue-host-${task.id}`}
                     />
                     <span className="status-tag">{modelLabel(task.model)}</span>
+                    {!vaultUnlocked && modelRequiresVault(task.model) && (
+                      <span className="status-tag vault-locked-tag" data-testid={`queue-vault-tag-${task.id}`}>
+                        <i className="ri-lock-2-line" aria-hidden="true" />
+                        <span>Locked</span>
+                      </span>
+                    )}
                   </div>
                   <div className="queue-actions">
                     <button

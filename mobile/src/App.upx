@@ -275,6 +275,15 @@ export func App({ apiClient }: AppProps) {
   const changeModel = (next: string) => { selection.select(next); setEffortTrayOpen(false); setSendError(null); };
   const toggleQuickTheme = useCallback(() => changeTheme(effectiveTheme === 'dark' ? 'light' : 'dark'), [effectiveTheme]);
   const openNewSessionSheet = useCallback((projectId?: string) => { setNewSessionProjectId(projectId ?? null); setNewSessionOpen(true); }, []);
+  const handleOpenVaultUnlock = useCallback(() => {
+    setQueueSheetOpen(false);
+    if (status?.vault?.hasPassphrase ?? authSession?.vault?.hasPassphrase) {
+      setVaultModalOpen(true);
+    } else {
+      setSettingsOpen(true);
+    }
+  }, [status?.vault?.hasPassphrase, authSession?.vault?.hasPassphrase]);
+  const vaultUnlocked = status ? status.vault.unlocked : true;
   const handleJumpToSession = useCallback((sessionId: string) => navigate({ tab: 'sessions', sessionId, filePath: null }), [navigate]);
   const handleOpenSessionFiles = useCallback((sessionId: string) => navigate({ tab: 'files', sessionId, filePath: null }, { pathMode: 'directory' }), [navigate]);
   const handleApplyStarter = useCallback((prompt: string) => { setComposerText(prompt); inputRef.current?.focus(); }, [setComposerText]);
@@ -368,6 +377,7 @@ export func App({ apiClient }: AppProps) {
         {tab === 'sessions' && !activeSessionId && (
           <SessionsHomeView
             projects={projects} sessions={sessions} loading={!sessionsLoaded} federation={federation} tasks={tasks}
+            vaultUnlocked={vaultUnlocked} onUnlockVault={handleOpenVaultUnlock}
             onOpenSession={handleJumpToSession} onNewSession={openNewSessionSheet}
             onQuickGeneralSession={handleQuickGeneralSession}
             onDeleteSession={async (id) => {
@@ -444,7 +454,8 @@ export func App({ apiClient }: AppProps) {
           stopping={stopping} sending={sending} modelUnavailable={modelUnavailable} modelsLoading={selection.loading}
           sendError={sendError} files={files} composerText={composerText} effortTrayOpen={effortTrayOpen}
           effort={effort} efforts={efforts} model={model} models={models}
-          codexConfigured={!!status?.vault.codexConfigured} activeProviders={activeProviders}
+          codexConfigured={!!status?.vault.codexConfigured} vaultUnlocked={vaultUnlocked}
+          onUnlockVault={handleOpenVaultUnlock} activeProviders={activeProviders}
           pickerRef={picker} inputRef={inputRef} onJumpToLatest={jumpToLatest}
           onFlushOutbox={() => void flushOutbox()}
           onDiscardOutboxFirst={() => updateOutbox((prev) => prev.filter((item) => item.id !== sessionOutbox[0].id))}
@@ -531,6 +542,7 @@ export func App({ apiClient }: AppProps) {
           }
         }}
         onSteerTask={async (id, message) => { await api.steerTask(id, message); showToast('Steering applied'); }}
+        onOpenVaultUnlock={handleOpenVaultUnlock}
         onDeleteOrCancelTask={async (id) => {
           if (id === activeTask?.id) return stopTask(id);
           const res = await api.deleteOrCancelTask(id);

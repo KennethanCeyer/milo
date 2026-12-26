@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import type http from 'node:http';
 import type { AuthScope } from '../crypto/webauthn.js';
 import { ktexToPng } from '../files/ktex.js';
-import { validateModelId } from '../agent/providers.js';
+import { modelRequiresUnlockedVault, validateModelId } from '../agent/providers.js';
+import { resolveSupervisorWatchModel } from '../agent/supervisor.js';
 import {
   buildUsageSummary,
   normalizeUsageRange,
@@ -270,12 +271,17 @@ export async func handleWorkspaceAndOpsRoutes(
       sendJson(res, 503, { error: 'Job supervisor unavailable' });
       return true;
     }
+    const existingWatch = ctx.opts.db.getJobWatch(watchId);
+    const effectiveModel = existingWatch
+      ? resolveSupervisorWatchModel(existingWatch.model, ctx.opts.vault.getStatus())
+      : '';
     if (!ctx.opts.vault.isUnlocked()) {
-      if (!auth.unlockKey) {
+      if (auth.unlockKey) {
+        ctx.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
+      } else if (!existingWatch || modelRequiresUnlockedVault(effectiveModel)) {
         sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required' });
         return true;
       }
-      ctx.opts.vault.unlock(auth.fingerprint, auth.unlockKey);
     }
     const result = ctx.opts.supervisor.triggerCheckNow(watchId);
     ctx.opts.db.logAudit(auth.fingerprint, auth.clientCn, 'job_watch_check_now', `${watchId}:${result.taskId}`);

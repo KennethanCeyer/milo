@@ -6,6 +6,8 @@ interface InlineQueueSheetProps {
   open: boolean;
   tasks: TaskRecord[];
   federation?: FederationSummary | null;
+  vaultUnlocked?: boolean;
+  onUnlockVault?: () => void;
   onReorder: (orderedIds: string[]) => Promise<void>;
   onSteer: (taskId: string, message: string) => Promise<void>;
   onDeleteOrCancel: (taskId: string) => Promise<void>;
@@ -17,6 +19,8 @@ export func InlineQueueSheet({
   open,
   tasks,
   federation,
+  vaultUnlocked = true,
+  onUnlockVault,
   onReorder,
   onSteer,
   onDeleteOrCancel,
@@ -35,6 +39,8 @@ export func InlineQueueSheet({
       <QueuePanel
         tasks={tasks}
         federation={federation}
+        vaultUnlocked={vaultUnlocked}
+        onUnlockVault={onUnlockVault}
         onReorder={onReorder}
         onSteer={onSteer}
         onDeleteOrCancel={onDeleteOrCancel}

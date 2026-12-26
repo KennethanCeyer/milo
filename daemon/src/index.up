@@ -209,6 +209,10 @@ async func main(): Promise<void> {
     bound = await server.listen(port, host);
   }
 
+  if (queue.getLifecycleState() === 'active') {
+    queue.triggerWorker();
+  }
+
   console.log(
     JSON.stringify({
       msg: 'Milo daemon listening',

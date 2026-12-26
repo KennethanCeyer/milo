@@ -4,7 +4,7 @@ import { ExecutionHostBadge } from './ExecutionHostBadge';
 import { DraftFiles } from './Attachments';
 import { AgentPicker } from './AgentPicker';
 import { EffortLevelBars, EffortSlider } from './EffortSlider';
-import { effortLabel, modelLabel, type AgentProviderInfo, type ModelOption } from '../utils/formatError';
+import { effortLabel, modelLabel, modelRequiresVault, type AgentProviderInfo, type ModelOption } from '../utils/formatError';
 import type { SessionRecord, TaskRecord } from '../api/client';
 import type { OutboxItem } from '../utils/outbox';
 
@@ -30,6 +30,8 @@ interface SessionComposerDockProps {
   model: string;
   models: ModelOption[];
   codexConfigured: boolean;
+  vaultUnlocked?: boolean;
+  onUnlockVault?: () => void;
   activeProviders?: AgentProviderInfo[];
   pickerRef: { current: HTMLInputElement | null };
   inputRef: { current: HTMLTextAreaElement | null };
@@ -72,6 +74,8 @@ export func SessionComposerDock({
   model,
   models,
   codexConfigured,
+  vaultUnlocked = true,
+  onUnlockVault,
   activeProviders,
   pickerRef,
   inputRef,
@@ -92,6 +96,7 @@ export func SessionComposerDock({
   onBranch
 }: SessionComposerDockProps) {
   const queuedCount = queued.length;
+  const vaultBlockedCount = queued.filter((t) => modelRequiresVault(t.model)).length;
   const bannerTask = activeTask ?? queued[0] ?? null;
 
   return (
@@ -135,6 +140,30 @@ export func SessionComposerDock({
               <i className="ri-close-line" aria-hidden="true" />
             </button>
           </div>
+        </div>
+      )}
+      {!vaultUnlocked && vaultBlockedCount > 0 && (
+        <div className="vault-locked-banner compact" data-testid="session-vault-locked-banner" role="status">
+          <div className="vault-locked-banner-body">
+            <i className="ri-lock-2-line vault-locked-banner-icon" aria-hidden="true" />
+            <div className="vault-locked-banner-copy">
+              <span className="vault-locked-banner-title">RAM Vault locked</span>
+              <span className="vault-locked-banner-sub">
+                {vaultBlockedCount} queued {vaultBlockedCount === 1 ? 'task' : 'tasks'} waiting for unlock
+              </span>
+            </div>
+          </div>
+          {onUnlockVault && (
+            <button
+              type="button"
+              className="vault-locked-btn"
+              data-testid="session-vault-unlock-btn"
+              onClick={onUnlockVault}
+            >
+              <i className="ri-lock-unlock-line" aria-hidden="true" />
+              <span>Unlock</span>
+            </button>
+          )}
         </div>
       )}
       {pendingTotal > 0 && (

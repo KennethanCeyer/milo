@@ -7,6 +7,7 @@ import {
   detectBinaryPath,
   detectModelProvider,
   inspectProviders,
+  modelRequiresUnlockedVault,
   resolveDefaultModel,
   stripProviderPrefix,
   validateModelId
@@ -237,7 +238,8 @@ export class JobSupervisor {
     if (watch.status === 'completed' || watch.status === 'cancelled' || watch.status === 'failed') {
       throw new Error(`Cannot check a ${watch.status} job watch`);
     }
-    if (!this.vault.isUnlocked()) {
+    const effectiveModel = resolveSupervisorWatchModel(watch.model, this.vault.getStatus());
+    if (!this.vault.isUnlocked() && modelRequiresUnlockedVault(effectiveModel)) {
       throw new Error('Vault is locked: unlock the vault before triggering a check-in');
     }
     if (watch.activeTaskId) {
@@ -288,7 +290,8 @@ export class JobSupervisor {
 
     const trigger = this.detectWakeTrigger(current, job, delta, nowMs);
     if (!trigger) return false;
-    if (!this.vault.isUnlocked()) return false;
+    const effectiveModel = resolveSupervisorWatchModel(current.model, this.vault.getStatus());
+    if (!this.vault.isUnlocked() && modelRequiresUnlockedVault(effectiveModel)) return false;
 
     this.wakeWatch(current, trigger.reason, trigger.detail, job, delta, nowMs);
     return true;

@@ -77,10 +77,20 @@ describe('WorkspaceManager sandbox & file operations', () => {
       const found = ws.searchFiles('hello');
       expect(found.map((f) => f.path)).toContain('src/hello.ts');
 
-      // Path traversal & symlink escapes MUST be rejected
+      // Workspace-internal absolute paths normalize safely without duplicating rootDir
+      expect(ws.resolveSafe(ws.rootDir)).toBe(ws.rootDir);
+      expect(ws.resolveSafe(path.join(ws.rootDir, 'src', 'hello.ts'))).toBe(path.join(ws.rootDir, 'src', 'hello.ts'));
+      expect(ws.resolveSafe(path.join(ws.rootDir, 'src', '..', 'src', 'hello.ts'))).toBe(path.join(ws.rootDir, 'src', 'hello.ts'));
+      expect(ws.resolveSafe('/src/hello.ts')).toBe(path.join(ws.rootDir, 'src', 'hello.ts'));
+
+      // Path traversal & symlink escapes MUST be rejected (relative and absolute)
       expect(() => ws.resolveSafe('../etc/passwd')).toThrow(/Access denied/);
+      expect(() => ws.resolveSafe(`${ws.rootDir}/../../etc/passwd`)).toThrow(/Access denied/);
+      // Leading-slash paths outside rootDir remain strictly confined inside workspace root
+      expect(ws.resolveSafe('/etc/passwd')).toBe(path.join(ws.rootDir, 'etc', 'passwd'));
       expect(() => ws.resolveSafe('src/\0bad')).toThrow(/null byte/);
       expect(() => ws.readTextFile('escape.txt')).toThrow(/symlink escapes/);
+      expect(() => ws.resolveSafe(path.join(ws.rootDir, 'escape.txt'))).toThrow(/symlink escapes/);
       expect(() => ws.readTextFile('src')).toThrow(/Cannot read a directory/);
       expect(() => ws.writeTextFile('', 'x')).toThrow(/Cannot overwrite/);
       expect(() => ws.deletePath('')).toThrow(/Cannot delete workspace root/);

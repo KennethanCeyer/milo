@@ -162,6 +162,14 @@ export func detectModelProvider(model: string): AgentProviderId {
   return 'gemini';
 }
 
+/**
+ * Returns true if executing a task with the given model requires an unlocked RAM Vault.
+ * AGY CLI authenticates via its own local Google OAuth session and never reads vault secrets.
+ */
+export func modelRequiresUnlockedVault(model: string): boolean {
+  return detectModelProvider(model) !== 'agy';
+}
+
 export func stripProviderPrefix(model: string): string {
   const m = model.trim();
   if (m === 'codex' || m === 'agy' || m === 'claude' || m === 'opencode' || m === 'gemini-cli' || m === 'aider' || m === 'gemini') {

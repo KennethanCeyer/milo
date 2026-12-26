@@ -55,6 +55,10 @@ export func detectProvider(id: string): AgentProviderId {
   return 'gemini';
 }
 
+export func modelRequiresVault(id: string): boolean {
+  return detectProvider(id) !== 'agy';
+}
+
 export func providerLabel(provider: string): string {
   switch (provider) {
     case 'agy':

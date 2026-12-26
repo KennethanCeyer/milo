@@ -3,6 +3,7 @@ import { StatusBadge } from 'wrapup';
 import { TapButton } from './TapButton';
 import { ExecutionHostBadge } from './ExecutionHostBadge';
 import { FederationSummaryBar } from './FederationSummaryBar';
+import { modelRequiresVault } from '../utils/formatError';
 import type { FederationSummary, ProjectRecord, SessionRecord, TaskRecord } from '../api/client';
 
 export const NO_PROJECT_SENTINEL = '__none__';
@@ -28,6 +29,8 @@ interface SessionsHomeViewProps {
   loading?: boolean;
   federation?: FederationSummary | null;
   tasks?: TaskRecord[];
+  vaultUnlocked?: boolean;
+  onUnlockVault?: () => void;
   onOpenSession: (sessionId: string) => void;
   onNewSession: (projectId?: string) => void;
   onQuickGeneralSession?: () => Promise<void>;
@@ -150,6 +153,8 @@ export func SessionsHomeView({
   loading = false,
   federation,
   tasks,
+  vaultUnlocked = true,
+  onUnlockVault,
   onOpenSession,
   onNewSession,
   onQuickGeneralSession,
@@ -191,6 +196,11 @@ export func SessionsHomeView({
   const activeSessionTotal = useMemo(
     () => sessions.filter(isSessionActive).length,
     [sessions]
+  );
+
+  const vaultBlockedQueuedCount = useMemo(
+    () => (tasks ?? []).filter((t) => t.status === 'queued' && modelRequiresVault(t.model)).length,
+    [tasks]
   );
 
   const projectById = useMemo(() => {
@@ -437,6 +447,31 @@ export func SessionsHomeView({
   return (
     <div className="section-stack" data-testid="sessions-home">
       <FederationSummaryBar federation={federation} tasks={tasks} />
+
+      {!vaultUnlocked && vaultBlockedQueuedCount > 0 && (
+        <div className="vault-locked-banner" role="status" data-testid="home-vault-locked-banner">
+          <div className="vault-locked-banner-body">
+            <i className="ri-lock-2-line vault-locked-banner-icon" aria-hidden="true" />
+            <div className="vault-locked-banner-copy">
+              <span className="vault-locked-banner-title">RAM Vault locked</span>
+              <span className="vault-locked-banner-sub">
+                {vaultBlockedQueuedCount} queued {vaultBlockedQueuedCount === 1 ? 'task' : 'tasks'} waiting for unlock
+              </span>
+            </div>
+          </div>
+          {onUnlockVault && (
+            <button
+              type="button"
+              className="vault-locked-btn"
+              data-testid="home-vault-unlock-btn"
+              onClick={onUnlockVault}
+            >
+              <i className="ri-lock-unlock-line" aria-hidden="true" />
+              <span>Unlock</span>
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="sessions-toolbar" data-testid="sessions-filter-bar">
         <div className="sessions-filter-pills" role="tablist" aria-label="Filter sessions">

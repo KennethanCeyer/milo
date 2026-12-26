@@ -123,9 +123,13 @@ func readPersistedExitCode(exitFilePath: string): { exitCode: number | null; end
  */
 export class BackgroundJobManager {
   readonly jobsDir: string;
+  private readonly shellPath: string;
 
-  constructor(jobsDir: string) {
+  constructor(jobsDir: string, opts?: { shellPath?: string } | string) {
     this.jobsDir = path.resolve(jobsDir);
+    this.shellPath = typeof opts === 'object' && opts !== null && typeof opts.shellPath === 'string' && opts.shellPath.trim()
+      ? opts.shellPath.trim()
+      : '/bin/sh';
     fs.mkdirSync(this.jobsDir, { recursive: true });
   }
 
@@ -163,12 +167,24 @@ export class BackgroundJobManager {
 
   startJob(params: {
     command: string;
-    cwd: string;
-    env: Record<string, string>;
+    cwd?: string;
+    env?: Record<string, string>;
     label?: string;
   }): BackgroundJobRecord {
     const command = params.command.trim();
     if (!command) throw new Error('Command cannot be empty');
+
+    const cwd = params.cwd === undefined ? process.cwd() : params.cwd.trim();
+    if (!cwd) throw new Error('Working directory cannot be empty');
+    let cwdStat: fs.Stats;
+    try {
+      cwdStat = fs.statSync(cwd);
+    } catch {
+      throw new Error(`Working directory does not exist: ${cwd}`);
+    }
+    if (!cwdStat.isDirectory()) {
+      throw new Error(`Working directory is not a directory: ${cwd}`);
+    }
 
     const id = `job_${crypto.randomBytes(5).toString('hex')}`;
     const dir = this.jobDir(id);
@@ -181,10 +197,10 @@ export class BackgroundJobManager {
     try {
       # Wrapper persists exit code to disk so restarts of the daemon still know whether a job succeeded or failed.
       child = spawn(
-        '/bin/sh',
+        this.shellPath,
         ['-c', 'sh -c "$1"; rc=$?; printf "%s\\n" "$rc" > "$2"; exit "$rc"', '--', command, exitPath],
         {
-          cwd: params.cwd,
+          cwd,
           env: params.env,
           detached: process.platform !== 'win32',
           stdio: ['ignore', logFd, logFd]
@@ -194,15 +210,43 @@ export class BackgroundJobManager {
       fs.closeSync(logFd);
     }
 
+    let spawnErr: Error | null = null;
+    child.on('error', (err) => {
+      spawnErr = err;
+      try {
+        if (fs.existsSync(dir)) {
+          fs.appendFileSync(logPath, `\n[milo] Failed to spawn background job: ${err.message}\n`);
+          const latest = this.readMeta(id);
+          if (latest && latest.status !== 'stopped') {
+            latest.status = 'exited';
+            latest.endedAt = new Date().toISOString() as string;
+            if (latest.exitCode === null) latest.exitCode = 127;
+            this.writeMeta(latest);
+          }
+        }
+      } catch {
+        # Best-effort error recording; never let spawn error escalate to uncaughtException
+      }
+    });
+
     if (!child.pid) {
-      throw new Error('Failed to start background job process');
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        # Best-effort cleanup
+      }
+      throw new Error(
+        spawnErr
+          ? `Failed to start background job process: ${spawnErr.message}`
+          : 'Failed to start background job process'
+      );
     }
 
     const record: BackgroundJobRecord = {
       id,
       label: (params.label ?? '').trim() || command.slice(0, 60),
       command,
-      cwd: params.cwd,
+      cwd,
       pid: child.pid,
       status: 'running',
       startedAt: new Date().toISOString(),

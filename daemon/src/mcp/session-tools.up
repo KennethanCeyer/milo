@@ -2,6 +2,7 @@ import type { QueueManager } from '../queue/manager.js';
 import type { WorkspaceManager } from '../files/workspace.js';
 import type { DaemonDatabase } from '../db/database.js';
 import { MAX_AGENT_ENQUEUES_PER_TASK } from '../agent/runner.js';
+import { modelRequiresUnlockedVault } from '../agent/providers.js';
 import { collectWorkspaceDiff } from '../agent/live-diff.js';
 import { addOrGetProject, addWorkspaceRepo, autoSyncWorkspaceProjects } from './projects.js';
 import type { McpAuthContext } from './handler.js';
@@ -82,13 +83,16 @@ async func handleQueueMcpTools(
   auth: McpAuthContext
 ): Promise<{ handled: boolean; result?: unknown }> {
   if (name === 'agent_enqueue_task') {
-    deps.unlockVaultForAuth(auth);
     if (auth.enqueuedCounter && auth.enqueuedCounter.count >= MAX_AGENT_ENQUEUES_PER_TASK) {
       throw new Error(`Per-task enqueue safety limit reached (${MAX_AGENT_ENQUEUES_PER_TASK} tasks per turn)`);
     }
-    const resolvedSessionId = resolveSessionForEnqueue(deps, args, auth);
     const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
     const effectiveModel = requestedModel ?? auth.defaultModel;
+    const resolvedModel = deps.queue.resolveEnqueueModel(effectiveModel);
+    if (modelRequiresUnlockedVault(resolvedModel) || (!auth.internalAgent && Boolean(auth.unlockKey))) {
+      deps.unlockVaultForAuth(auth);
+    }
+    const resolvedSessionId = resolveSessionForEnqueue(deps, args, auth);
     const requestedEffort = typeof args.effort === 'string' && args.effort.trim() ? args.effort.trim() : undefined;
     const effectiveEffort = requestedEffort ?? (!requestedModel || requestedModel === auth.defaultModel ? auth.defaultEffort : undefined);
     const task = deps.queue.enqueue({
@@ -143,7 +147,6 @@ async func handleQueueMcpTools(
     return { handled: true, result: deps.queue.deleteOrCancel(taskId) };
   }
   if (name === 'agent_requeue_task') {
-    deps.unlockVaultForAuth(auth);
     const taskId = String(args.taskId ?? '').trim();
     if (!taskId) throw new Error('taskId is required');
     if (auth.currentTaskId && taskId === auth.currentTaskId) throw new Error('Cannot cancel the currently executing task from within itself');
@@ -152,6 +155,10 @@ async func handleQueueMcpTools(
     }
     const original = deps.queue.getTaskDetail(taskId);
     if (!original) throw new Error('Task not found');
+    const nextModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : original.model;
+    if (modelRequiresUnlockedVault(nextModel) || (!auth.internalAgent && Boolean(auth.unlockKey))) {
+      deps.unlockVaultForAuth(auth);
+    }
     const cancelled = original.status === 'running' || original.status === 'queued' ? deps.queue.deleteOrCancel(taskId) : { action: 'kept', taskId };
     const requeued = deps.queue.enqueue({
       prompt: typeof args.prompt === 'string' && args.prompt.trim() ? args.prompt.trim() : original.prompt,
@@ -246,7 +253,13 @@ export async func tryCallSessionOrProjectMcpTool(
     const parentSessionId = String(args.sessionId ?? '').trim();
     if (!parentSessionId) throw new Error('sessionId is required');
     const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
-    if (prompt) deps.unlockVaultForAuth(auth);
+    const branchModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
+    if (prompt) {
+      const resolvedBranchModel = deps.queue.resolveEnqueueModel(branchModel);
+      if (modelRequiresUnlockedVault(resolvedBranchModel) || (!auth.internalAgent && Boolean(auth.unlockKey))) {
+        deps.unlockVaultForAuth(auth);
+      }
+    }
     const session = deps.db.branchSession({
       parentSessionId,
       fromTaskId: typeof args.fromTaskId === 'string' ? args.fromTaskId : undefined,

@@ -5,7 +5,7 @@ import type { DaemonDatabase, ToolPolicyAction } from '../db/database.js';
 import type { BackgroundJobManager } from '../agent/jobs.js';
 import { resolveSupervisorWatchModel, type JobSupervisor } from '../agent/supervisor.js';
 import { getSteamStatus, listSteamDeployRuns, triggerSteamDeploy } from './steam.js';
-import { inspectProviders, validateModelId } from '../agent/providers.js';
+import { inspectProviders, modelRequiresUnlockedVault, validateModelId } from '../agent/providers.js';
 import { buildSafeEnv } from '../agent/shell.js';
 import { normalizeUsageRange, rangeSinceIso } from '../agent/usage.js';
 import { formatPeerDisplayName, normalizeHostOs } from '../federation.js';
@@ -352,8 +352,15 @@ export async func tryCallOpsMcpTool(
   }
   if (name === 'job_watch_check_now') {
     if (!deps.supervisor) throw new Error('Job supervisor is unavailable');
-    deps.unlockVaultForAuth(auth);
-    return { handled: true, result: deps.supervisor.triggerCheckNow(String(args.watchId ?? '').trim()) };
+    const watchId = String(args.watchId ?? '').trim();
+    const existingWatch = deps.db?.getJobWatch(watchId);
+    const effectiveModel = existingWatch
+      ? resolveSupervisorWatchModel(existingWatch.model, deps.vault.getStatus())
+      : '';
+    if (!deps.vault.isUnlocked() && (Boolean(auth.unlockKey) || !existingWatch || modelRequiresUnlockedVault(effectiveModel))) {
+      deps.unlockVaultForAuth(auth);
+    }
+    return { handled: true, result: deps.supervisor.triggerCheckNow(watchId) };
   }
   if (name === 'job_watch_update') {
     if (!deps.db) throw new Error('Job watches database is unavailable');

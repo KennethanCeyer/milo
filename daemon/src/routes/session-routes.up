@@ -5,6 +5,7 @@ import type { WorkspaceManager } from '../files/workspace.js';
 import type { QueueManager } from '../queue/manager.js';
 import type { ModelCatalog } from '../agent/catalog.js';
 import { collectWorkspaceDiff } from '../agent/live-diff.js';
+import { modelRequiresUnlockedVault } from '../agent/providers.js';
 import { saveAttachments } from '../files/attachments.js';
 import { addWorkspaceRepo, autoSyncWorkspaceProjects } from '../mcp/projects.js';
 import type { AuthScope } from '../crypto/webauthn.js';
@@ -186,14 +187,22 @@ async func handleSessionBranch(
   const effectivePrompt = rawPrompt || (hasAttachments ? 'Please inspect the attached files.' : '');
   const willEnqueue = Boolean(effectivePrompt);
 
-  if (willEnqueue && typeof body.model === 'string') {
-    deps.catalog.validate(body.model.trim(), body.effort);
+  const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+  if (willEnqueue && requestedModel) {
+    deps.catalog.validate(requestedModel, body.effort);
   }
-  const locked = willEnqueue && !deps.vault.isUnlocked();
-  if (locked) {
-    if (!auth.unlockKey) { sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required to decrypt API key' }); return; }
-    if (auth.principalType === 'device_token' && !deps.requireScope(auth, 'vault:unlock', res)) return;
-    deps.unlockVaultWithAuth(auth);
+  const effectiveModel = willEnqueue ? deps.queue.resolveEnqueueModel(requestedModel) : '';
+  const needsVault = willEnqueue && modelRequiresUnlockedVault(effectiveModel);
+  let unlockedForRequest = false;
+  if (willEnqueue && !deps.vault.isUnlocked()) {
+    if (auth.unlockKey) {
+      if (auth.principalType === 'device_token' && !deps.requireScope(auth, 'vault:unlock', res)) return;
+      deps.unlockVaultWithAuth(auth);
+      unlockedForRequest = true;
+    } else if (needsVault) {
+      sendJson(res, 403, { error: 'Vault locked: X-Client-Unlock-Key required to decrypt API key' });
+      return;
+    }
   }
 
   let createdSessionId: string | null = null;
@@ -219,7 +228,7 @@ async func handleSessionBranch(
       task = deps.queue.enqueue({
         prompt: effectivePrompt, clientCn: auth.clientCn, sessionId: branched.id, notifyFingerprint: auth.fingerprint,
         liveSearch: body.liveSearch === true, attachments: batch?.attachments,
-        model: typeof body.model === 'string' ? body.model : undefined,
+        model: requestedModel,
         effort: typeof body.effort === 'string' ? body.effort : undefined,
         thinkingBudget: typeof body.thinkingBudget === 'number' ? body.thinkingBudget : undefined
       });
@@ -232,7 +241,7 @@ async func handleSessionBranch(
     sendJson(res, 201, { session: latestSession, task });
   } catch (err) {
     if (createdSessionId) deps.db.deleteSession(createdSessionId);
-    if (locked) deps.vault.lock();
+    if (unlockedForRequest) deps.vault.lock();
     batch?.discard();
     throw err;
   }

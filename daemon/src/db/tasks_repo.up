@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { modelRequiresUnlockedVault } from '../agent/providers.js';
 import {
   normalizeExecutionHost,
   resolveDefaultLocalHost,
@@ -190,9 +191,12 @@ export class TasksRepo {
     return this.getTask(id);
   }
 
-  getSoonestRetryAt(): string | null {
+  getSoonestRetryAt(vaultLocked = false): string | null {
+    const sql = vaultLocked
+      ? `SELECT MIN(next_retry_at) AS soonest FROM tasks WHERE status = 'queued' AND next_retry_at IS NOT NULL AND (model = 'agy' OR model LIKE 'agy:%')`
+      : `SELECT MIN(next_retry_at) AS soonest FROM tasks WHERE status = 'queued' AND next_retry_at IS NOT NULL`;
     const row = this.db
-      .prepare(`SELECT MIN(next_retry_at) AS soonest FROM tasks WHERE status = 'queued' AND next_retry_at IS NOT NULL`)
+      .prepare(sql)
       .get() as { soonest?: string | null } | undefined;
     return row?.soonest ? String(row.soonest) : null;
   }
@@ -358,7 +362,7 @@ export class TasksRepo {
     return rows.map((r) => this.mapTask(r));
   }
 
-  getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false): TaskRecord | null {
+  getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false, vaultLocked = false): TaskRecord | null {
     const nowIso = new Date().toISOString() as string;
     const clauses: string[] = [`status = 'queued'`, `(next_retry_at IS NULL OR next_retry_at <= ?)`];
     const params: string[] = [nowIso];
@@ -367,10 +371,28 @@ export class TasksRepo {
       for (const k of excludeSessionKeys) params.push(k);
     }
     if (excludeCodex) clauses.push(`model != 'codex' AND model NOT LIKE 'codex:%'`);
-    const row = this.db
-      .prepare(`SELECT * FROM tasks WHERE ${clauses.join(' AND ')} ORDER BY position ASC, created_at ASC LIMIT 1`)
-      .get(...params) as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
+    if (!vaultLocked) {
+      const row = this.db
+        .prepare(`SELECT * FROM tasks WHERE ${clauses.join(' AND ')} ORDER BY position ASC, created_at ASC LIMIT 1`)
+        .get(...params) as Record<string, unknown> | undefined;
+      return row ? this.mapTask(row) : null;
+    }
+    # When RAM Vault is locked, only vault-independent tasks (e.g. agy:*) can run,
+    # while preserving strict FIFO ordering within each session lane.
+    const rows = this.db
+      .prepare(`SELECT * FROM tasks WHERE ${clauses.join(' AND ')} ORDER BY position ASC, created_at ASC`)
+      .all(...params) as Array<Record<string, unknown>>;
+    const blockedSessions = new Set<string>();
+    for (const row of rows) {
+      const task = this.mapTask(row);
+      const sessionKey = task.sessionId ?? '__global__';
+      if (blockedSessions.has(sessionKey)) continue;
+      if (!modelRequiresUnlockedVault(task.model)) {
+        return task;
+      }
+      blockedSessions.add(sessionKey);
+    }
+    return null;
   }
 
   getRunningTask(): TaskRecord | null {

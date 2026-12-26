@@ -482,6 +482,7 @@ async func runCliSubprocess(params: {
     let stderr = '';
     let launchError: Error | null = null;
     let timedOut = false;
+    let settled = false;
     let forceKillTimer: NodeJS.Timeout | null = null;
 
     const stopChild = () => {
@@ -510,23 +511,13 @@ async func runCliSubprocess(params: {
     const onAbort = () => stopChild();
     params.signal.addEventListener('abort', onAbort, { once: true });
 
-    child.once('error', (err) => {
-      launchError = err;
-    });
-
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      armInactivityTimer();
-      const next = stderr + chunk.toString();
-      stderr = next.length > 8000 ? next.slice(next.length - 8000) : next;
-    });
-
     const rl = createInterface({ input: child.stdout });
     rl.on('line', (line) => {
       armInactivityTimer();
       params.onLine(line);
     });
 
-    child.once('close', (code) => {
+    const cleanup = () => {
       if (timer) clearTimeout(timer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       if ((params.signal.aborted || timedOut) && child.pid) {
@@ -535,6 +526,27 @@ async func runCliSubprocess(params: {
       unregisterChildProcessGroup(child.pid);
       params.signal.removeEventListener('abort', onAbort);
       rl.close();
+    };
+
+    child.on('error', (err) => {
+      launchError = err;
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const name = AGENT_PROVIDER_DEFINITIONS[params.provider].name;
+      reject(new Error(`Install ${name} CLI on the Milo daemon (${AGENT_PROVIDER_DEFINITIONS[params.provider].installHint}).`));
+    });
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      armInactivityTimer();
+      const next = stderr + chunk.toString();
+      stderr = next.length > 8000 ? next.slice(next.length - 8000) : next;
+    });
+
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (params.signal.aborted) {
         reject(new Error('CANCELLED'));
         return;

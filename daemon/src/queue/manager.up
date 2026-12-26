@@ -540,6 +540,23 @@ export class QueueManager extends EventEmitter {
     });
   }
 
+  resolveEnqueueModel(requestedModel?: string): string {
+    let model = requestedModel?.trim() || this.defaultModel;
+    if (!requestedModel?.trim() && detectModelProvider(model) === 'gemini') {
+      const vaultStatus = this.vault.getStatus();
+      if (!vaultStatus.geminiConfigured) {
+        model = resolveDefaultModel(
+          inspectProviders({
+            apiKeyConfigured: false,
+            codexConfigured: vaultStatus.codexConfigured,
+            providerKeyNames: vaultStatus.providerKeyNames
+          })
+        );
+      }
+    }
+    return model;
+  }
+
   enqueue(input: {
     prompt: string;
     clientCn: string;
@@ -577,19 +594,7 @@ export class QueueManager extends EventEmitter {
         throw new Error('Session not found');
       }
     }
-    let model = input.model?.trim() || this.defaultModel;
-    if (!input.model?.trim() && detectModelProvider(model) === 'gemini') {
-      const vaultStatus = this.vault.getStatus();
-      if (!vaultStatus.geminiConfigured) {
-        model = resolveDefaultModel(
-          inspectProviders({
-            apiKeyConfigured: false,
-            codexConfigured: vaultStatus.codexConfigured,
-            providerKeyNames: vaultStatus.providerKeyNames
-          })
-        );
-      }
-    }
+    const model = this.resolveEnqueueModel(input.model);
     validateModelId(model);
     if (input.effort !== undefined && !/^[a-z][a-z0-9_-]{0,31}$/.test(input.effort)) throw new Error('Invalid effort');
     const task = this.db.createTask({
@@ -820,7 +825,7 @@ export class QueueManager extends EventEmitter {
   private scheduleRetryWakeup(): void {
     this.clearRetryTimer();
     if (this.draining || this.lifecycleState !== 'active') return;
-    const soonest = this.db.getSoonestRetryAt();
+    const soonest = this.db.getSoonestRetryAt(!this.vault.isUnlocked());
     if (!soonest) return;
     const targetMs = Date.parse(soonest);
     if (!Number.isFinite(targetMs)) return;
@@ -833,7 +838,8 @@ export class QueueManager extends EventEmitter {
   }
 
   triggerWorker(): void {
-    if (this.draining || this.lifecycleState !== 'active' || !this.vault.isUnlocked()) return;
+    if (this.draining || this.lifecycleState !== 'active') return;
+    const vaultLocked = !this.vault.isUnlocked();
     if (!this.db.renewWorkerLease(this.instanceId, this.workerLeaseTtlMs)) {
       this.lifecycleState = 'standby';
       this.stopLeaseHeartbeat();
@@ -843,7 +849,7 @@ export class QueueManager extends EventEmitter {
     while (this.activeWorkers.size < this.maxConcurrentSessions) {
       const busySessions = Array.from(this.activeWorkers.values(), (w) => w.sessionKey);
       const codexBusy = !this.allowConcurrentCodex && Array.from(this.activeWorkers.values()).some((w) => w.codex);
-      const next = this.db.getNextQueuedTask(busySessions, codexBusy);
+      const next = this.db.getNextQueuedTask(busySessions, codexBusy, vaultLocked);
       if (!next) break;
       if (!this.db.claimTaskForExecution(next.id, this.instanceId)) {
         break;
@@ -947,7 +953,7 @@ export class QueueManager extends EventEmitter {
       this.broadcast('sessions_updated', { sessions: this.db.listSessions(), projects: this.db.listProjects() });
       this.notifyFederationChanged();
 
-      if (!this.draining && this.vault.isUnlocked()) {
+      if (!this.draining) {
         this.triggerWorker();
       }
 

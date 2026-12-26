@@ -212,7 +212,7 @@ export class DaemonDatabase {
   updateTaskModel(id: string, model: string, effort?: string): TaskRecord | null {
     return this.tasksRepo.updateTaskModel(id, model, effort);
   }
-  getSoonestRetryAt(): string | null { return this.tasksRepo.getSoonestRetryAt(); }
+  getSoonestRetryAt(vaultLocked = false): string | null { return this.tasksRepo.getSoonestRetryAt(vaultLocked); }
   getTaskByClientRequestId(clientRequestId: string): TaskRecord | null { return this.tasksRepo.getTaskByClientRequestId(clientRequestId); }
   saveTaskCheckpoint(taskId: string, checkpoint: TaskCheckpoint): void { this.checkpointsRepo.saveTaskCheckpoint(taskId, checkpoint); }
   getTaskCheckpoint(taskId: string): TaskCheckpoint | null { return this.checkpointsRepo.getTaskCheckpoint(taskId); }
@@ -242,8 +242,8 @@ export class DaemonDatabase {
   getTask(id: string): TaskRecord | null { return this.tasksRepo.getTask(id); }
   listTasks(limit = 100, sessionId?: string): TaskRecord[] { return this.tasksRepo.listTasks(limit, sessionId); }
   listRecentTerminalTasks(limit = 20): TaskRecord[] { return this.tasksRepo.listRecentTerminalTasks(limit); }
-  getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false): TaskRecord | null {
-    return this.tasksRepo.getNextQueuedTask(excludeSessionKeys, excludeCodex);
+  getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false, vaultLocked = false): TaskRecord | null {
+    return this.tasksRepo.getNextQueuedTask(excludeSessionKeys, excludeCodex, vaultLocked);
   }
   getRunningTask(): TaskRecord | null { return this.tasksRepo.getRunningTask(); }
   countActiveOrQueued(): number { return this.tasksRepo.countActiveOrQueued(); }

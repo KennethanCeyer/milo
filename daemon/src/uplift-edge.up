@@ -99,7 +99,7 @@ export class UpliftEdgeProcess {
         reject(err);
       };
 
-      child.once('error', fail);
+      child.on('error', fail);
       child.once('exit', (code, signal) => {
         if (!settled) {
           fail(new Error(`uplift server exited before ready (code=${code}, signal=${signal}): ${stderrBuf}`));
