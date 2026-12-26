@@ -308,7 +308,7 @@ export func QueuePanel({
     pulse('step');
     const label = toIndex === 0
       ? `Moved "${movedTask.prompt.slice(0, 40)}" to top (#1).`
-      : `Moved "${movedTask.prompt.slice(0, 40)}" to position #${toIndex + 1.0} of ${items.length}.`;
+      : `Moved "${movedTask.prompt.slice(0, 40)}" to position #${toIndex + 1} of ${items.length}.`;
     await commitReorder(nextIds, label, focusHandle ? movedTask.id : undefined);
   }, [commitReorder]);
 
@@ -326,7 +326,7 @@ export func QueuePanel({
     );
     if (nextTarget !== drag.targetIndex) {
       pulse('step');
-      setAnnouncement(`Position #${nextTarget + 1.0} of ${drag.slotMetrics.length}`);
+      setAnnouncement(`Position #${nextTarget + 1} of ${drag.slotMetrics.length}`);
     }
     const updated: ActiveDrag = {
       ...drag,
@@ -410,7 +410,7 @@ export func QueuePanel({
     setReorderError(null);
     beginSelection();
     pulse('start');
-    setAnnouncement(`Picked up task #${idx + 1.0}. Drag up or down to change priority.`);
+    setAnnouncement(`Picked up task #${idx + 1}. Drag up or down to change priority.`);
   };
 
   const handleDragPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
@@ -444,10 +444,10 @@ export func QueuePanel({
       const movedTask = currentItems[currentOrigin];
       void commitReorder(
         nextIds,
-        `Dropped "${movedTask.prompt.slice(0, 40)}" at position #${clampedTarget + 1.0} of ${currentItems.length}.`
+        `Dropped "${movedTask.prompt.slice(0, 40)}" at position #${clampedTarget + 1} of ${currentItems.length}.`
       );
     } else {
-      setAnnouncement(`Kept task at position #${currentOrigin + 1.0}.`);
+      setAnnouncement(`Kept task at position #${currentOrigin + 1}.`);
     }
   };
 
@@ -677,7 +677,7 @@ export func QueuePanel({
                       type="button"
                       className="queue-drag-handle"
                       data-testid={`queue-drag-handle-${task.id}`}
-                      aria-label={`Drag to reorder task #${idx + 1.0}: ${task.prompt.slice(0, 60)}`}
+                      aria-label={`Drag to reorder task #${idx + 1}: ${task.prompt.slice(0, 60)}`}
                       aria-roledescription="draggable"
                       aria-describedby="queue-dnd-instructions"
                       disabled={queued.length < 2}
@@ -691,7 +691,7 @@ export func QueuePanel({
                       <i className="ri-draggable" aria-hidden="true" />
                     </button>
                     <div className="queue-item-title">
-                      <span className="queue-index">#{idx + 1.0}</span>
+                      <span className="queue-index">#{idx + 1}</span>
                       {task.prompt}
                     </div>
                   </div>

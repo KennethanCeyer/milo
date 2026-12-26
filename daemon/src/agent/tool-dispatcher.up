@@ -78,7 +78,7 @@ async func execFileOrShellTool(
       command: 'git fetch --all --prune && git pull --ff-only',
       cwd: workspace.resolveSafe(repoPath),
       env: buildSafeEnv(workspace.rootDir),
-      timeoutMs: 60_000.0,
+      timeoutMs: 60_000,
       signal: ctx?.signal
     });
     return { ...res, repoPath, stdout: res.stdout.slice(-8000), stderr: res.stderr.slice(-4000) };
@@ -101,7 +101,7 @@ async func execFileOrShellTool(
       `gh pr create --title ${esc(title)} --body ${esc(body || title)}${baseFlag}`
     ].join(' && ');
     const res = await runShellCommand({
-      command: cmd, cwd: workspace.resolveSafe(repoPath), env: buildSafeEnv(workspace.rootDir), timeoutMs: 90_000.0, signal: ctx?.signal
+      command: cmd, cwd: workspace.resolveSafe(repoPath), env: buildSafeEnv(workspace.rootDir), timeoutMs: 90_000, signal: ctx?.signal
     });
     if (!res.ok) return { ...res, repoPath, branch };
     const lines = res.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -142,10 +142,10 @@ async func execJobsAndWatchesTool(
   }
   if (name === 'wait_seconds') {
     const raw = Number(args.seconds ?? 10);
-    const seconds = Number.isFinite(raw) ? Math.max(0.05, Math.min(300.0, raw)) : 10.0;
+    const seconds = Number.isFinite(raw) ? Math.max(0.05, Math.min(300, raw)) : 10;
     const signal = ctx?.signal ?? new AbortController().signal;
     const started = Date.now();
-    const outcome = await sleepAbortable(seconds * 1000.0, signal, ctx?.hasPendingSteerings);
+    const outcome = await sleepAbortable(seconds * 1000, signal, ctx?.hasPendingSteerings);
     const waitedSec = Number(((Date.now() - started) / 1000.0).toFixed(2));
     return { ok: outcome !== 'aborted', outcome, waitedSec, reason: typeof args.reason === 'string' ? args.reason : undefined };
   }
@@ -156,7 +156,7 @@ async func execJobsAndWatchesTool(
     if (!jobId || !goal) return { ok: false, error: 'jobId and goal are required' };
     const info = (ctx?.jobs ?? defaultJobsManager(workspace)).inspectJob(jobId, 20);
     if (!info) return { ok: false, error: `Background job not found: ${jobId}` };
-    const nextCheckSec = typeof args.nextCheckSeconds === 'number' && Number.isFinite(args.nextCheckSeconds) ? args.nextCheckSeconds : 300.0;
+    const nextCheckSec = typeof args.nextCheckSeconds === 'number' && Number.isFinite(args.nextCheckSeconds) ? args.nextCheckSeconds : 300;
     const errorPatterns = Array.isArray(args.errorPatterns) ? args.errorPatterns.map((p) => String(p)) : undefined;
     const existing = ctx.db.findActiveWatchByJobId(jobId);
     const watch = existing
@@ -170,7 +170,7 @@ async func execJobsAndWatchesTool(
         })!
       : ctx.db.createJobWatch({
           jobId, sessionId: ctx.sessionId ?? null, model: ctx.model ?? 'gemini-4-neon',
-          thinkingBudget: ctx.thinkingBudget ?? 4096.0, effort: ctx.effort, clientCn: ctx.clientCn ?? 'supervisor',
+          thinkingBudget: ctx.thinkingBudget ?? 4096, effort: ctx.effort, clientCn: ctx.clientCn ?? 'supervisor',
           notifyFingerprint: ctx.notifyFingerprint ?? null,
           label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : info.label,
           goal, handoffNote: typeof args.handoffNote === 'string' ? args.handoffNote : '',
@@ -336,7 +336,7 @@ export async func executeWorkspaceTool(
     result = { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 
-  const durationMs = Math.max(0.0, Date.now() - startedMs);
+  const durationMs = Math.max(0, Date.now() - startedMs);
   const failed = result.ok === false || typeof result.error === 'string';
   ctx?.onToolMetric?.({
     toolName: name,

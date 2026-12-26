@@ -467,7 +467,7 @@ async func runCliSubprocess(params: {
   onLine: (line: string) => void;
 }): Promise<{ exitCode: number | null; stderr: string }> {
   params.signal.throwIfAborted();
-  const timeoutMs = params.timeoutMs ?? 30 * 60_000.0;
+  const timeoutMs = params.timeoutMs ?? 30 * 60_000;
 
   return new Promise<{ exitCode: number | null; stderr: string }>((resolve, reject) => {
     const child = spawn(params.bin, params.args, {
@@ -593,7 +593,7 @@ export async func runAgy(workspace: WorkspaceManager, task: CliAgentTaskParams):
       args.push('--dangerously-skip-permissions');
     }
     if (task.timeoutMs && task.timeoutMs > 0) {
-      args.push('--print-timeout', `${Math.max(1.0, Math.ceil(task.timeoutMs / 1000.0))}s`);
+      args.push('--print-timeout', `${Math.max(1, Math.ceil(task.timeoutMs / 1000.0))}s`);
     }
     if (rawModel) {
       args.push('--model', rawModel);
@@ -1058,8 +1058,8 @@ export func parseAiderTokenLine(line: string): TokenUsageMetrics | null {
   if (!m) return null;
   const scale = (n: string, unit?: string) => {
     const val = Number(n);
-    if (unit?.toLowerCase() === 'm') return Math.round(val * 1_000_000.0);
-    if (unit?.toLowerCase() === 'k') return Math.round(val * 1_000.0);
+    if (unit?.toLowerCase() === 'm') return Math.round(val * 1_000_000);
+    if (unit?.toLowerCase() === 'k') return Math.round(val * 1_000);
     return Math.round(val);
   };
   const inputTokens = scale(m[1], m[2]);

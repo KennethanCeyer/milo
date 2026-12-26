@@ -7,9 +7,9 @@ export const DOCS_GETTING_STARTED = [
         icon: "ri-rocket-line",
         readTime: "6 min read",
         title: "Quick Start & First Run",
-        subtitle: "Install the up v0.5.1 toolchain, build all four workspaces, and launch your first local session.",
+        subtitle: "Install the up v0.5.2 toolchain, build all four workspaces, and launch your first local session.",
         description: "Get Milo compiling, tested, and serving your first mobile-ready multi-agent workspace locally in under five minutes before deciding whether to run on a workstation or a 24/7 Cloud VM.",
-        keywords: ["install", "build", "toolchain", "up 0.5.1", "uptrans", "first run", "local", "provision"],
+        keywords: ["install", "build", "toolchain", "up 0.5.2", "uptrans", "first run", "local", "provision"],
         related: ["architecture", "single-writer-queue", "passkey-auth", "tunnel-iap-deployment"],
         sections: [
             {
@@ -47,11 +47,11 @@ export const DOCS_GETTING_STARTED = [
             {
                 id: "prerequisites-and-build",
                 heading: "1. Install Standalone Toolchains & Build",
-                body: "Milo's edge server compiles to a native binary with standalone `up v0.5.1` (embedded LLVM 18 + lld 18, no external Zig or C compiler required), while the daemon, MCP bridge, and mobile app emit clean JavaScript via `uptrans v0.3.1`.",
-                codeTitle: "terminal | install up v0.5.1, uptrans, and build all workspaces",
+                body: "Milo's edge server compiles to a native binary with standalone `up v0.5.2` (embedded LLVM 18 + lld 18, no external Zig or C compiler required), while the daemon, MCP bridge, and mobile app emit clean JavaScript via `uptrans v0.3.2`.",
+                codeTitle: "terminal | install up v0.5.2, uptrans, and build all workspaces",
                 codeLang: "bash",
-                code: `# Install standalone up v0.5.1 (pinned in upkg.toml)
-curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.5.1/install.sh | UP_VERSION=0.5.1 sh
+                code: `# Install standalone up v0.5.2 (pinned in upkg.toml)
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.5.2/install.sh | UP_VERSION=0.5.2 sh
 
 # Clone Milo and build server, daemon, mcp-bridge, and mobile bundle
 git clone https://github.com/KennethanCeyer/milo.git
@@ -60,7 +60,7 @@ npm install
 npm run build`,
                 outputTitle: "Terminal output",
                 outputLang: "text",
-                output: `[up] installed up 0.5.1 -> ~/.local/bin/up (embedded LLVM 18 + lld 18)
+                output: `[up] installed up 0.5.2 -> ~/.local/bin/up (embedded LLVM 18 + lld 18)
 > milo@1.0.0 build
 > npm run build:server && npm run build:daemon && npm run build:mcp-bridge && npm run build:mobile
 [up] compiled server/dist/milo-server (LLVM -O3, 2.1 MB)

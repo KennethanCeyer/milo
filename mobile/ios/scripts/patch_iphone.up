@@ -6,8 +6,15 @@ import os
 import file
 import process
 
-func shQuote(s: str) -> str {
-    return "'" + s.replace("'", "'\"'\"'") + "'"
+func runCmd(argv: List<str>, cwd: str = "") -> int {
+    res = process.run(argv, cwd)
+    if res.stdout() != "" {
+        print(res.stdout().trim())
+    }
+    if res.stderr() != "" {
+        print(res.stderr().trim())
+    }
+    return res.code()
 }
 
 func resolveRepoRoot() -> str {
@@ -47,7 +54,7 @@ class UsbDevice {
 
 func detectUsbIphone() -> UsbDevice {
     dev = UsbDevice()
-    out = process.capture("xcrun devicectl list devices 2>/dev/null")
+    out = process.run(["xcrun", "devicectl", "list", "devices"]).stdout()
     lines = out.split("\n")
     for line in lines {
         if line.contains(".coredevice.local") && (line.contains("connected") || line.contains("available")) {
@@ -55,7 +62,7 @@ func detectUsbIphone() -> UsbDevice {
             if len(toks) >= 3 {
                 dev.name = toks[0]
                 dev.coreId = toks[2]
-                details = process.capture("xcrun devicectl device info details --device " + shQuote(dev.coreId) + " 2>/dev/null")
+                details = process.run(["xcrun", "devicectl", "device", "info", "details", "--device", dev.coreId]).stdout()
                 dlines = details.split("\n")
                 for dl in dlines {
                     trimmed = dl.trim()
@@ -82,7 +89,11 @@ func detectUsbIphone() -> UsbDevice {
 }
 
 func detectSigningTeam() -> str {
-    subj = process.capture("security find-certificate -c 'Apple Development' -p 2>/dev/null | openssl x509 -noout -subject 2>/dev/null")
+    certRes = process.run(["security", "find-certificate", "-c", "Apple Development", "-p"])
+    if !certRes.ok() || certRes.stdout() == "" {
+        return ""
+    }
+    subj = process.run(["openssl", "x509", "-noout", "-subject"], "", certRes.stdout()).stdout()
     parts = subj.split(",")
     for part in parts {
         p = part.trim()
@@ -98,7 +109,7 @@ func detectSigningTeam() -> str {
 
 func detectInstalledMiloBundleId(coreId: str) -> str {
     if coreId == "" { return "" }
-    out = process.capture("xcrun devicectl device info apps --device " + shQuote(coreId) + " 2>/dev/null")
+    out = process.run(["xcrun", "devicectl", "device", "info", "apps", "--device", coreId]).stdout()
     lines = out.split("\n")
     for line in lines {
         if line.contains("dev.milo.remote") {
@@ -117,14 +128,13 @@ func runUptransAndTest(root: str) -> int {
     print("=== [1/4] uptrans emit-swift (milo_ios_core.up -> MiloIosCore.swift) ===")
     srcFile = root + "/mobile/ios/src/milo_ios_core.up"
     outFile = root + "/mobile/ios/App/App/MiloIosCore.swift"
-    rc = process.exec("uptrans emit-swift " + shQuote(srcFile) + " -o " + shQuote(outFile) + " --module MiloIosCore")
+    rc = runCmd(["uptrans", "emit-swift", srcFile, "-o", outFile, "--module", "MiloIosCore"])
     if rc != 0 {
         return rc
     }
     print("=== [2/4] up test (mobile/ios/tests/milo_ios_core_test.up) ===")
-    testCmd = "UP_PATH=" + shQuote(root + "/mobile/ios/src") +
-        " up test --no-cache " + shQuote(root + "/mobile/ios/tests/milo_ios_core_test.up")
-    return process.exec(testCmd)
+    os.setEnv("UP_PATH", root + "/mobile/ios/src")
+    return runCmd(["up", "test", "--no-cache", root + "/mobile/ios/tests/milo_ios_core_test.up"])
 }
 
 func printUsage() {
@@ -210,7 +220,8 @@ func main() {
             print("No available paired iPhone detected over USB.")
         }
         print("=== Apple Code Signing Identities ===")
-        print(process.capture("security find-identity -v -p codesigning 2>&1").trim())
+        idRes = process.run(["security", "find-identity", "-v", "-p", "codesigning"])
+        print((idRes.stdout() + idRes.stderr()).trim())
         detectedTeam = detectSigningTeam()
         if detectedTeam != "" {
             print("Detected Development Team: " + detectedTeam)
@@ -232,11 +243,12 @@ func main() {
 
     if cmd == "build" && unsignedBuild {
         print("=== [3/3] xcodebuild (unsigned Release iphoneos) ===")
-        buildCmd = "cd " + shQuote(projDir) +
-            " && xcodebuild -project App.xcodeproj -scheme App -configuration Release -sdk iphoneos" +
-            " CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO" +
-            " -derivedDataPath " + shQuote(derivedData) + " build"
-        os.exit(process.exec(buildCmd))
+        os.exit(runCmd([
+            "xcodebuild", "-project", "App.xcodeproj", "-scheme", "App",
+            "-configuration", "Release", "-sdk", "iphoneos",
+            "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
+            "-derivedDataPath", derivedData, "build"
+        ], projDir))
     }
 
     dev = detectUsbIphone()
@@ -262,7 +274,7 @@ func main() {
         print("  2. Click 'Manage Certificates...' -> '+' -> Apple Development")
         print("  3. Re-run this command to build & patch over USB.")
         if openXcode {
-            process.exec("open " + shQuote(projDir + "/App.xcodeproj"))
+            _ = process.run(["open", projDir + "/App.xcodeproj"])
         }
         os.exit(2)
     }
@@ -279,19 +291,25 @@ func main() {
     }
 
     print("=== [3/4] xcodebuild (signed Release for Team " + team + ", Bundle " + bundleId + ") ===")
-    destFlag = "-sdk iphoneos"
+    xcodeArgs: List<str> = [
+        "xcodebuild", "-project", "App.xcodeproj", "-scheme", "App", "-configuration", "Release"
+    ]
     if udid != "" {
-        destFlag = "-destination " + shQuote("id=" + udid)
+        xcodeArgs.push("-destination")
+        xcodeArgs.push("id=" + udid)
+    } else {
+        xcodeArgs.push("-sdk")
+        xcodeArgs.push("iphoneos")
     }
-    extraFlags = " DEVELOPMENT_TEAM=" + shQuote(team) + " -allowProvisioningUpdates"
+    xcodeArgs.push("DEVELOPMENT_TEAM=" + team)
+    xcodeArgs.push("-allowProvisioningUpdates")
     if bundleId != "" {
-        extraFlags = extraFlags + " PRODUCT_BUNDLE_IDENTIFIER=" + shQuote(bundleId)
+        xcodeArgs.push("PRODUCT_BUNDLE_IDENTIFIER=" + bundleId)
     }
-    buildCmd = "cd " + shQuote(projDir) +
-        " && xcodebuild -project App.xcodeproj -scheme App -configuration Release " +
-        destFlag + extraFlags +
-        " -derivedDataPath " + shQuote(derivedData) + " build"
-    rc = process.exec(buildCmd)
+    xcodeArgs.push("-derivedDataPath")
+    xcodeArgs.push(derivedData)
+    xcodeArgs.push("build")
+    rc = runCmd(xcodeArgs, projDir)
     if rc != 0 {
         os.exit(rc)
     }
@@ -303,8 +321,7 @@ func main() {
     }
 
     print("=== [4/4] Installing Milo.app onto USB iPhone (" + coreId + ") ===")
-    installCmd = "xcrun devicectl device install app --device " + shQuote(coreId) + " " + shQuote(appPath)
-    rc = process.exec(installCmd)
+    rc = runCmd(["xcrun", "devicectl", "device", "install", "app", "--device", coreId, appPath])
     if rc != 0 {
         os.exit(rc)
     }
@@ -312,7 +329,7 @@ func main() {
     if launchAfter {
         targetBundle = bundleId != "" ? bundleId : "dev.milo.remote"
         print("=== Launching " + targetBundle + " on iPhone ===")
-        process.exec("xcrun devicectl device process launch --device " + shQuote(coreId) + " " + shQuote(targetBundle))
+        _ = runCmd(["xcrun", "devicectl", "device", "process", "launch", "--device", coreId, targetBundle])
     }
     print("SUCCESS: Milo iOS app patched onto USB iPhone!")
 }

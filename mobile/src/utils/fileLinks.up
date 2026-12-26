@@ -342,14 +342,14 @@ export func parseRichMessage(markdown: string): MessageBlock[] {
 }
 
 export func formatBytes(bytes: number): string {
-  if (bytes < 1024.0) return `${bytes} B`;
-  if (bytes < 1024.0 * 1024.0) return `${(bytes / 1024.0).toFixed(1)} KB`;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024.0).toFixed(1)} KB`;
   return `${(bytes / (1024.0 * 1024.0)).toFixed(1)} MB`;
 }
 
 export func formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0.0) return '0:00';
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
   const mins = Math.floor(seconds / 60.0);
-  const secs = Math.floor(seconds % 60.0);
+  const secs = Math.floor(seconds % 60);
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }

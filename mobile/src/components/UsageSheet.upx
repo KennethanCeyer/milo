@@ -33,8 +33,8 @@ interface PieSlice {
 
 export func formatTokenCompact(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
-  if (n >= 1_000_000.0) return `${(n / 1_000_000.0).toFixed(2)}M`;
-  if (n >= 1_000.0) return `${(n / 1_000.0).toFixed(1)}k`;
+  if (n >= 1_000_000) return `${(n / 1_000_000.0).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000.0).toFixed(1)}k`;
   return String(Math.round(n));
 }
 
@@ -417,7 +417,7 @@ export func UsageSheet({ open, onClose, api }: UsageSheetProps) {
                         <div className="usage-bar-track" aria-hidden="true">
                           <div
                             className={`usage-bar-fill usage-slice-bg-${colorIdx}`}
-                            style={{ width: `${Math.max(2.0, Math.min(100.0, sharePct))}%` }}
+                            style={{ width: `${Math.max(2, Math.min(100, sharePct))}%` }}
                           />
                         </div>
                         <div className="usage-detail-grid">

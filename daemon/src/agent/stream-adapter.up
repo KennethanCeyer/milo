@@ -330,7 +330,7 @@ export async func streamTurnWithRetry(params: StreamTurnRetryParams): Promise<St
   while (true) {
     const stallScale = consecutiveStalls === 0 ? 1 : (consecutiveStalls === 1 ? 1.5 : 2);
     const inactivityMs = params.streamInactivityTimeoutMs > 0
-      ? Math.min(600_000.0, Math.round(params.streamInactivityTimeoutMs * stallScale))
+      ? Math.min(600_000, Math.round(params.streamInactivityTimeoutMs * stallScale))
       : 0;
 
     try {
@@ -421,10 +421,10 @@ export async func streamTurnWithRetry(params: StreamTurnRetryParams): Promise<St
 
       const delayMs = failoverModelMissing
         ? Math.min(1000, params.retryBaseDelayMs)
-        : Math.min(30_000.0, params.retryBaseDelayMs * Math.pow(2, float(attempt - 1)));
+        : Math.min(30_000, params.retryBaseDelayMs * Math.pow(2, float(attempt - 1)));
       const suffix = recoveryNotes.length > 0 ? ` (${recoveryNotes.join(', ')})` : '';
       params.callbacks.onThoughtDelta(
-        `\n[Connection interrupted: ${formatReadableError(effectiveErr)}. Retrying (${attempt}/${params.maxRetries})${suffix} in ${Math.max(1.0, Math.round(delayMs / 1000.0))}s...]\n`
+        `\n[Connection interrupted: ${formatReadableError(effectiveErr)}. Retrying (${attempt}/${params.maxRetries})${suffix} in ${Math.max(1, Math.round(delayMs / 1000.0))}s...]\n`
       );
       if ((await sleepAbortable(delayMs, params.signal)) === 'aborted') throw new Error('CANCELLED');
     }

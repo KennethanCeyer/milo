@@ -128,7 +128,7 @@ export class SearchRepo {
 
   backfillIfEmpty(): void {
     const ftsCnt = this.db.prepare(`SELECT COUNT(*) AS cnt FROM search_fts`).get() as { cnt?: number } | undefined;
-    if (Number(ftsCnt?.cnt ?? 0) > 0.0) return;
+    if (Number(ftsCnt?.cnt ?? 0) > 0) return;
     # Single bulk SQL backfill (sub-15ms even on large production DBs, zero N+1 scans)
     this.db.exec(`
       INSERT INTO search_fts (entity_type, entity_id, session_id, project_id, status, created_at, title, body)
@@ -151,8 +151,8 @@ export class SearchRepo {
     if (!rawQuery) return [];
     this.backfillIfEmpty();
     const limit = typeof filter.limit === 'number' && Number.isFinite(filter.limit)
-      ? Math.max(1.0, Math.min(100.0, Math.trunc(filter.limit)))
-      : 30.0;
+      ? Math.max(1, Math.min(100, Math.trunc(filter.limit)))
+      : 30;
 
     const filterClauses: string[] = [];
     const filterParams: Array<string | number> = [];
@@ -252,7 +252,7 @@ export class SearchRepo {
       status: String(r.status ?? 'active'),
       title,
       snippet: makeSnippet(body || title, query),
-      score: Number.isFinite(rankNum) ? Number(Math.abs(rankNum).toFixed(4)) : 0.0,
+      score: Number.isFinite(rankNum) ? Number(Math.abs(rankNum).toFixed(4)) : 0,
       createdAt: String(r.created_at ?? '')
     };
   }

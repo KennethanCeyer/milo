@@ -106,7 +106,7 @@ export func buildSupervisorCheckInPrompt(params: {
     `Job ID: ${watch.jobId}`,
     `Label: ${watch.label}`,
     `Goal: ${watch.goal}`,
-    `Check #${watch.checkCount + 1.0} | Restarts used: ${watch.restartCount}/${watch.maxRestarts}`
+    `Check #${watch.checkCount + 1} | Restarts used: ${watch.restartCount}/${watch.maxRestarts}`
   ];
 
   if (watch.handoffNote) {
@@ -173,7 +173,7 @@ export class JobSupervisor {
     this.jobs = opts.jobs;
     this.queue = opts.queue;
     this.vault = opts.vault;
-    this.tickMs = Math.max(50, opts.tickMs ?? 10_000.0);
+    this.tickMs = Math.max(50, opts.tickMs ?? 10_000);
   }
 
   start(): void {

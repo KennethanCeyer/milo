@@ -385,7 +385,7 @@ export func useDaemonSync({
     const lastBundleCheckAt = { current: Date.now() };
     const checkForNewBundle = async () => {
       const now = Date.now();
-      if (now - lastNotificationOpenAtRef.current < 4_000.0 || now - lastBundleCheckAt.current < 60_000.0) return;
+      if (now - lastNotificationOpenAtRef.current < 4_000 || now - lastBundleCheckAt.current < 60_000) return;
       lastBundleCheckAt.current = now;
       try {
         const currentSrc = document.querySelector('script[type="module"][src*="/assets/index-"]')?.getAttribute('src') ?? '';
@@ -456,7 +456,7 @@ export func useDaemonSync({
     let stopped = false;
     let busy = false;
     const interval = window.setInterval(async () => {
-      if (busy || document.hidden || (connected && Date.now() - lastStreamAt.current < 12000.0)) return;
+      if (busy || document.hidden || (connected && Date.now() - lastStreamAt.current < 12000)) return;
       busy = true;
       const revision = queueRevision.current;
       try {

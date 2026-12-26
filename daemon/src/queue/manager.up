@@ -207,13 +207,13 @@ export class QueueManager extends EventEmitter {
       this.allowConcurrentCodex = opts.allowConcurrentCodex ?? true;
     }
 
-    this.retryBaseDelayMs = Math.max(25, opts.retryBaseDelayMs ?? 5_000.0);
-    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000.0);
+    this.retryBaseDelayMs = Math.max(25, opts.retryBaseDelayMs ?? 5_000);
+    this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, opts.retryMaxDelayMs ?? 300_000);
     this.defaultMaxTaskRetries = Math.max(0, Math.trunc(opts.defaultMaxTaskRetries ?? 0));
     this.federationAuditPath = opts.federationAuditPath ?? null;
     this.internalMcp = opts.internalMcp;
     this.slotPort = Math.trunc(opts.slotPort ?? 0);
-    this.workerLeaseTtlMs = Math.max(1000, Math.min(300_000.0, opts.workerLeaseTtlMs ?? 30_000.0));
+    this.workerLeaseTtlMs = Math.max(1000, Math.min(300_000, opts.workerLeaseTtlMs ?? 30_000));
     this.instanceId =
       opts.instanceId?.trim() ||
       `inst_${this.slotPort}_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
@@ -325,7 +325,7 @@ export class QueueManager extends EventEmitter {
 
   private startLeaseHeartbeat(): void {
     if (this.leaseHeartbeatTimer) return;
-    const intervalMs = Math.max(500, Math.min(10_000.0, Math.floor(this.workerLeaseTtlMs / 3.0)));
+    const intervalMs = Math.max(500, Math.min(10_000, Math.floor(this.workerLeaseTtlMs / 3.0)));
     this.leaseHeartbeatTimer = setInterval(() => {
       if (this.lifecycleState !== 'active' || this.draining) {
         this.stopLeaseHeartbeat();
@@ -414,7 +414,7 @@ export class QueueManager extends EventEmitter {
       approval: record,
       pendingCount: this.db.listToolApprovals({ status: 'pending', limit: 100 }).length
     });
-    const waitMs = Math.max(500, Math.min(600_000.0, input.timeoutMs ?? 120_000.0));
+    const waitMs = Math.max(500, Math.min(600_000, input.timeoutMs ?? 120_000));
     return await new Promise<{ approved: boolean; note?: string | null; approvalId: string }>((resolve) => {
       let onAbort = () => {};
       const cleanup = () => {
@@ -824,7 +824,7 @@ export class QueueManager extends EventEmitter {
     if (!soonest) return;
     const targetMs = Date.parse(soonest);
     if (!Number.isFinite(targetMs)) return;
-    const delayMs = Math.max(25, Math.min(3_600_000.0, targetMs - Date.now()));
+    const delayMs = Math.max(25, Math.min(3_600_000, targetMs - Date.now()));
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       this.triggerWorker();
@@ -1194,8 +1194,8 @@ export class QueueManager extends EventEmitter {
           }
           const exponent = Math.min(nextAttempt - 1, 10);
           const effectiveMaxDelayMs =
-            rateLimited && nextAttempt > 12 && this.retryMaxDelayMs >= 60_000.0
-              ? Math.max(this.retryMaxDelayMs, 600_000.0)
+            rateLimited && nextAttempt > 12 && this.retryMaxDelayMs >= 60_000
+              ? Math.max(this.retryMaxDelayMs, 600_000)
               : this.retryMaxDelayMs;
           const delayMs = failoverModel
             ? this.retryBaseDelayMs
