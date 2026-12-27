@@ -133,8 +133,16 @@ func runUptransAndTest(root: str) -> int {
         return rc
     }
     print("=== [2/4] up test (mobile/ios/tests/milo_ios_core_test.up) ===")
+    prevUpPath = os.env("UP_PATH")
     os.setEnv("UP_PATH", root + "/mobile/ios/src")
-    return runCmd(["up", "test", "--no-cache", root + "/mobile/ios/tests/milo_ios_core_test.up"])
+    testRc = 0
+    try {
+        testRc = runCmd(["up", "test", "--no-cache", root + "/mobile/ios/tests/milo_ios_core_test.up"])
+    } finally {
+        if prevUpPath != "" { os.setEnv("UP_PATH", prevUpPath) }
+        else { _ = os.unsetEnv("UP_PATH") }
+    }
+    return testRc
 }
 
 func printUsage() {
