@@ -408,7 +408,7 @@ export class WorkspaceManager {
       const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
       if (match) {
         const start = match[1] ? int(parseInt(match[1], 10)) : 0;
-        const end = match[2] ? int(Math.min(parseInt(match[2], 10), float(total - 1))) : total - 1;
+        const end = match[2] ? int(Math.min(parseInt(match[2], 10), total - 1)) : total - 1;
         if (start >= total || start > end || Number.isNaN(start) || Number.isNaN(end)) {
           throw Object.assign(new Error('Range Not Satisfiable'), { statusCode: 416, total });
         }

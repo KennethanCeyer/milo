@@ -51,7 +51,7 @@ func readJsonPayload(req: http.IncomingMessage, maxBytes: number): Promise<Recor
     req.on('data', (chunk: Buffer | string) => {
       if (settled) return;
       const buf: Buffer = Buffer.isBuffer(chunk) ? (chunk as Buffer) : Buffer.from(chunk);
-      total += float(buf.length);
+      total += buf.length;
       if (total > maxBytes) {
         settled = true;
         reject(Object.assign(new Error('Payload too large'), { statusCode: 413 }));

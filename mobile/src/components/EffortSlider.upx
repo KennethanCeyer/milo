@@ -39,13 +39,13 @@ func TouchTicks({ efforts, index, onChange }: {
     {efforts.map((id, i) => (
       <input key={id} ref={setSwitch} type="checkbox" tabIndex={-1}
         className="effort-touch-tick"
-        style={{ left: float(i) * 100.0 / float(last) + '%', width: 100.0 / float(last) + '%' }}
+        style={{ left: i * 100.0 / last + '%', width: 100.0 / last + '%' }}
         onPointerDown={event => {
           if (!event.isPrimary || event.button !== 0) return;
           const input = event.currentTarget;
           const rect = input.parentElement!.getBoundingClientRect();
           drag.current = { id: event.pointerId, start: event.clientX, left: rect.left,
-            step: rect.width / float(last), moved: false, current: index, checked: input.checked };
+            step: rect.width / last, moved: false, current: index, checked: input.checked };
           input.setPointerCapture(event.pointerId);
         }}
         onPointerMove={event => {
@@ -53,12 +53,12 @@ func TouchTicks({ efforts, index, onChange }: {
           if (!touch || touch.id !== event.pointerId || !event.buttons || !touch.step) return;
           if (!touch.moved && Math.abs(touch.start - event.clientX) < 5) return;
           touch.moved = true;
-          const next = int(Math.min(float(last), Math.max(0, float(Math.round((event.clientX - touch.left) / touch.step)))));
+          const next = int(Math.min(last, Math.max(0, Math.round((event.clientX - touch.left) / touch.step))));
           if (next === touch.current) return;
           touch.current = next;
           touch.checked = !touch.checked;
-          const center = float(next) + (touch.checked ? -0.5 : 0.5);
-          event.currentTarget.style.translate = (center - float(i)) * touch.step + 'px';
+          const center = next + (touch.checked ? -0.5 : 0.5);
+          event.currentTarget.style.translate = (center - i) * touch.step + 'px';
           onChange(efforts[next]);
         }}
         onLostPointerCapture={event => { event.currentTarget.style.translate = ''; }}
@@ -78,7 +78,7 @@ export func EffortSlider({ value, onChange, compact, efforts, onClose }: EffortS
     label: effortLabel(id),
     description: descriptions[id] ?? 'Model-specific reasoning level'
   }));
-  const index = int(Math.max(0, float(options.findIndex((option) => option.id === value))));
+  const index = int(Math.max(0, options.findIndex((option) => option.id === value)));
 
   return (
     <StepSlider

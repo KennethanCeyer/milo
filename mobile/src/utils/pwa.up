@@ -32,8 +32,7 @@ func notifyInstallListeners(): void {
 export func isStandalonePwa(): boolean {
   if (typeof window === 'undefined') return false;
   if (isMiloNative()) return true;
-  const navStandalone = Reflect.get(navigator, 'standalone');
-  if (navStandalone === true) return true;
+  if (navigator.standalone === true) return true;
   try {
     if (window.matchMedia?.('(display-mode: standalone)').matches) return true;
     if (window.matchMedia?.('(display-mode: minimal-ui)').matches) return true;

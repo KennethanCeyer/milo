@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  UP_VERSION: "0.5.7"
-  UPTRANS_VERSION: "0.3.7"
+  UP_VERSION: "0.5.8"
+  UPTRANS_VERSION: "0.3.8"
 
 jobs:
   test-and-audit:
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install standalone up v0.5.7
+      - name: Install standalone up v0.5.8
         run: |
           set -euo pipefail
           curl -fsSL "https://raw.githubusercontent.com/KennethanCeyer/up/v${UP_VERSION}/install.sh" | UP_VERSION="${UP_VERSION}" sh
@@ -33,7 +33,7 @@ jobs:
           "$HOME/.local/bin/up" version --verbose
           "$HOME/.local/bin/up" env
           "$HOME/.local/bin/up" pin
-      - name: Install prebuilt uptrans v0.3.7
+      - name: Install prebuilt uptrans v0.3.8
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
@@ -58,11 +58,12 @@ jobs:
             shellcheck -x infra/gcp/common.sh infra/gcp/blue-green-reload.sh infra/gcp/deploy-release.sh infra/gcp/promote-staged-release.sh infra/gcp/self-heal.sh infra/gcp/test-deploy-release.sh
           fi
           bash infra/gcp/test-deploy-release.sh
-      - name: Build milo.uplang.dev website
+      - name: Build and verify milo.uplang.dev website
         working-directory: website
         run: |
           npm install
           npm run build
+          npm test
           test -f dist/index.html
           test -f dist/favicon.png
           test -f dist/logo.png

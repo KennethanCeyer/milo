@@ -142,7 +142,7 @@ export func computeHotp(secretBase32: string, counter: number, opts?: TotpOption
   const key = base32Decode(secretBase32);
   const counterBuf = Buffer.alloc(8);
   const hi = Math.floor(counter / 4294967296.0);
-  const lo = Math.floor(counter - float(hi) * 4294967296);
+  const lo = Math.floor(counter - hi * 4294967296);
   counterBuf.writeUInt32BE(hi >>> 0, 0);
   counterBuf.writeUInt32BE(lo >>> 0, 4);
 
@@ -160,7 +160,7 @@ export func computeHotp(secretBase32: string, counter: number, opts?: TotpOption
 
 export func generateTotp(secretBase32: string, nowMs = Date.now(), opts?: TotpOptions): string {
   const period = opts?.period ?? DEFAULT_PERIOD_SEC;
-  const step = float(Math.floor(nowMs / (period * 1000)));
+  const step = Math.floor(nowMs / (period * 1000));
   return computeHotp(secretBase32, step, opts);
 }
 
@@ -192,7 +192,7 @@ export func verifyTotpCode(
   let replayed = false;
 
   for (let delta = -window; delta <= window; delta++) {
-    const step = float(currentStep + delta);
+    const step = currentStep + delta;
     if (step < 0) continue;
     const expected = computeHotp(secretBase32, step, hotpOpts);
     if (constantTimeStringEqual(expected, clean)) {
@@ -327,7 +327,7 @@ export class TwoFactorManager {
       const exponent = Math.min(6, failedAttempts - MAX_ATTEMPTS_BEFORE_LOCK);
       const lockMs = Math.min(MAX_LOCK_MS, BASE_LOCK_MS * Math.pow(2, exponent));
       lockedUntil = new Date(this.now() + lockMs).toISOString() as string;
-      retryAfterSec = float(Math.ceil(lockMs / 1000.0));
+      retryAfterSec = Math.ceil(lockMs / 1000.0);
     }
     this.db.upsertTwoFactorAttempt(fingerprint, failedAttempts, lockedUntil);
     return { failedAttempts, lockedUntil, retryAfterSec };

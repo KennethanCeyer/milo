@@ -98,7 +98,7 @@ export func subscribeDaemonEvents(
         currentEs = null;
         if (!disposed && reconnectTimer === undefined) {
           reconnectAttempt += 1;
-          const delayMs = Math.min(15_000.0, 1000 * Math.pow(2, float(Math.min(reconnectAttempt - 1, 4))));
+          const delayMs = Math.min(15_000.0, 1000 * Math.pow(2, Math.min(reconnectAttempt - 1, 4)));
           reconnectTimer = window.setTimeout(() => {
             reconnectTimer = undefined;
             controller.connect();

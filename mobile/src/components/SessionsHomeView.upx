@@ -52,7 +52,7 @@ export func formatRelativeTime(iso?: string | null, nowMs = Date.now()): string 
   if (diffDay < 30) return `${diffDay}d`;
   const d = new Date(ts);
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  return `${months[int(d.getMonth())]} ${d.getDate()}`;
+  return `${months[d.getMonth()]} ${d.getDate()}`;
 }
 
 func isSessionActive(ses: SessionRecord): boolean {

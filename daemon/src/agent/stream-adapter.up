@@ -421,7 +421,7 @@ export async func streamTurnWithRetry(params: StreamTurnRetryParams): Promise<St
 
       const delayMs = failoverModelMissing
         ? Math.min(1000, params.retryBaseDelayMs)
-        : Math.min(30_000, params.retryBaseDelayMs * Math.pow(2, float(attempt - 1)));
+        : Math.min(30_000, params.retryBaseDelayMs * Math.pow(2, attempt - 1));
       const suffix = recoveryNotes.length > 0 ? ` (${recoveryNotes.join(', ')})` : '';
       params.callbacks.onThoughtDelta(
         `\n[Connection interrupted: ${formatReadableError(effectiveErr)}. Retrying (${attempt}/${params.maxRetries})${suffix} in ${Math.max(1, Math.round(delayMs / 1000.0))}s...]\n`

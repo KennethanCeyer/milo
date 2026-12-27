@@ -1205,7 +1205,7 @@ export class QueueManager extends EventEmitter {
               : this.retryMaxDelayMs;
           const delayMs = failoverModel
             ? this.retryBaseDelayMs
-            : Math.min(effectiveMaxDelayMs, this.retryBaseDelayMs * Math.pow(2, float(exponent)));
+            : Math.min(effectiveMaxDelayMs, this.retryBaseDelayMs * Math.pow(2, exponent));
           const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
           const delaySec = Math.max(1, Math.round(delayMs / 1000.0));
           this.db.scheduleTaskRetry(task.id, nextRetryAt, message);

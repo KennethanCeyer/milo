@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UPTRANS_VERSION: "0.3.7"
+  UPTRANS_VERSION: "0.3.8"
 
 jobs:
   deploy:
@@ -33,9 +33,9 @@ jobs:
 
       - name: Install dependencies
         working-directory: website
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
-      - name: Install uptrans v0.3.7 compiler
+      - name: Install uptrans v0.3.8 compiler
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"

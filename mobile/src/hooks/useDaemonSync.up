@@ -374,7 +374,7 @@ export func useDaemonSync({
       openSessionById(event.data.sessionId);
     };
     const openNativeNotification = (event: Event) => {
-      const detail = Reflect.get(event, 'detail') as { sessionId?: string } | undefined;
+      const detail = event.detail as { sessionId?: string } | undefined;
       try { Reflect.deleteProperty(window, '__miloPendingOpenSessionId'); } catch { /* ignore */ }
       openSessionById(detail?.sessionId);
     };
