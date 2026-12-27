@@ -25,7 +25,7 @@ export const DEFAULT_DOC_SLUG = "quick-start"
 
 export func findDocChapter(slug) {
     const target = slug || DEFAULT_DOC_SLUG
-    for (let i = 0; i < DOC_CHAPTERS.length; i = i + 1) {
+    for (let i = 0; i < DOC_CHAPTERS.length; i += 1) {
         if DOC_CHAPTERS[i].slug === target {
             return DOC_CHAPTERS[i]
         }
@@ -38,9 +38,9 @@ export func getRelatedChapters(chapter) {
         return []
     }
     const result = []
-    for (let i = 0; i < chapter.related.length; i = i + 1) {
+    for (let i = 0; i < chapter.related.length; i += 1) {
         const relSlug = chapter.related[i]
-        for (let j = 0; j < DOC_CHAPTERS.length; j = j + 1) {
+        for (let j = 0; j < DOC_CHAPTERS.length; j += 1) {
             if DOC_CHAPTERS[j].slug === relSlug {
                 result.push(DOC_CHAPTERS[j])
                 break

@@ -8,7 +8,7 @@ func MiniVaultInspector({ navigate }) {
     const [stageIdx, setStageIdx] = useState(0)
 
     let scenario = VAULT_SCENARIOS[0]
-    for (let i = 0; i < VAULT_SCENARIOS.length; i = i + 1) {
+    for (let i = 0; i < VAULT_SCENARIOS.length; i += 1) {
         if VAULT_SCENARIOS[i].id === scenarioId {
             scenario = VAULT_SCENARIOS[i]
             break
@@ -82,7 +82,7 @@ func MiniMcpInspector({ navigate }) {
 
     const tools = MCP_TOOLS_DATA.filter((t) => featured.indexOf(t.name) >= 0)
     let selected = tools[0] || MCP_TOOLS_DATA[0]
-    for (let i = 0; i < tools.length; i = i + 1) {
+    for (let i = 0; i < tools.length; i += 1) {
         if tools[i].name === toolName {
             selected = tools[i]
             break

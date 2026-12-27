@@ -13,12 +13,12 @@ func filterChapters(chapters, rawQuery) {
         if String(ch.description || "").toLowerCase().indexOf(q) >= 0 { return true }
         if String(ch.group || "").toLowerCase().indexOf(q) >= 0 { return true }
         if ch.keywords {
-            for (let k = 0; k < ch.keywords.length; k = k + 1) {
+            for (let k = 0; k < ch.keywords.length; k += 1) {
                 if String(ch.keywords[k]).toLowerCase().indexOf(q) >= 0 { return true }
             }
         }
         const secs = ch.sections || []
-        for (let i = 0; i < secs.length; i = i + 1) {
+        for (let i = 0; i < secs.length; i += 1) {
             if String(secs[i].heading || "").toLowerCase().indexOf(q) >= 0 { return true }
         }
         return false
@@ -49,7 +49,7 @@ export func DocsPage({ slug, navigate, theme }) {
         }
         const onScroll = () => {
             let current = sections[0].id
-            for (let i = 0; i < sections.length; i = i + 1) {
+            for (let i = 0; i < sections.length; i += 1) {
                 const el = document.getElementById(sections[i].id)
                 if el && el.getBoundingClientRect && el.getBoundingClientRect().top <= 140 {
                     current = sections[i].id
@@ -75,7 +75,7 @@ export func DocsPage({ slug, navigate, theme }) {
 
     const filtered = filterChapters(DOC_CHAPTERS, query)
     let curIdx = 0
-    for (let i = 0; i < DOC_CHAPTERS.length; i = i + 1) {
+    for (let i = 0; i < DOC_CHAPTERS.length; i += 1) {
         if DOC_CHAPTERS[i].slug === chapter.slug {
             curIdx = i
             break

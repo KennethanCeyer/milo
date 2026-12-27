@@ -22,7 +22,7 @@ export func PlaygroundPage() {
     const [liveSearch, setLiveSearch] = useState(false)
 
     let scenario = VAULT_SCENARIOS[0]
-    for (let i = 0; i < VAULT_SCENARIOS.length; i = i + 1) {
+    for (let i = 0; i < VAULT_SCENARIOS.length; i += 1) {
         if VAULT_SCENARIOS[i].id === scenarioId {
             scenario = VAULT_SCENARIOS[i]
             break
@@ -31,7 +31,7 @@ export func PlaygroundPage() {
     const curStage = scenario.stages[stageIdx] || scenario.stages[0]
 
     let selectedTool = MCP_TOOLS_DATA[0]
-    for (let i = 0; i < MCP_TOOLS_DATA.length; i = i + 1) {
+    for (let i = 0; i < MCP_TOOLS_DATA.length; i += 1) {
         if MCP_TOOLS_DATA[i].name === selectedToolName {
             selectedTool = MCP_TOOLS_DATA[i]
             break
