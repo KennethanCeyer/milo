@@ -21,11 +21,19 @@ function resolveUptransBin() {
 }
 
 const UPTRANS_BIN = resolveUptransBin();
+const UPTRANS_SIG = (() => {
+  try {
+    const st = fs.statSync(UPTRANS_BIN);
+    return `${UPTRANS_BIN}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    return UPTRANS_BIN;
+  }
+})();
 const CACHE_ROOT = path.join(os.tmpdir(), 'milo-uptrans-vitest-cache');
 fs.mkdirSync(CACHE_ROOT, { recursive: true });
 
 function compileUpFile(filePath, code) {
-  const hash = crypto.createHash('sha1').update(filePath).update('\0').update(code).digest('hex');
+  const hash = crypto.createHash('sha1').update(UPTRANS_SIG).update('\0').update(filePath).update('\0').update(code).digest('hex');
   const outJs = path.join(CACHE_ROOT, `${hash}.js`);
   const outMap = `${outJs}.map`;
   if (!fs.existsSync(outJs)) {

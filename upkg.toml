@@ -3,7 +3,7 @@ name = "milo-server"
 version = "1.0.0"
 
 [toolchain]
-up = "0.5.5"
+up = "0.5.7"
 
 [dependencies]
 uplift = "../uplift"
