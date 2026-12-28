@@ -52,10 +52,10 @@ Connect **iOS**, **macOS**, **Windows**, and **Linux** around one encrypted rela
 
 ### 1. Provision Offline Keys and Build
 
-Install `up v0.5.10` and `uptrans v0.3.10`, then run provisioning on a trusted workstation so the Root CA key (`ca.key`) never touches your remote server. Provider API keys are optional if you use CLI-authenticated agents (`claude`, `codex`, `opencode`, `aider`):
+Install `up v0.5.11` and `uptrans v0.3.11`, then run provisioning on a trusted workstation so the Root CA key (`ca.key`) never touches your remote server. Provider API keys are optional if you use CLI-authenticated agents (`claude`, `codex`, `opencode`, `aider`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.5.10/install.sh | UP_VERSION=0.5.10 sh
+curl -fsSL https://raw.githubusercontent.com/KennethanCeyer/up/v0.5.11/install.sh | UP_VERSION=0.5.11 sh
 npm install
 npm run build
 
