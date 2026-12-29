@@ -105,7 +105,7 @@ export func JobWatchesSheet({
           {visible.map((item) => {
             const nextMs = Date.parse(item.nextCheckAt);
             const countdownSec = item.status === 'active' && Number.isFinite(nextMs)
-              ? Math.max(0, Math.round((nextMs - nowMs) / 1000.0))
+              ? Math.max(0, Math.round((nextMs - nowMs) / 1000))
               : null;
             const logOpen = Boolean(expandedLogs[item.id]);
             const isOpen = item.status === 'active' || item.status === 'paused';

@@ -5,19 +5,27 @@ import os from 'node:os';
 import path from 'node:path';
 
 function resolveUptransBin() {
+  const isWin = process.platform === 'win32';
+  const binName = isWin ? 'uptrans.exe' : 'uptrans';
   const candidates = [
     process.env.UPTRANS_BIN,
-    path.join(os.homedir(), '.local', 'bin', 'uptrans'),
-    'uptrans'
+    path.join(os.homedir(), '.local', 'bin', binName),
+    isWin && process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'up', 'bin', binName) : null
   ].filter(Boolean);
   for (const c of candidates) {
-    if (!c.includes(path.sep)) return c;
     try {
-      fs.accessSync(c, fs.constants.X_OK);
+      fs.accessSync(c, isWin ? fs.constants.F_OK : fs.constants.X_OK);
       return c;
     } catch {}
   }
-  return 'uptrans';
+  try {
+    const found = execFileSync(isWin ? 'where' : 'which', [binName], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).split(/\r?\n/)[0]?.trim();
+    if (found) return found;
+  } catch {}
+  return binName;
 }
 
 const UPTRANS_BIN = resolveUptransBin();

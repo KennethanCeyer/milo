@@ -2,17 +2,16 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = path.join(rootDir, "dist");
 const ssrDir = path.join(rootDir, ".ssr");
 const cacheDir = path.join(rootDir, ".cache");
 const SITE_URL = "https://milo.uplang.dev";
 const UPTRANS_RELEASE_URL =
   process.env.UPTRANS_DOWNLOAD_URL ||
-  process.env.UPX_DOWNLOAD_URL ||
-  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.3.11/uptrans-linux-x86_64";
+  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.3.14/uptrans-linux-x86_64";
 
 function isExecutable(filePath) {
   try {
@@ -24,12 +23,13 @@ function isExecutable(filePath) {
 }
 
 async function resolveBundlerBinary() {
+  const isWin = process.platform === "win32";
+  const binName = isWin ? "uptrans.exe" : "uptrans";
   const candidates = [
     process.env.UPTRANS_BIN,
-    process.env.UPX_BIN,
-    path.join(os.homedir(), ".local/bin/uptrans"),
-    path.join(cacheDir, "uptrans"),
-    path.join(cacheDir, "upx"),
+    path.join(os.homedir(), ".local", "bin", binName),
+    isWin && process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "up", "bin", binName) : null,
+    path.join(cacheDir, binName),
   ].filter(Boolean);
 
   for (const c of candidates) {
@@ -38,7 +38,7 @@ async function resolveBundlerBinary() {
 
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error(
-      `Bundler binary not found. Set UPTRANS_BIN or UPX_BIN before building on ${process.platform}/${process.arch}.`
+      `Bundler binary not found. Set UPTRANS_BIN before building on ${process.platform}/${process.arch}.`
     );
   }
 

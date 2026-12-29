@@ -64,7 +64,7 @@ export func NewSessionSheet({
       const item = optionRefs.current[selectedProjectId];
       if (!list || !item) return;
       const itemTop = item.offsetTop - list.offsetTop;
-      const centeredTop = itemTop - (list.clientHeight - item.clientHeight) / 2.0;
+      const centeredTop = itemTop - (list.clientHeight - item.clientHeight) / 2;
       list.scrollTop = Math.max(0, centeredTop);
       if (typeof item.scrollIntoView === 'function') {
         item.scrollIntoView({ block: 'center', behavior: 'auto' });

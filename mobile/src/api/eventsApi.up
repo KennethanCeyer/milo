@@ -47,7 +47,7 @@ export func subscribeDaemonEvents(
   getBaseUrl: () => string,
   handlers: SseSubscriptionHandlers
 ): () => void {
-  const EventSourceCtor = (globalThis as unknown as { EventSource?: typeof globalThis.EventSource }).EventSource;
+  const EventSourceCtor = globalThis.EventSource;
   if (typeof EventSourceCtor === 'undefined') {
     return () => {};
   }

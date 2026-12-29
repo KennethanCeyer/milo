@@ -76,14 +76,14 @@ func computeTargetIndexFromPointer(
 
   let nextIndex = originIndex;
   for (let i = originIndex + 1; i < count; i += 1) {
-    const mid = slotMetrics[i].top - scrollDelta + slotMetrics[i].height / 2.0;
+    const mid = slotMetrics[i].top - scrollDelta + slotMetrics[i].height / 2;
     if (pointerY > mid) {
       nextIndex = i;
     }
   }
   if (nextIndex === originIndex) {
     for (let i = 0; i < originIndex; i += 1) {
-      const mid = slotMetrics[i].top - scrollDelta + slotMetrics[i].height / 2.0;
+      const mid = slotMetrics[i].top - scrollDelta + slotMetrics[i].height / 2;
       if (pointerY < mid) {
         nextIndex = i;
         break;

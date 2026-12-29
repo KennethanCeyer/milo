@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { seedSampleWorkspace } from '../infra/seed-workspace.mjs';
 import { createEncryptedVault, RuntimeKeyVault } from '../daemon/dist/crypto/vault.js';
@@ -104,7 +105,7 @@ async function main() {
   const runner = new AgentRunner({ workspace, provider });
   const queue = new QueueManager({ db, vault: runtime, runner, autoLockOnDrain: false });
 
-  const mobileDist = path.resolve(new URL('../mobile/dist', import.meta.url).pathname);
+  const mobileDist = path.resolve(fileURLToPath(new URL('../mobile/dist', import.meta.url)));
   const daemonServer = new DaemonServer({
     db,
     vault: runtime,

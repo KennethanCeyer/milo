@@ -2,6 +2,7 @@
 
 import os
 import io
+import json
 import loadMiloConfigFromEnv from config
 import buildMiloApp from server
 
@@ -50,7 +51,13 @@ func main() {
         app.release()
         os.exit(1)
     }
-    print("{\"msg\":\"Milo uplift web server listening\",\"host\":\"" + cfg.host + "\",\"port\":" + str(port) + ",\"workers\":" + str(cfg.workers) + ",\"upstream\":\"" + cfg.upstreamHost + ":" + str(cfg.upstreamPort) + "\"}")
+    logObj = json.object()
+    _ = logObj.setStr("msg", "Milo uplift web server listening")
+    _ = logObj.setStr("host", cfg.host)
+    _ = logObj.setInt("port", port)
+    _ = logObj.setInt("workers", cfg.workers)
+    _ = logObj.setStr("upstream", cfg.upstreamHost + ":" + str(cfg.upstreamPort))
+    print(logObj.stringify())
     io.flush()
     app.serveBlocking(true)
     app.release()

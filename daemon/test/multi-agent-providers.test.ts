@@ -232,7 +232,7 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
         process.exit(1);
       }
       if (prompt.includes('__AGY_QUOTA__')) {
-        console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: '429 quota exceeded' } }));
+        console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'HTTP 429 RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h15m.' } }));
         process.exit(1);
       }
       if (prompt.includes('__AGY_503__')) {
@@ -240,6 +240,10 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
         process.exit(1);
       }
       if (prompt.includes('__AGY_STREAMING_SLOW__')) {
+        if (args.includes('--print-timeout')) {
+          console.error('unexpected --print-timeout wall-clock flag');
+          process.exit(2);
+        }
         (async () => {
           console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-slow' }));
           for (let i = 1; i <= 4; i++) {
@@ -351,7 +355,7 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
     expect(fallbackOut.join('')).toBe('Fallback AGY answer');
 
     await expect(runAgy(ws, { prompt: '__AGY_AUTH_ERR__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/authentication failed/i);
-    await expect(runAgy(ws, { prompt: '__AGY_QUOTA__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/rate limit or quota/i);
+    await expect(runAgy(ws, { prompt: '__AGY_QUOTA__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/rate limit or quota reached \(Resets in 4h15m\)/i);
     await expect(runAgy(ws, { prompt: '__AGY_503__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/temporarily unavailable/i);
     await expect(runAgy(ws, { prompt: '__AGY_EMPTY__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/returned no response/i);
 

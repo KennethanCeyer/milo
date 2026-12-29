@@ -25,23 +25,14 @@ func probeMiloUpstreamHealth(host: str, port: int) -> bool {
     }
     resp = net.readFd(fd, 4096)
     net.closeFd(fd)
-    return resp.contains("200")
+    return resp.startsWith("HTTP/1.1 200") || resp.startsWith("HTTP/1.0 200")
 }
 
 ## Strips CR and LF bytes from forwarded HTTP header or request-target values to prevent header injection.
 ## @param raw Raw header or target string.
 ## @returns Sanitized single-line value.
 func sanitizeHeaderValue(raw: str) -> str {
-    sb = StrBuf()
-    n = len(raw)
-    sp = raw.readN(0, n)
-    for i in range(n) {
-        b = sp.byteAt(i)
-        if b != 13 && b != 10 {
-            sb.appendByte(byte(b))
-        }
-    }
-    return sb.str()
+    return raw.replaceAll("\r", "").replaceAll("\n", "")
 }
 
 ## Reconstructs a clean HTTP/1.1 upstream request from `c` preserving verified auth headers, query string, content headers, and body.

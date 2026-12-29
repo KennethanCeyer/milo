@@ -176,7 +176,7 @@ export class ModelCatalog {
         this.cache.aider = [];
       }
 
-      this.pending = Promise.all(loads).then(() => {
+      const pending = Promise.all(loads).then(() => {
         this.updated = Date.now();
         this.last = {
           models: this.assembleOrderedModels(refreshedProviders),
@@ -185,7 +185,8 @@ export class ModelCatalog {
         };
         return this.last;
       }).finally(() => { this.pending = undefined; });
-      return this.pending;
+      this.pending = pending;
+      return pending;
     } finally {
       if (locked) vault.lock();
     }

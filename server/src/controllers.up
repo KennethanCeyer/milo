@@ -1,6 +1,7 @@
 ##! Declarative nested `@routeGroup` controllers and OpenAPI 3.1.0 schemas powering Milo's uplift web server.
 
 import file
+import json
 import os
 import time
 import Context from uplift.app.context
@@ -121,7 +122,16 @@ class MiloInternalRoutes {
         if startedMs > 0 { upSec = (time.nowMs() - startedMs) / 1000 }
         rssMb = os.rssBytes() / 1048576
         supportsHandoff = upstreamOk && c.config("proxySecret", "") != ""
-        c.status(stCode).json("{\"status\":\"" + stLabel + "\",\"server\":\"uplift\",\"uptimeSec\":" + str(upSec) + ",\"staticOk\":" + str(staticOk) + ",\"upstreamOk\":" + str(upstreamOk) + ",\"supportsVaultHandoff\":" + str(supportsHandoff) + ",\"supportsGracefulLifecycle\":" + str(supportsHandoff) + ",\"rssMb\":" + str(rssMb) + "}")
+        ho = json.object()
+        _ = ho.setStr("status", stLabel)
+        _ = ho.setStr("server", "uplift")
+        _ = ho.setInt("uptimeSec", upSec)
+        _ = ho.setBool("staticOk", staticOk)
+        _ = ho.setBool("upstreamOk", upstreamOk)
+        _ = ho.setBool("supportsVaultHandoff", supportsHandoff)
+        _ = ho.setBool("supportsGracefulLifecycle", supportsHandoff)
+        _ = ho.setInt("rssMb", rssMb)
+        c.status(stCode).json(ho.stringify())
     }
 
     ## Loopback-only AEAD-sealed RAM Vault handoff export for zero-lock Blue-Green cutovers.

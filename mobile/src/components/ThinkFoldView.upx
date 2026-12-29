@@ -44,7 +44,7 @@ func Step({ step, codex, running, onOpenFile, onToast }: {
   const state = step.state === 'failed'
     ? (step.timedOut ? 'Timeout' : typeof step.exitCode === 'number' ? `Exit ${step.exitCode}` : 'Failed')
     : step.state === 'done'
-      ? (step.kind === 'steering' ? 'Applied' : step.durationMs !== undefined ? formatDuration(step.durationMs / 1000.0) : 'Done')
+      ? (step.kind === 'steering' ? 'Applied' : step.durationMs !== undefined ? formatDuration(step.durationMs / 1000) : 'Done')
       : running ? (step.kind === 'steering' ? 'Waiting' : 'Running') : 'Unconfirmed';
 
   const hasDetail = Boolean(step.command || step.output);
@@ -144,7 +144,7 @@ export func ThinkFoldView({ task, events, steps, onOpenFile, onToast }: ThinkFol
   const live = <LiveRunIndicator status={task.status} startedAt={task.startedAt} events={events} codex={codex} />;
   if (!hasSteps) return live;
   const seconds = task.startedAt && task.completedAt
-    ? (Date.parse(task.completedAt) - Date.parse(task.startedAt)) / 1000.0 : null;
+    ? (Date.parse(task.completedAt) - Date.parse(task.startedAt)) / 1000 : null;
   const failed = steps.filter((step) => step.state === 'failed').length;
   return (
     <div className="think-fold" ref={foldRef} data-testid="think-fold">

@@ -562,7 +562,7 @@ test "live milo uplift server e2e with uplift TestClient and mock stubs/spies" {
     mock.resetAll()
 
     # Prepare temporary mobile SPA fixture
-    spaDir = "/tmp/milo_uplift_test_spa"
+    spaDir = file.tempDir() + "/milo_uplift_test_spa"
     file.mkdirAll(spaDir + "/assets")
     file.writeAll(spaDir + "/index.html", "<!doctype html><html><body>MILO_SPA_SHELL</body></html>")
     file.writeAll(spaDir + "/assets/app.js", "console.log('milo');")
@@ -598,8 +598,8 @@ test "live milo uplift server e2e with uplift TestClient and mock stubs/spies" {
 test "milo uplift server rate limiting and self-healing fallback static failover" {
     mock.resetAll()
 
-    badPrimary = "/tmp/milo_uplift_damaged_spa"
-    goodFallback = "/tmp/milo_uplift_good_spa"
+    badPrimary = file.tempDir() + "/milo_uplift_damaged_spa"
+    goodFallback = file.tempDir() + "/milo_uplift_good_spa"
     file.mkdirAll(badPrimary)
     file.mkdirAll(goodFallback)
     file.writeAll(goodFallback + "/index.html", "<html>MILO_FALLBACK_GOOD</html>")

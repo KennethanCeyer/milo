@@ -39,7 +39,7 @@ func TouchTicks({ efforts, index, onChange }: {
     {efforts.map((id, i) => (
       <input key={id} ref={setSwitch} type="checkbox" tabIndex={-1}
         className="effort-touch-tick"
-        style={{ left: i * 100.0 / last + '%', width: 100.0 / last + '%' }}
+        style={{ left: i * 100 / last + '%', width: 100 / last + '%' }}
         onPointerDown={event => {
           if (!event.isPrimary || event.button !== 0) return;
           const input = event.currentTarget;

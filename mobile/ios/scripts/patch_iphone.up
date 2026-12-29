@@ -4,6 +4,7 @@
 
 import os
 import file
+import path
 import process
 
 func runCmd(argv: List<str>, cwd: str = "") -> int {
@@ -217,7 +218,7 @@ func main() {
 
     root = resolveRepoRoot()
     projDir = root + "/mobile/ios/App"
-    derivedData = "/tmp/milo-ios-build"
+    derivedData = path.join(file.tempDir(), "milo-ios-build")
 
     if cmd == "status" {
         print("=== USB iPhone ===")

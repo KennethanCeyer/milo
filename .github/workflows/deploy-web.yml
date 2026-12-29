@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UPTRANS_VERSION: "0.3.11"
+  UPTRANS_VERSION: "0.3.14"
 
 jobs:
   deploy:
@@ -35,7 +35,7 @@ jobs:
         working-directory: website
         run: npm install --no-audit --no-fund
 
-      - name: Install uptrans v0.3.11 compiler
+      - name: Install uptrans v0.3.14 compiler
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
@@ -43,7 +43,6 @@ jobs:
             -o "$HOME/.local/bin/uptrans"
           chmod +x "$HOME/.local/bin/uptrans"
           echo "UPTRANS_BIN=$HOME/.local/bin/uptrans" >> "$GITHUB_ENV"
-          echo "UPX_BIN=$HOME/.local/bin/uptrans" >> "$GITHUB_ENV"
           "$HOME/.local/bin/uptrans" version
 
       - name: Build and verify static milo.uplang.dev site

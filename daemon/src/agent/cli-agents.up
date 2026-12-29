@@ -448,7 +448,9 @@ func sanitizeCliFailure(provider: string, stderr: string, exitCode: number | nul
     return new Error(`${name} authentication failed or expired. Re-authenticate ${name} on the Milo host.`);
   }
   if (/429|rate.limit|quota|credit|usage limit|resource_exhausted|too many requests|overloaded|capacity/i.test(combined)) {
-    return new Error(`${name} rate limit or quota reached. Try again later.`);
+    const resetMatch = stderr.match(/\b((?:resets?|retry)\s+(?:in|after)\s+[0-9]+[dhms](?:\s*[0-9]+[dhms])*)/i);
+    const resetSuffix = resetMatch ? ` (${resetMatch[1].trim()})` : '';
+    return new Error(`${name} rate limit or quota reached${resetSuffix}. Try again later.`);
   }
   if (/500|502|503|504|bad gateway|service unavailable|gateway timeout|unavailable|econnreset|econnrefused|etimedout|eai_again|enotfound|enetunreach|socket|broken pipe|connection reset|premature close|timed out|timeout|deadline exceeded|stream|temporarily|try again/i.test(combined)) {
     return new Error(`${name} temporarily unavailable or connection interrupted. Try again later.`);
@@ -603,9 +605,6 @@ export async func runAgy(workspace: WorkspaceManager, task: CliAgentTaskParams):
       args.push('--mode', mode);
     } else {
       args.push('--dangerously-skip-permissions');
-    }
-    if (task.timeoutMs && task.timeoutMs > 0) {
-      args.push('--print-timeout', `${Math.max(1, Math.ceil(task.timeoutMs / 1000.0))}s`);
     }
     if (rawModel) {
       args.push('--model', rawModel);
