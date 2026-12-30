@@ -47,8 +47,7 @@ export func subscribeDaemonEvents(
   getBaseUrl: () => string,
   handlers: SseSubscriptionHandlers
 ): () => void {
-  const EventSourceCtor = globalThis.EventSource;
-  if (typeof EventSourceCtor === 'undefined') {
+  if (typeof EventSource === 'undefined') {
     return () => {};
   }
 
@@ -82,7 +81,7 @@ export func subscribeDaemonEvents(
       currentEs = null;
     }
     const qs = lastEventId > 0 ? `?lastEventId=${Math.trunc(lastEventId)}` : '';
-    const es = new EventSourceCtor(`${getBaseUrl()}/api/events${qs}`) as unknown as EventSource;
+    const es = new EventSource(`${getBaseUrl()}/api/events${qs}`);
     currentEs = es;
 
     es.onopen = () => {
@@ -98,7 +97,7 @@ export func subscribeDaemonEvents(
         currentEs = null;
         if (!disposed && reconnectTimer === undefined) {
           reconnectAttempt += 1;
-          const delayMs = Math.min(15_000.0, 1000 * Math.pow(2, Math.min(reconnectAttempt - 1, 4)));
+          const delayMs = Math.min(15_000, 1000 * Math.pow(2, Math.min(reconnectAttempt - 1, 4)));
           reconnectTimer = window.setTimeout(() => {
             reconnectTimer = undefined;
             controller.connect();

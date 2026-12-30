@@ -1,9 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 10_000.0;
+export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 10_000;
 
 export func applyDatabasePragmas(db: DatabaseSync, busyTimeoutMs = DEFAULT_SQLITE_BUSY_TIMEOUT_MS): void {
-  const clamped = Math.max(100, Math.min(60_000.0, Math.trunc(busyTimeoutMs)));
+  const clamped = Math.max(100, Math.min(60_000, Math.trunc(busyTimeoutMs)));
   # Apply busy_timeout BEFORE WAL/DDL so concurrent standby/active slots wait cleanly instead of failing with SQLITE_BUSY
   db.exec(`PRAGMA busy_timeout = ${clamped};`);
 }

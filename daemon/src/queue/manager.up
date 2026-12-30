@@ -145,7 +145,7 @@ func clampConcurrency(value: number): number {
 /**
  * Per-session sequential queue executor with configurable cross-session concurrency.
  * - Within the same session (or global unscoped tasks), Task N+1 starts ONLY after Task N finishes.
- * - Across different sessions, up to maxConcurrentSessions tasks run concurrently (default 6, configurable 1..16).
+ * - Across different sessions, up to maxConcurrentSessions tasks run concurrently (default 7, configurable 1..16).
  * - Runs autonomously on the server even when all clients disconnect.
  * - Automatically locks & zeroizes the in-memory API key once all active and queued tasks drain.
  */

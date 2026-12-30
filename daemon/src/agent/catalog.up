@@ -82,7 +82,7 @@ export class ModelCatalog {
     if (
       this.last &&
       this.last.models.length > 0 &&
-      age < (force ? 10_000.0 : this.last.stale.length ? 60_000.0 : 3_600_000.0)
+      age < (force ? 10_000 : this.last.stale.length ? 60_000 : 3_600_000)
     ) {
       return Promise.resolve(this.last);
     }

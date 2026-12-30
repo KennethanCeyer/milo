@@ -78,7 +78,7 @@ export func SettingsSheet({
   const providers = status?.providers ?? catalogProviders;
 
   const concurrency: ConcurrencySettings = status?.concurrency ?? {
-    maxConcurrentSessions: 6,
+    maxConcurrentSessions: 7,
     allowConcurrentCodex: true,
     activeSessions: status?.activeTaskIds?.length ?? (status?.activeTaskId ? 1 : 0),
     min: 1,

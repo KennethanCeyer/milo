@@ -235,6 +235,14 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
         console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'HTTP 429 RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h15m.' } }));
         process.exit(1);
       }
+      if (prompt.includes('__AGY_QUOTA_WORDS__')) {
+        console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'HTTP 429 RESOURCE_EXHAUSTED: Individual quota reached. Resets in 2 hours 15 minutes.' } }));
+        process.exit(1);
+      }
+      if (prompt.includes('__AGY_QUOTA_AT__')) {
+        console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'HTTP 429 quota exceeded. Resets at 14:00 UTC.' } }));
+        process.exit(1);
+      }
       if (prompt.includes('__AGY_503__')) {
         console.error('HTTP 503 Service Unavailable: upstream ECONNRESET');
         process.exit(1);
@@ -356,6 +364,8 @@ describe('CLI agents execution: AGY, Claude Code, OpenCode, and Aider', () => {
 
     await expect(runAgy(ws, { prompt: '__AGY_AUTH_ERR__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/authentication failed/i);
     await expect(runAgy(ws, { prompt: '__AGY_QUOTA__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/rate limit or quota reached \(Resets in 4h15m\)/i);
+    await expect(runAgy(ws, { prompt: '__AGY_QUOTA_WORDS__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/rate limit or quota reached \(Resets in 2 hours 15 minutes\)/i);
+    await expect(runAgy(ws, { prompt: '__AGY_QUOTA_AT__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/rate limit or quota reached \(Resets at 14:00 UTC\)/i);
     await expect(runAgy(ws, { prompt: '__AGY_503__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/temporarily unavailable/i);
     await expect(runAgy(ws, { prompt: '__AGY_EMPTY__', model: 'agy', thinkingBudget: 0, signal: new AbortController().signal, callbacks: noopCb() })).rejects.toThrow(/returned no response/i);
 
@@ -994,5 +1004,72 @@ describe('Vault provider keys, multi-agent pricing, ModelCatalog, QueueManager, 
     } finally {
       db.close();
     }
+  });
+
+  it('preserves comma/conjunction rate-limit reset windows and honors MILO_CLI_INACTIVITY_TIMEOUT_MS', async () => {
+    const tmp = mkTempDir('milo-cli-inactivity-');
+    const fakeAgy = mkExecScript(
+      tmp,
+      'agy',
+      `
+      const arg = process.argv.join(' ');
+      if (arg.includes('RATE_COMMA')) {
+        process.stderr.write('HTTP 429 RESOURCE_EXHAUSTED: Quota exceeded. Resets in 2 hours, 15 minutes.\\n');
+        process.exit(1);
+      }
+      if (arg.includes('RATE_AND')) {
+        process.stderr.write('HTTP 429 rate limit. Retry after 1 day and 3 hours.\\n');
+        process.exit(1);
+      }
+      let n = 0;
+      const iv = setInterval(() => {
+        n += 1;
+        if (n <= 4) {
+          console.log(JSON.stringify({ event: 'delta', text: 'chunk' + n + ' ' }));
+        } else {
+          clearInterval(iv);
+          console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'chunk1 chunk2 chunk3 chunk4 ' } }));
+        }
+      }, 220);
+      `
+    );
+    vi.stubEnv('MILO_AGY_BIN', fakeAgy);
+    vi.stubEnv('MILO_CLI_INACTIVITY_TIMEOUT_MS', '800');
+    const workspace = new WorkspaceManager(path.join(tmp, 'ws'));
+    const noopCb = {
+      onThoughtDelta: () => {},
+      onContentDelta: () => {},
+      onToolCall: () => {},
+      onToolResult: () => {},
+      onFileRef: () => {},
+      consumePendingSteerings: () => [],
+      onSteeringApplied: () => {}
+    };
+
+    await expect(runAgy(workspace, {
+      prompt: 'RATE_COMMA',
+      model: 'agy:gemini-4-neon',
+      thinkingBudget: 0,
+      signal: new AbortController().signal,
+      callbacks: noopCb
+    })).rejects.toThrow(/AGY rate limit or quota reached \(Resets in 2 hours, 15 minutes\)/);
+
+    await expect(runAgy(workspace, {
+      prompt: 'RATE_AND',
+      model: 'agy:gemini-4-neon',
+      thinkingBudget: 0,
+      signal: new AbortController().signal,
+      callbacks: noopCb
+    })).rejects.toThrow(/AGY rate limit or quota reached \(Retry after 1 day and 3 hours\)/);
+
+    const out: string[] = [];
+    await runAgy(workspace, {
+      prompt: 'STREAM_OK',
+      model: 'agy:gemini-4-neon',
+      thinkingBudget: 0,
+      signal: new AbortController().signal,
+      callbacks: { ...noopCb, onContentDelta: (t: string) => out.push(t) }
+    });
+    expect(out.join('')).toContain('chunk4');
   });
 });

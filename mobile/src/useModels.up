@@ -123,7 +123,7 @@ export func useModels(api: DaemonApiClient, externalProviders?: AgentProviderInf
   });
   const last = useRef(0);
   const refresh = useCallback(async (force = false) => {
-    if (!force && Date.now() - last.current < 60_000.0) return;
+    if (!force && Date.now() - last.current < 60_000) return;
     last.current = Date.now();
     setLoading(true);
     try {

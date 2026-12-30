@@ -288,10 +288,10 @@ Add idempotent migrations (`CREATE TABLE IF NOT EXISTS`) on daemon startup witho
 
 ### Automated Verification
 
-- [ ] `daemon` tests: WebAuthn register/verify, signCount replay rejection, session cookie flags (`HttpOnly; Secure; SameSite=Strict`), CSRF origin check, Scoped Device Token allow/deny per scope, instant revocation, Vault v1 read + v2 wrap/unwrap + zeroization.
-- [ ] Security negative test: request to loopback tunnel with forged `X-Client-Cert-Verify: SUCCESS` header MUST be stripped by Nginx and rejected with `401`.
-- [ ] `mcp-bridge` tests: Bearer token transport (`Authorization: Bearer ...`), optional `X-Client-Unlock-Key`, and legacy mTLS backward compatibility.
-- [ ] `mobile` build + tests: Passkey login UI, Device Token creation/revocation UI, Vault unlock UI.
+- [x] `daemon` tests: WebAuthn register/verify, signCount replay rejection, session cookie flags (`HttpOnly; Secure; SameSite=Strict`), CSRF origin check, Scoped Device Token allow/deny per scope, instant revocation, Vault v1 read + v2 wrap/unwrap + zeroization.
+- [x] Security negative test: request to loopback tunnel with forged `X-Client-Cert-Verify: SUCCESS` header MUST be stripped by Nginx and rejected with `401`.
+- [x] `mcp-bridge` tests: Bearer token transport (`Authorization: Bearer ...`), optional `X-Client-Unlock-Key`, and legacy mTLS backward compatibility.
+- [x] `mobile` build + tests: Passkey login UI, Device Token creation/revocation UI, Vault unlock UI.
 
 ### Instant Rollback (Phase 1 & Phase 2)
 

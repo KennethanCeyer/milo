@@ -115,7 +115,7 @@ export class AgentRunner {
     this.maxTurns = options.maxTurns ?? 0;
     this.maxRetries = options.maxRetries ?? 4;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 2000;
-    this.streamInactivityTimeoutMs = options.streamInactivityTimeoutMs ?? 180_000.0;
+    this.streamInactivityTimeoutMs = options.streamInactivityTimeoutMs ?? 180_000;
     this.failoverModels = options.failoverModels;
   }
 

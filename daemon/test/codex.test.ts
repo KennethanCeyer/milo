@@ -159,3 +159,81 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+it.skipIf(process.platform === 'win32')('resets Codex inactivity timer while streaming and preserves rate-limit reset windows', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-codex-inactivity-'));
+  const db = new DaemonDatabase(path.join(root, 'tasks.sqlite'));
+  const cli = path.join(root, 'mock-codex-stream');
+  try {
+    fs.writeFileSync(cli, `#!/usr/bin/env node
+const emit = data => console.log(JSON.stringify(data))
+const event = (method, params) => emit({ method, params: { threadId: 'thread', ...params } })
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { method, params, id } = JSON.parse(line)
+  if (method === 'initialized') return
+  if (method === 'thread/start') return emit({ id, result: { thread: { id: 'thread' } } })
+  if (method === 'turn/start' && params.input[0].text.includes('RATE_LIMIT')) {
+    return emit({ id, error: { code: 429, message: 'HTTP 429 usageLimit reached. Resets in 2 hours, 15 minutes.' } })
+  }
+  emit({ id, result: {} })
+  if (method !== 'turn/start') return
+  event('turn/started', { turn: { id: 'turn' } })
+  // Stream 4 chunks spaced 120ms apart (> 300ms total) while inactivity timeout is 260ms
+  let step = 0
+  const iv = setInterval(() => {
+    step += 1
+    if (step <= 4) {
+      event('item/agentMessage/delta', { itemId: 'ans', delta: 'part' + step + ' ' })
+    } else {
+      clearInterval(iv)
+      event('item/completed', { item: { type: 'agentMessage', id: 'ans', text: 'part1 part2 part3 part4 ' } })
+      event('turn/completed', { turn: { status: 'completed' } })
+    }
+  }, 120)
+})`, { mode: 0o700 });
+    vi.stubEnv('MILO_CODEX_BIN', cli);
+    vi.stubEnv('MILO_CLI_INACTIVITY_TIMEOUT_MS', '260');
+    const fp = 'e'.repeat(64);
+    const { vault, clientUnlockKeys } = createEncryptedVault('gemini-secret', [{ label: 'pc', fingerprint: fp }]);
+    const runtime = new RuntimeKeyVault(vault);
+    runtime.importCodex(fp, clientUnlockKeys.pc, {
+      accessToken: 'header.' + Buffer.from('{"exp":4102444800}').toString('base64url') + '.tok',
+      chatgptAccountId: 'acct'
+    });
+    runtime.unlock(fp, clientUnlockKeys.pc);
+    const workspace = new WorkspaceManager(path.join(root, 'project'));
+    const runner = new AgentRunner({ workspace });
+    const chunks: string[] = [];
+    const noopCb = {
+      onThoughtDelta: () => {},
+      onContentDelta: (t: string) => chunks.push(t),
+      onToolCall: () => {},
+      onToolResult: () => {},
+      onFileRef: () => {},
+      consumePendingSteerings: () => [],
+      onSteeringApplied: () => {}
+    };
+    await runner.runTask({
+      model: 'codex:gpt-6.3-astra',
+      prompt: 'STREAM_LONG',
+      thinkingBudget: 0,
+      codexAuth: runtime.getCodexAuth(),
+      signal: new AbortController().signal,
+      callbacks: noopCb
+    });
+    expect(chunks.join('')).toContain('part4');
+
+    await expect(runner.runTask({
+      model: 'codex:gpt-6.3-astra',
+      prompt: 'RATE_LIMIT',
+      thinkingBudget: 0,
+      codexAuth: runtime.getCodexAuth(),
+      signal: new AbortController().signal,
+      callbacks: noopCb
+    })).rejects.toThrow(/Codex usage limit reached \(Resets in 2 hours, 15 minutes\)/);
+  } finally {
+    vi.unstubAllEnvs();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

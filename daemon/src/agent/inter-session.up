@@ -10,7 +10,7 @@ export const MAX_INTER_SESSION_MAX_HOPS: number = 5;
 
 export const DEFAULT_INTER_SESSION_PER_MIN_SOURCE: number = 6;
 export const DEFAULT_INTER_SESSION_PER_MIN_GLOBAL: number = 20;
-export const DEFAULT_INTER_SESSION_PAIR_COOLDOWN_MS: number = 15_000.0;
+export const DEFAULT_INTER_SESSION_PAIR_COOLDOWN_MS: number = 15_000;
 export const DEFAULT_INTER_SESSION_MAX_PENDING_TARGET: number = 3;
 
 export const MAX_TRACKED_KEYS: number = 512;
@@ -219,7 +219,7 @@ export class InterSessionCoordinator {
         db.getSetting('inter_session_pair_cooldown_ms'),
         opts?.initialConfig?.pairCooldownMs ?? DEFAULT_INTER_SESSION_PAIR_COOLDOWN_MS,
         0,
-        300_000.0
+        300_000
       ),
       maxPendingPerTargetTask: parseIntSetting(
         db.getSetting('inter_session_max_pending_target'),
@@ -277,7 +277,7 @@ export class InterSessionCoordinator {
     }
     if (patch.pairCooldownMs !== undefined) {
       const val = Number(patch.pairCooldownMs);
-      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 0 || val > 300_000.0) {
+      if (!Number.isFinite(val) || !Number.isInteger(val) || val < 0 || val > 300_000) {
         throw new Error('pairCooldownMs must be an integer between 0 and 300000');
       }
       this.config.pairCooldownMs = val;
@@ -443,7 +443,7 @@ export class InterSessionCoordinator {
     }
 
     # 3. Sliding-window rate limits (per-source and global)
-    const cutoff = now - 60_000.0;
+    const cutoff = now - 60_000;
     this.globalWindow = this.pruneWindow(this.globalWindow, cutoff);
     if (Number(this.globalWindow.length) >= this.config.maxPerMinuteGlobal) {
       return finish({

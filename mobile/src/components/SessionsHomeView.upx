@@ -43,12 +43,12 @@ export func formatRelativeTime(iso?: string | null, nowMs = Date.now()): string 
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
   const elapsedMs = nowMs - ts;
-  if (elapsedMs < 60_000.0) return 'now';
-  const diffMin = Math.floor(elapsedMs / 60_000.0);
+  if (elapsedMs < 60_000) return 'now';
+  const diffMin = Math.floor(elapsedMs / 60_000);
   if (diffMin < 60) return `${diffMin}m`;
-  const diffHr = Math.floor(elapsedMs / 3_600_000.0);
+  const diffHr = Math.floor(elapsedMs / 3_600_000);
   if (diffHr < 24) return `${diffHr}h`;
-  const diffDay = Math.floor(elapsedMs / 86_400_000.0);
+  const diffDay = Math.floor(elapsedMs / 86_400_000);
   if (diffDay < 30) return `${diffDay}d`;
   const d = new Date(ts);
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

@@ -378,7 +378,7 @@ export class FederationHubSync {
 
   start(): void {
     if (this.timer) return;
-    const intervalMs = Math.max(15_000.0, this.opts.pollIntervalMs ?? 60_000.0);
+    const intervalMs = Math.max(15_000, this.opts.pollIntervalMs ?? 60_000);
     void this.syncOnce();
     this.timer = setInterval(() => {
       void this.syncOnce();
@@ -408,7 +408,7 @@ export class FederationHubSync {
       });
 
       const existingById = new Map(this.opts.db.listFederationPeers().map((p) => [p.peerId, p]));
-      const probeRefreshMs = Math.max(60_000.0, this.opts.probeRefreshMs ?? 5 * 60 * 1000);
+      const probeRefreshMs = Math.max(60_000, this.opts.probeRefreshMs ?? 5 * 60 * 1000);
       const nowMs = Date.now();
       const synced: string[] = [];
       const offline: string[] = [];

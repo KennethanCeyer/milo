@@ -11,7 +11,7 @@ const cacheDir = path.join(rootDir, ".cache");
 const SITE_URL = "https://milo.uplang.dev";
 const UPTRANS_RELEASE_URL =
   process.env.UPTRANS_DOWNLOAD_URL ||
-  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.3.14/uptrans-linux-x86_64";
+  "https://github.com/KennethanCeyer/uptrans/releases/download/v0.3.16/uptrans-linux-x86_64";
 
 function isExecutable(filePath) {
   try {

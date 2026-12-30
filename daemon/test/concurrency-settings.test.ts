@@ -21,7 +21,7 @@ function makeVault() {
 }
 
 describe('Parallel session concurrency configuration and live dispatch', () => {
-  it('defaults to 6 concurrent sessions with parallel Codex enabled, persists across restarts, and immediately dispatches queued sessions on increase', async () => {
+  it('defaults to 7 concurrent sessions with parallel Codex enabled, persists across restarts, and immediately dispatches queued sessions on increase', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'milo-concurrency-'));
     const dbPath = path.join(tmp, 'daemon.sqlite');
     try {

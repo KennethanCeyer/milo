@@ -90,7 +90,7 @@ export class CompletionPush {
     void delivery.finally(() => this.pending.delete(delivery));
   }
 
-  notifySecurityAlert(alert: SecurityAlertInput, cooldownMs = 60_000.0): boolean {
+  notifySecurityAlert(alert: SecurityAlertInput, cooldownMs = 60_000): boolean {
     const now = Date.now();
     const key = alert.dedupeKey || `${alert.category}:${alert.reason ?? ''}:${alert.source ?? ''}`;
     const lastSent = this.alertCooldowns.get(key) ?? 0;
@@ -100,7 +100,7 @@ export class CompletionPush {
     this.alertCooldowns.set(key, now);
     if (this.alertCooldowns.size > 256) {
       for (const [k, ts] of this.alertCooldowns.entries()) {
-        if (now - ts > 300_000.0) this.alertCooldowns.delete(k);
+        if (now - ts > 300_000) this.alertCooldowns.delete(k);
       }
     }
     const delivery = this.deliverSecurityAlert(alert).catch(() => {

@@ -78,7 +78,7 @@ async func main(): Promise<void> {
     jobs,
     streamInactivityTimeoutMs: Number.isFinite(streamInactivityTimeoutRaw) && streamInactivityTimeoutRaw >= 0
       ? streamInactivityTimeoutRaw
-      : 180_000.0,
+      : 180_000,
     failoverModels
   });
   const maxTaskRetriesRaw = Number(getEnvFirst(['MILO_MAX_TASK_RETRIES', 'AGY_MAX_TASK_RETRIES'], '0'));
@@ -94,11 +94,11 @@ async func main(): Promise<void> {
     maxConcurrentSessions: Number.isFinite(maxConcurrentSessions) && maxConcurrentSessions > 0 ? Math.trunc(maxConcurrentSessions) : 7,
     allowConcurrentCodex,
     defaultMaxTaskRetries: Number.isFinite(maxTaskRetriesRaw) && maxTaskRetriesRaw >= 0 ? Math.trunc(maxTaskRetriesRaw) : 0,
-    retryMaxDelayMs: Number.isFinite(retryMaxDelayRaw) && retryMaxDelayRaw >= 1000 ? retryMaxDelayRaw : 300_000.0,
+    retryMaxDelayMs: Number.isFinite(retryMaxDelayRaw) && retryMaxDelayRaw >= 1000 ? retryMaxDelayRaw : 300_000,
     federationAuditPath: path.join(dataDir, '.local', 'state', 'milo-federation', 'audit.jsonl'),
     slotPort: port,
     startInStandby,
-    workerLeaseTtlMs: Number.isFinite(workerLeaseTtlRaw) && workerLeaseTtlRaw >= 1000 ? workerLeaseTtlRaw : 30_000.0
+    workerLeaseTtlMs: Number.isFinite(workerLeaseTtlRaw) && workerLeaseTtlRaw >= 1000 ? workerLeaseTtlRaw : 30_000
   });
   const supervisorTickMs = Number(getEnvFirst(['MILO_SUPERVISOR_TICK_MS', 'AGY_SUPERVISOR_TICK_MS'], '10000'));
   const supervisor = new JobSupervisor({
@@ -106,7 +106,7 @@ async func main(): Promise<void> {
     jobs,
     queue,
     vault,
-    tickMs: Number.isFinite(supervisorTickMs) && supervisorTickMs >= 1000 ? supervisorTickMs : 10_000.0
+    tickMs: Number.isFinite(supervisorTickMs) && supervisorTickMs >= 1000 ? supervisorTickMs : 10_000
   });
   if (queue.getLifecycleState() === 'active') {
     supervisor.start();
@@ -138,7 +138,7 @@ async func main(): Promise<void> {
     db,
     queue,
     dataDir,
-    pollIntervalMs: Number.isFinite(fedSyncIntervalRaw) && fedSyncIntervalRaw >= 15_000.0 ? fedSyncIntervalRaw : 60_000.0
+    pollIntervalMs: Number.isFinite(fedSyncIntervalRaw) && fedSyncIntervalRaw >= 15_000 ? fedSyncIntervalRaw : 60_000
   });
   federationSync.start();
 

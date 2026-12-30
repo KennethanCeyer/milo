@@ -129,7 +129,7 @@ export class SecurityMonitor {
 
   processFederationLine(line: string): void {
     const now = Date.now();
-    this.fedMsgTimestamps = this.fedMsgTimestamps.filter((t) => now - t < 60_000.0);
+    this.fedMsgTimestamps = this.fedMsgTimestamps.filter((t) => now - t < 60_000);
     this.fedMsgTimestamps.push(now);
     if (this.fedMsgTimestamps.length >= 40) {
       this.emitAlert({
@@ -185,7 +185,7 @@ export class SecurityMonitor {
 
   recordAuthFailure(method: string, pathname: string, reason: string, remoteAddr?: string): void {
     const now = Date.now();
-    this.authFailTimestamps = this.authFailTimestamps.filter((t) => now - t < 60_000.0);
+    this.authFailTimestamps = this.authFailTimestamps.filter((t) => now - t < 60_000);
     this.authFailTimestamps.push(now);
 
     const safePath = sanitizeToken(pathname, '/');
@@ -217,7 +217,7 @@ export class SecurityMonitor {
 
   recordRateLimitHit(fingerprint: string, method: string, pathname: string): void {
     const now = Date.now();
-    this.rateLimitTimestamps = this.rateLimitTimestamps.filter((t) => now - t < 60_000.0);
+    this.rateLimitTimestamps = this.rateLimitTimestamps.filter((t) => now - t < 60_000);
     this.rateLimitTimestamps.push(now);
 
     if (this.rateLimitTimestamps.length >= 3) {

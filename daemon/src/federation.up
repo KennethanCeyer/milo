@@ -220,7 +220,7 @@ export func parseFederationAuditPeers(auditFilePath: string): Array<{
   let text = '';
   try {
     const st = fs.statSync(auditFilePath);
-    const readSize = Math.min(st.size, 65_536.0);
+    const readSize = Math.min(st.size, 65_536);
     const fd = fs.openSync(auditFilePath, 'r');
     try {
       const buf = Buffer.allocUnsafe(readSize);

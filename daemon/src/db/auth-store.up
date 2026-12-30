@@ -93,7 +93,7 @@ export class AuthStore {
     const ttlMs = Math.max(30, Math.min(3600, Math.trunc(input.ttlSeconds ?? 300))) * 1000;
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     # opportunistic cleanup of stale challenges
-    this.db.prepare(`DELETE FROM auth_challenges WHERE expires_at < ?`).run(new Date(nowMs - 60_000.0).toISOString());
+    this.db.prepare(`DELETE FROM auth_challenges WHERE expires_at < ?`).run(new Date(nowMs - 60_000).toISOString());
     this.db
       .prepare(
         `INSERT INTO auth_challenges (id, purpose, challenge, metadata_json, expires_at)
