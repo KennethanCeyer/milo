@@ -37,6 +37,9 @@ import {
   type AgentRunner,
   type SessionQueueOrchestrator
 } from '../agent/runner.js';
+import { isProviderQuotaError } from '../agent/errors.js';
+import { AgyFailoverController } from '../agent/agy-failover.js';
+import { loadAgyModelCatalog } from '../agent/cli-agents.js';
 import { addOrGetProject } from '../mcp/projects.js';
 import type { InternalMcpGateway, InternalMcpLease } from '../mcp/internal-gateway.js';
 import type { BackgroundJobInspection, BackgroundJobManager } from '../agent/jobs.js';
@@ -129,6 +132,8 @@ export interface QueueManagerOptions {
   startInStandby?: boolean;
   /** Worker lease TTL in milliseconds (default 30000ms). */
   workerLeaseTtlMs?: number;
+  /** Optional AGY quota failover controller (defaults to MILO_AGY_FAILOVER_MODELS / MILO_AGY_PRIMARY_COOLDOWN_MS with the live `agy models` catalog). */
+  agyFailover?: AgyFailoverController;
 }
 
 interface ActiveWorker {
@@ -169,6 +174,7 @@ export class QueueManager extends EventEmitter {
   private instanceId: string;
   private slotPort: number;
   private workerLeaseTtlMs: number;
+  private agyFailover: AgyFailoverController;
   private lifecycleState: DaemonLifecycleState = 'standby';
 
   private activeWorkers = new Map<string, ActiveWorker>();
@@ -214,6 +220,7 @@ export class QueueManager extends EventEmitter {
     this.internalMcp = opts.internalMcp;
     this.slotPort = Math.trunc(opts.slotPort ?? 0);
     this.workerLeaseTtlMs = Math.max(1000, Math.min(300_000, opts.workerLeaseTtlMs ?? 30_000));
+    this.agyFailover = opts.agyFailover ?? new AgyFailoverController({ loadCatalog: loadAgyModelCatalog });
     this.instanceId =
       opts.instanceId?.trim() ||
       `inst_${this.slotPort}_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
@@ -242,6 +249,14 @@ export class QueueManager extends EventEmitter {
 
   getInstanceId(): string {
     return this.instanceId;
+  }
+
+  /** AGY quota failover diagnostics: configured candidates and models currently in quota cooldown. */
+  getAgyFailoverState(): { candidates: string[]; exhausted: Array<{ model: string; until: string }> } {
+    return {
+      candidates: this.agyFailover.getConfiguredModels(),
+      exhausted: this.agyFailover.listExhausted()
+    };
   }
 
   getLifecycleState(): DaemonLifecycleState {
@@ -855,25 +870,63 @@ export class QueueManager extends EventEmitter {
         break;
       }
 
-      const sessionKey = next.sessionId ?? '__global__';
+      # Prefer the user-selected AGY model; start directly on a failover candidate only while it is in quota cooldown,
+      # and return to the original model as soon as its cooldown has elapsed. DB is updated before the event is emitted.
+      const startSwitch = this.applyAgyStartModel(next);
+      const claimed = startSwitch ? startSwitch.task : next;
+
+      const sessionKey = claimed.sessionId ?? '__global__';
       const controller = new AbortController();
       const worker: ActiveWorker = {
-        taskId: next.id,
+        taskId: claimed.id,
         sessionKey,
         controller,
-        codex: isCodex(next.model)
+        codex: isCodex(claimed.model)
       };
-      this.activeWorkers.set(next.id, worker);
-      this.emitTaskEvent(next.id, 'status', {
+      this.activeWorkers.set(claimed.id, worker);
+      this.emitTaskEvent(claimed.id, 'status', {
         status: 'running',
-        ...(next.retryCount > 0 ? { resumedAttempt: next.retryCount + 1 } : {})
+        ...(claimed.retryCount > 0 ? { resumedAttempt: claimed.retryCount + 1 } : {}),
+        ...(startSwitch
+          ? {
+              reason: 'provider_failover',
+              failoverFrom: startSwitch.from,
+              failoverTo: startSwitch.to,
+              failoverReason: startSwitch.reason,
+              originalModel: startSwitch.originalModel
+            }
+          : {})
       });
       this.broadcast('queue_updated', { tasks: this.db.listTasks() });
 
-      void this.runWorker(next, worker);
+      void this.runWorker(claimed, worker);
     }
 
     this.scheduleRetryWakeup();
+  }
+
+  private applyAgyStartModel(
+    task: TaskRecord
+  ): { task: TaskRecord; from: string; to: string; reason: 'primary_cooldown' | 'primary_recovered'; originalModel: string } | null {
+    const originalModel = task.originalModel ?? task.model;
+    if (!this.agyFailover.isEligible(originalModel) || !this.agyFailover.isEligible(task.model)) return null;
+    const desired = this.agyFailover.selectStartModel(originalModel);
+    if (desired === task.model) return null;
+    const originalEffort = task.originalModel ? task.originalEffort ?? undefined : task.effort;
+    const effort = this.agyFailover.effortFor(desired, originalModel, originalEffort);
+    try {
+      const updated = this.db.switchRunningTaskModel(task.id, { model: desired, effort, originalModel, originalEffort });
+      if (!updated) return null;
+      return {
+        task: updated,
+        from: task.model,
+        to: desired,
+        reason: desired === originalModel ? 'primary_recovered' : 'primary_cooldown',
+        originalModel
+      };
+    } catch {
+      return null;
+    }
   }
 
   async waitForIdle(): Promise<void> {
@@ -1014,6 +1067,7 @@ export class QueueManager extends EventEmitter {
       const priorTurns = task.sessionId ? this.db.getSessionPriorTurns(task.sessionId, task.id) : [];
       const checkpoint = this.db.getTaskCheckpoint(task.id);
       const fallbackResumeSummary = checkpoint ? null : this.db.buildFallbackResumeSummary(task.id);
+      const resumeNotice = fallbackResumeSummary ? this.buildResumeNotice(task, fallbackResumeSummary) : null;
       const notifyFingerprint = this.db.getTaskNotifyFingerprint(task.id);
       if (this.internalMcp?.getUrl()) {
         mcpLease = this.internalMcp.issueTaskLease({
@@ -1063,6 +1117,7 @@ export class QueueManager extends EventEmitter {
         priorTurns,
         checkpoint,
         fallbackResumeSummary,
+        resumeNotice,
         onCheckpoint: (cp) => {
           this.db.saveTaskCheckpoint(task.id, cp);
         },
@@ -1167,19 +1222,24 @@ export class QueueManager extends EventEmitter {
         if (!current || current.status === 'cancelled' || current.status === 'completed') {
           return;
         }
+        const rateLimited = isProviderQuotaError(err) || isProviderQuotaError(message);
+        if (
+          rateLimited &&
+          current.status === 'running' &&
+          this.agyFailover.isEligible(current.model) &&
+          this.agyFailover.isEligible(current.originalModel ?? current.model)
+        ) {
+          # AGY quota: never fail, skip, or duplicate the task. Re-queue the same task id on the next available model
+          # (or keep it queued with quota_exhausted backoff when every candidate is in cooldown).
+          await this.handleAgyQuotaLimit(current, message);
+          return;
+        }
         const canRetryStatus = current.status === 'running' || current.status === 'queued';
         const retryBudgetAllows = current.maxRetries <= 0 || current.retryCount < current.maxRetries;
         if (transient && canRetryStatus && retryBudgetAllows) {
           # Keep task checkpoint intact and re-queue with bounded exponential backoff so queued work recovers regardless of outage or quota duration.
           const nextAttempt = current.retryCount + 1;
           const lowerMsg = message.toLowerCase();
-          const rateLimited =
-            lowerMsg.includes('rate limit') ||
-            lowerMsg.includes('quota') ||
-            lowerMsg.includes('usage limit') ||
-            lowerMsg.includes('too many requests') ||
-            lowerMsg.includes('resource_exhausted') ||
-            lowerMsg.includes('429');
           const codexRateLimited =
             detectModelProvider(current.model) === 'codex' &&
             (lowerMsg.includes('codex usage limit reached') || rateLimited);
@@ -1232,6 +1292,112 @@ export class QueueManager extends EventEmitter {
     } finally {
       mcpLease?.release();
     }
+  }
+
+  private buildResumeNotice(task: TaskRecord, summary: string): string {
+    let failover: Record<string, unknown> | null = null;
+    try {
+      const events = this.db.getTaskEvents(task.id);
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        if (ev.type === 'status' && ev.payload.reason === 'provider_failover') {
+          failover = ev.payload;
+          break;
+        }
+      }
+    } catch {
+      failover = null;
+    }
+    const from = failover && typeof failover.failoverFrom === 'string' ? failover.failoverFrom : '';
+    const to = failover && typeof failover.failoverTo === 'string' ? failover.failoverTo : '';
+    const header = from && to === task.model
+      ? `[Milo system notice: This task already ran partially on ${from} until that model hit its quota limit, and it is now continuing on ${to}.`
+      : '[Milo system notice: A previous attempt of this task was interrupted before it finished.';
+    return [
+      `${header} Do not repeat work that is already complete. First inspect the current workspace state (files, git status, running jobs), then continue from where the previous run left off. The original request above is unchanged.`,
+      'Progress recorded before the interruption:',
+      `${summary}]`
+    ].join('\n');
+  }
+
+  private async handleAgyQuotaLimit(current: TaskRecord, message: string): Promise<void> {
+    const failedModel = current.model;
+    const originalModel = current.originalModel ?? current.model;
+    const originalEffort = current.originalModel ? current.originalEffort ?? undefined : current.effort;
+    const nextAttempt = current.retryCount + 1;
+    this.agyFailover.markExhausted(failedModel, this.agyFailover.computeCooldownUntil(message));
+    let chain: string[];
+    try {
+      chain = await this.agyFailover.resolveChain(originalModel);
+    } catch {
+      chain = this.agyFailover.resolveChainCached(originalModel);
+    }
+    const cooldownUntilMs = this.agyFailover.exhaustedUntil(failedModel);
+    const cooldownUntil = cooldownUntilMs !== null ? new Date(cooldownUntilMs).toISOString() : null;
+    const nextModel = chain.find((m) => m !== failedModel && !this.agyFailover.isExhausted(m)) ?? null;
+
+    if (nextModel) {
+      const effort = this.agyFailover.effortFor(nextModel, originalModel, originalEffort);
+      const updated = this.db.requeueTaskWithModel(current.id, {
+        model: nextModel,
+        effort,
+        originalModel,
+        originalEffort,
+        nextRetryAt: null,
+        lastError: message
+      });
+      if (updated) {
+        this.emitTaskEvent(current.id, 'status', {
+          status: 'queued',
+          reason: 'provider_failover',
+          failoverFrom: failedModel,
+          failoverTo: nextModel,
+          failoverReason: 'quota_limit',
+          originalModel,
+          ...(effort ? { effort } : {}),
+          retryCount: nextAttempt,
+          maxRetries: current.maxRetries,
+          ...(cooldownUntil ? { cooldownUntil } : {}),
+          error: message
+        });
+      }
+      this.scheduleRetryWakeup();
+      return;
+    }
+
+    # Every candidate is in quota cooldown: keep the task queued on its original model and retry at the earliest
+    # known reset (bounded by the existing maximum backoff). Never fail or cancel because of quota.
+    const exponent = Math.min(nextAttempt - 1, 10);
+    const effectiveMaxDelayMs =
+      nextAttempt > 12 && this.retryMaxDelayMs >= 60_000 ? Math.max(this.retryMaxDelayMs, 600_000) : this.retryMaxDelayMs;
+    const backoffMs = Math.min(effectiveMaxDelayMs, this.retryBaseDelayMs * Math.pow(2, exponent));
+    const soonest = this.agyFailover.soonestExpiry(chain);
+    const untilResetMs = soonest !== null ? Math.max(0, soonest - Date.now()) : 0;
+    const delayMs = Math.max(this.retryBaseDelayMs, Math.min(effectiveMaxDelayMs, Math.max(backoffMs, untilResetMs)));
+    const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+    const updated = this.db.requeueTaskWithModel(current.id, {
+      model: originalModel,
+      effort: originalEffort,
+      originalModel,
+      originalEffort,
+      nextRetryAt,
+      lastError: message
+    });
+    if (updated) {
+      this.emitTaskEvent(current.id, 'status', {
+        status: 'queued',
+        reason: 'quota_exhausted',
+        retryCount: nextAttempt,
+        maxRetries: current.maxRetries,
+        nextRetryAt,
+        delaySec: Math.max(1, Math.round(delayMs / 1000.0)),
+        exhaustedModels: chain,
+        originalModel,
+        ...(failedModel !== originalModel ? { failoverFrom: failedModel, failoverTo: originalModel } : {}),
+        error: message
+      });
+    }
+    this.scheduleRetryWakeup();
   }
 
   private emitTaskEvent(taskId: string, type: TaskEventRecord['type'], payload: Record<string, unknown>): void {

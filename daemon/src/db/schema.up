@@ -448,7 +448,9 @@ func applyTaskAndSteeringMigrations(db: DatabaseSync): void {
     ['last_error', `TEXT`],
     ['injection_depth', `INTEGER NOT NULL DEFAULT 0`],
     ['injection_source_session_id', `TEXT`],
-    ['owner_id', `TEXT`]
+    ['owner_id', `TEXT`],
+    ['original_model', `TEXT`],
+    ['original_effort', `TEXT`]
   ];
   for (const [col, def] of taskAdditions) {
     if (!cols.has(col)) db.exec(`ALTER TABLE tasks ADD COLUMN ${col} ${def}`);

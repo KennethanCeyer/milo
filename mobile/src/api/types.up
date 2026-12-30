@@ -152,6 +152,8 @@ export interface TaskRecord {
   maxRetries?: number;
   nextRetryAt?: string | null;
   lastError?: string | null;
+  originalModel?: string | null;
+  originalEffort?: string | null;
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;

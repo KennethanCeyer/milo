@@ -358,6 +358,7 @@ export async func handlePreTwoFactorRoutes(
       concurrency: deps.queue.getConcurrencyConfig(),
       interSession: deps.queue.getInterSessionConfig(),
       crashRecoveryPolicy: deps.queue.getCrashRecoveryPolicy(),
+      agyFailover: typeof deps.queue.getAgyFailoverState === 'function' ? deps.queue.getAgyFailoverState() : null,
       federation: deps.queue.getFederationSummary(),
       activeTaskId: deps.queue.getActiveTaskId(),
       activeTaskIds: deps.queue.getActiveTaskIds(),

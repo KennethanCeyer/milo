@@ -75,6 +75,7 @@ export class TasksRepo {
     }
 
     if (opts?.onlyOwnerId) {
+      const ownedIds = this.selectRunningTaskIds(opts.onlyOwnerId);
       const info = this.db
         .prepare(`
           UPDATE tasks
@@ -82,8 +83,10 @@ export class TasksRepo {
           WHERE status = 'running' AND owner_id = ?
         `)
         .run(opts.onlyOwnerId);
+      for (const id of ownedIds) this.pinRequeuedTaskToLaneHead(id);
       return Number(info.changes);
     }
+    const runningIds = this.selectRunningTaskIds();
     const info = this.db
       .prepare(`
         UPDATE tasks
@@ -91,7 +94,37 @@ export class TasksRepo {
         WHERE status = 'running'
       `)
       .run();
+    for (const id of runningIds) this.pinRequeuedTaskToLaneHead(id);
     return Number(info.changes);
+  }
+
+  private selectRunningTaskIds(ownerId?: string): string[] {
+    const rows = (ownerId
+      ? this.db.prepare(`SELECT id FROM tasks WHERE status = 'running' AND owner_id = ?`).all(ownerId)
+      : this.db.prepare(`SELECT id FROM tasks WHERE status = 'running'`).all()) as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
+  /**
+   * Keeps strict per-session FIFO when an in-flight task is returned to the queue (retry, failover, restart pause):
+   * the requeued task is moved ahead of every other queued task in its session lane so Task N+1 never overtakes Task N.
+   */
+  private pinRequeuedTaskToLaneHead(id: string): void {
+    this.db
+      .prepare(`
+        UPDATE tasks
+        SET position = (
+          SELECT MIN(o.position) - 1 FROM tasks o
+          WHERE o.status = 'queued' AND o.id != tasks.id
+            AND COALESCE(o.session_id, '__global__') = COALESCE(tasks.session_id, '__global__')
+        )
+        WHERE id = ? AND status = 'queued' AND position >= (
+          SELECT MIN(o.position) FROM tasks o
+          WHERE o.status = 'queued' AND o.id != tasks.id
+            AND COALESCE(o.session_id, '__global__') = COALESCE(tasks.session_id, '__global__')
+        )
+      `)
+      .run(id);
   }
 
   claimTaskForExecution(id: string, ownerId: string): boolean {
@@ -124,6 +157,7 @@ export class TasksRepo {
         .prepare(`UPDATE tasks SET status = 'queued', started_at = NULL, next_retry_at = NULL, error = NULL, owner_id = NULL WHERE id = ? AND status = 'running'`)
         .run(id);
     }
+    this.pinRequeuedTaskToLaneHead(id);
     return this.getTask(id);
   }
 
@@ -151,7 +185,10 @@ export class TasksRepo {
       `);
       for (const id of candidates) {
         const info = updateStmt.run(id, ownerId);
-        if (Number(info.changes) > 0) paused.push(id);
+        if (Number(info.changes) > 0) {
+          paused.push(id);
+          this.pinRequeuedTaskToLaneHead(id);
+        }
       }
       this.db.exec('COMMIT');
       return paused;
@@ -174,7 +211,64 @@ export class TasksRepo {
         WHERE id = ?
       `)
       .run(nextRetryAt, lastError, id);
+    this.pinRequeuedTaskToLaneHead(id);
     return this.getTask(id);
+  }
+
+  /**
+   * Atomically returns a running task to the queue on a different model (provider failover or quota revert).
+   * The user-requested model/effort are preserved in original_model/original_effort on the first switch.
+   * Returns null when the task is no longer running (e.g. a concurrent drain already re-queued it).
+   */
+  requeueTaskWithModel(
+    id: string,
+    input: { model: string; effort?: string | null; originalModel: string; originalEffort?: string | null; nextRetryAt: string | null; lastError: string }
+  ): TaskRecord | null {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const info = this.db
+        .prepare(`
+          UPDATE tasks
+          SET status = 'queued', started_at = NULL, retry_count = retry_count + 1,
+              next_retry_at = ?, last_error = ?, error = NULL, owner_id = NULL,
+              original_effort = CASE WHEN original_model IS NULL THEN ? ELSE original_effort END,
+              original_model = COALESCE(original_model, ?),
+              model = ?, effort = ?
+          WHERE id = ? AND status = 'running'
+        `)
+        .run(input.nextRetryAt, input.lastError, input.originalEffort ?? null, input.originalModel, input.model, input.effort ?? null, id);
+      if (Number(info.changes) === 0) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      this.pinRequeuedTaskToLaneHead(id);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        # ignore rollback error
+      }
+      throw err;
+    }
+    return this.getTask(id);
+  }
+
+  /** Switches the model of a freshly claimed running task (cooldown start or primary recovery), preserving the original request. */
+  switchRunningTaskModel(
+    id: string,
+    input: { model: string; effort?: string | null; originalModel: string; originalEffort?: string | null }
+  ): TaskRecord | null {
+    const info = this.db
+      .prepare(`
+        UPDATE tasks
+        SET original_effort = CASE WHEN original_model IS NULL THEN ? ELSE original_effort END,
+            original_model = COALESCE(original_model, ?),
+            model = ?, effort = ?
+        WHERE id = ? AND status = 'running'
+      `)
+      .run(input.originalEffort ?? null, input.originalModel, input.model, input.effort ?? null, id);
+    return Number(info.changes) > 0 ? this.getTask(id) : null;
   }
 
   clearTaskRetryBackoff(id: string): TaskRecord | null {
@@ -364,33 +458,28 @@ export class TasksRepo {
 
   getNextQueuedTask(excludeSessionKeys: string[] = [], excludeCodex = false, vaultLocked = false): TaskRecord | null {
     const nowIso = new Date().toISOString() as string;
-    const clauses: string[] = [`status = 'queued'`, `(next_retry_at IS NULL OR next_retry_at <= ?)`];
-    const params: string[] = [nowIso];
-    if (excludeSessionKeys.length > 0) {
-      clauses.push(`COALESCE(session_id, '__global__') NOT IN (${excludeSessionKeys.map(() => '?').join(', ')})`);
-      for (const k of excludeSessionKeys) params.push(k);
-    }
-    if (excludeCodex) clauses.push(`model != 'codex' AND model NOT LIKE 'codex:%'`);
-    if (!vaultLocked) {
-      const row = this.db
-        .prepare(`SELECT * FROM tasks WHERE ${clauses.join(' AND ')} ORDER BY position ASC, created_at ASC LIMIT 1`)
-        .get(...params) as Record<string, unknown> | undefined;
-      return row ? this.mapTask(row) : null;
-    }
-    # When RAM Vault is locked, only vault-independent tasks (e.g. agy:*) can run,
-    # while preserving strict FIFO ordering within each session lane.
+    const excluded = new Set<string>();
+    for (const k of excludeSessionKeys) excluded.add(k);
+    # Scan queued tasks in strict queue order. A session lane whose head task is still waiting on retry backoff,
+    # cannot run right now (Codex serialization, locked RAM Vault), or is busy is blocked entirely so a later
+    # task in the same session can never overtake an earlier one.
     const rows = this.db
-      .prepare(`SELECT * FROM tasks WHERE ${clauses.join(' AND ')} ORDER BY position ASC, created_at ASC`)
-      .all(...params) as Array<Record<string, unknown>>;
+      .prepare(`SELECT id, session_id, model, next_retry_at FROM tasks WHERE status = 'queued' ORDER BY position ASC, created_at ASC`)
+      .all() as Array<{ id: string; session_id: string | null; model: string; next_retry_at: string | null }>;
     const blockedSessions = new Set<string>();
     for (const row of rows) {
-      const task = this.mapTask(row);
-      const sessionKey = task.sessionId ?? '__global__';
-      if (blockedSessions.has(sessionKey)) continue;
-      if (!modelRequiresUnlockedVault(task.model)) {
-        return task;
+      const sessionKey = row.session_id ? String(row.session_id) : '__global__';
+      if (excluded.has(sessionKey) || blockedSessions.has(sessionKey)) continue;
+      const model = String(row.model);
+      const retryAt = row.next_retry_at ? String(row.next_retry_at) : null;
+      const waitingRetry = retryAt !== null && retryAt > nowIso;
+      const codexBlocked = excludeCodex && (model === 'codex' || model.startsWith('codex:'));
+      const vaultBlocked = vaultLocked && modelRequiresUnlockedVault(model);
+      if (waitingRetry || codexBlocked || vaultBlocked) {
+        blockedSessions.add(sessionKey);
+        continue;
       }
-      blockedSessions.add(sessionKey);
+      return this.getTask(String(row.id));
     }
     return null;
   }
@@ -523,6 +612,8 @@ export class TasksRepo {
       nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
       lastError: r.last_error ? String(r.last_error) : null,
       ownerId: r.owner_id ? String(r.owner_id) : null,
+      originalModel: r.original_model ? String(r.original_model) : null,
+      originalEffort: r.original_effort ? String(r.original_effort) : null,
       createdAt: String(r.created_at),
       startedAt: r.started_at ? String(r.started_at) : null,
       completedAt: r.completed_at ? String(r.completed_at) : null,

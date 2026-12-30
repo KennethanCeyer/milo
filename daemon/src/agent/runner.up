@@ -84,6 +84,8 @@ export interface AgentRunTaskParams {
   priorTurns?: Array<{ prompt: string; answer: string }>;
   checkpoint?: TaskCheckpoint | null;
   fallbackResumeSummary?: string | null;
+  /** Milo resume notice for CLI agents (appended after the untouched original prompt). */
+  resumeNotice?: string | null;
   onCheckpoint?: (checkpoint: TaskCheckpoint) => void;
   signal: AbortSignal;
   callbacks: AgentRunCallbacks;

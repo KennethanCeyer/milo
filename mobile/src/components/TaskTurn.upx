@@ -1,7 +1,7 @@
 import { WorkspaceImage } from './Attachments';
 import { memo, useMemo, useState } from 'react';
 import type { TaskRecord, TaskEventRecord } from '../api/client';
-import { detectProvider, effortLabel, modelLabel, providerIcon, providerLabel } from '../utils/formatError';
+import { detectProvider, effortLabel, modelLabel, providerIcon, providerLabel, summarizeProviderFailover } from '../utils/formatError';
 import { formatDuration } from '../utils/fileLinks';
 import { summarizeEvents } from '../utils/taskStream';
 import { ErrorCard } from './ErrorCard';
@@ -72,6 +72,19 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
   const isRateLimitRetry = Boolean(
     task.lastError && /rate limit|quota|usage limit|resource_exhausted|429/i.test(task.lastError)
   );
+  const failoverNotice = useMemo(
+    () => summarizeProviderFailover(events ?? empty, { status: task.status, model: task.model }),
+    [events, task.status, task.model]
+  );
+  const lastStatusReason = useMemo(() => {
+    const list = events ?? empty;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const ev = list[i];
+      if (ev.type === 'status') return typeof ev.payload.reason === 'string' ? ev.payload.reason : '';
+    }
+    return '';
+  }, [events]);
+  const quotaExhaustedRetry = retryWaiting && lastStatusReason === 'quota_exhausted';
   const provider = detectProvider(task.model);
   const emptyCompleted = task.status === 'completed' && !content.trim() && events !== undefined;
   const isAlertCheckIn = checkIn !== null && (
@@ -143,6 +156,12 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
         {task.status === 'failed' && <span className="status-tag failed">Failed</span>}
       </div>
       <ThinkFoldView task={task} events={events ?? empty} steps={steps} onOpenFile={onOpenFile} onToast={onToast} />
+      {failoverNotice && (
+        <div className="empty-answer-notice provider-failover-notice" data-testid={`provider-failover-${task.id}`} role="status">
+          <i className="ri-swap-line" aria-hidden="true" />
+          <span>{failoverNotice.text}</span>
+        </div>
+      )}
       {content && (
         <div className={running ? 'streaming-answer' : undefined} aria-busy={running}>
           <RichMessage content={content} onOpenFile={onOpenFile} />
@@ -165,7 +184,7 @@ export const TaskTurn = memo(function TaskTurn({ task, events, onOpenFile, onReu
             <i className="ri-refresh-line spin" aria-hidden="true" />
             <div>
               <strong>
-                {`${isRateLimitRetry ? 'Rate limit reached' : 'Connection interrupted'} - Auto-retrying (${retryProgressLabel})${retryInSec > 0 ? ` in ${retryInSec}s` : ' shortly'}`}
+                {`${quotaExhaustedRetry ? 'All models at quota limit' : isRateLimitRetry ? 'Rate limit reached' : 'Connection interrupted'} - Auto-retrying (${retryProgressLabel})${retryInSec > 0 ? ` in ${retryInSec}s` : ' shortly'}`}
               </strong>
               {task.lastError && <div className="retry-backoff-detail">{task.lastError}</div>}
             </div>

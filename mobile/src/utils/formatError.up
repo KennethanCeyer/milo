@@ -116,6 +116,61 @@ export func modelLabel(id: string) {
     .join(' / ');
 }
 
+func capitalizeWord(word: string): string {
+  return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+}
+
+/** Human-friendly model name for notices, e.g. agy:gemini-4-neon -> Gemini Neon, agy:claude-opus-5-5 -> Claude Opus 5.5. */
+export func friendlyModelName(id: string): string {
+  const slug = id.trim().replace(/^(codex|agy|claude|opencode|gemini-cli|aider|gemini):/, '');
+  const claude = /^claude-([a-z]+)-([0-9]+)(?:-([0-9]+))?$/i.exec(slug);
+  if (claude) {
+    const minor = claude[3] ? `.${claude[3]}` : '';
+    return `Claude ${capitalizeWord(claude[1])} ${claude[2]}${minor}`;
+  }
+  const gemini = /^gemini-[0-9]+(?:\.[0-9]+)?-([a-z]+)$/i.exec(slug);
+  if (gemini) return `Gemini ${capitalizeWord(gemini[1])}`;
+  return modelLabel(id);
+}
+
+export interface ProviderFailoverNotice {
+  from: string;
+  to: string;
+  reason: string;
+  text: string;
+}
+
+/**
+ * Derives the short AGY quota failover notice for a task from its status events.
+ * Returns null when no failover happened, the task already returned to its original model,
+ * or a later quota_exhausted event superseded the failover (the retry card covers that state).
+ */
+export func summarizeProviderFailover(
+  events: Array<{ type: string; payload: Record<string, unknown> }>,
+  task: { status: string; model: string }
+): ProviderFailoverNotice | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev.type !== 'status') continue;
+    const reason = typeof ev.payload.reason === 'string' ? ev.payload.reason : '';
+    if (reason === 'quota_exhausted') return null;
+    if (reason !== 'provider_failover') continue;
+    const failoverReason = typeof ev.payload.failoverReason === 'string' ? ev.payload.failoverReason : 'quota_limit';
+    if (failoverReason === 'primary_recovered') return null;
+    const fromId = typeof ev.payload.failoverFrom === 'string' ? ev.payload.failoverFrom : '';
+    const toId = typeof ev.payload.failoverTo === 'string' ? ev.payload.failoverTo : '';
+    if (!fromId || !toId || toId !== task.model) return null;
+    const from = friendlyModelName(fromId);
+    const to = friendlyModelName(toId);
+    const done = task.status === 'completed';
+    const ended = task.status === 'failed' || task.status === 'cancelled';
+    const tail = done ? `Completed on ${to}.` : ended ? `Ran on ${to}.` : failoverReason === 'primary_cooldown' ? `Running on ${to}.` : `Continuing on ${to}.`;
+    const head = failoverReason === 'primary_cooldown' ? `${from} is at its quota limit.` : `${from} quota reached.`;
+    return { from: fromId, to: toId, reason: failoverReason, text: `${head} ${tail}` };
+  }
+  return null;
+}
+
 export func effortLabel(id: string) {
   return id === 'xhigh' ? 'XHigh' : id.charAt(0).toUpperCase() + id.slice(1);
 }

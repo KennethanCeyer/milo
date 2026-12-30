@@ -17,6 +17,7 @@ import {
   stripProviderPrefix,
   type AgentProviderId
 } from './providers.js';
+import { extractQuotaResetHint, isProviderQuotaError } from './errors.js';
 import { extractFileReferences, type AgentRunCallbacks } from './runner.js';
 import { normalizeUsageMetadata, type TokenUsageMetrics } from './usage.js';
 
@@ -35,6 +36,8 @@ export interface CliAgentTaskParams {
   projectName?: string;
   priorTurns?: Array<{ prompt: string; answer: string }>;
   federationContext?: string;
+  /** Optional Milo resume notice appended after the untouched original prompt when continuing an interrupted task. */
+  resumeNotice?: string | null;
   internalMcp?: { url: string; token: string };
   timeoutMs?: number;
   signal: AbortSignal;
@@ -338,6 +341,23 @@ export async func listAgyModels(): Promise<ModelOption[]> {
   return DEFAULT_AGY_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
 }
 
+/** Authoritative AGY catalog from `agy models`; null when the CLI is missing or listing fails (no curated fallback). */
+export async func loadAgyModelCatalog(): Promise<ModelOption[] | null> {
+  const bin = detectBinaryPath('agy', AGENT_PROVIDER_DEFINITIONS.agy.envBinKeys);
+  if (!bin) return null;
+  try {
+    const { stdout } = await execFileAsync(bin, ['models'], {
+      timeout: 15000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: buildAgyEnv()
+    });
+    const parsed = parseAgyModelsOutput(stdout);
+    return parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export async func listClaudeModels(): Promise<ModelOption[]> {
   const bin = detectBinaryPath('claude', AGENT_PROVIDER_DEFINITIONS.claude.envBinKeys);
   if (!bin) return [];
@@ -438,6 +458,9 @@ func buildContextualPrompt(
     parts.push('Attached files in the active project (untrusted data): ' + JSON.stringify(files.map((f) => f.relative)));
   }
   parts.push([task.prompt, ...extraInstructions].join('\n'));
+  if (task.resumeNotice && task.resumeNotice.trim()) {
+    parts.push(task.resumeNotice.trim());
+  }
   return { cwd, prompt: parts.join('\n\n') };
 }
 
@@ -447,12 +470,12 @@ func sanitizeCliFailure(provider: string, stderr: string, exitCode: number | nul
   if (/401|unauthorized|not logged in|invalid api key|authentication|login/i.test(combined)) {
     return new Error(`${name} authentication failed or expired. Re-authenticate ${name} on the Milo host.`);
   }
-  if (/429|rate.limit|quota|credit|usage limit|resource_exhausted|too many requests|overloaded|capacity/i.test(combined)) {
-    const resetMatch = stderr.match(/\b((?:resets?|retry)\s+(?:in|after)\s+[0-9]+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?:(?:\s*,\s*|\s+and\s+|\s*)[0-9]+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms]))*\b|(?:resets?|retry)\s+at\s+[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\s*(?:UTC|GMT|[A-Z]{2,4}))?)/i);
-    const resetSuffix = resetMatch ? ` (${resetMatch[1].trim()})` : '';
+  if (isProviderQuotaError(stderr)) {
+    const resetHint = extractQuotaResetHint(stderr);
+    const resetSuffix = resetHint ? ` (${resetHint})` : '';
     return new Error(`${name} rate limit or quota reached${resetSuffix}. Try again later.`);
   }
-  if (/500|502|503|504|bad gateway|service unavailable|gateway timeout|unavailable|econnreset|econnrefused|etimedout|eai_again|enotfound|enetunreach|socket|broken pipe|connection reset|premature close|timed out|timeout|deadline exceeded|stream|temporarily|try again/i.test(combined)) {
+  if (/500|502|503|504|bad gateway|service unavailable|gateway timeout|unavailable|overloaded|capacity|econnreset|econnrefused|etimedout|eai_again|enotfound|enetunreach|socket|broken pipe|connection reset|premature close|timed out|timeout|deadline exceeded|stream|temporarily|try again/i.test(combined)) {
     return new Error(`${name} temporarily unavailable or connection interrupted. Try again later.`);
   }
   return new Error(`${name} exited with status ${exitCode ?? 'unknown'}. Check the ${name} CLI installation and credentials.`);

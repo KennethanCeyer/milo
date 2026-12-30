@@ -212,6 +212,18 @@ export class DaemonDatabase {
   updateTaskModel(id: string, model: string, effort?: string): TaskRecord | null {
     return this.tasksRepo.updateTaskModel(id, model, effort);
   }
+  requeueTaskWithModel(
+    id: string,
+    input: { model: string; effort?: string | null; originalModel: string; originalEffort?: string | null; nextRetryAt: string | null; lastError: string }
+  ): TaskRecord | null {
+    return this.tasksRepo.requeueTaskWithModel(id, input);
+  }
+  switchRunningTaskModel(
+    id: string,
+    input: { model: string; effort?: string | null; originalModel: string; originalEffort?: string | null }
+  ): TaskRecord | null {
+    return this.tasksRepo.switchRunningTaskModel(id, input);
+  }
   getSoonestRetryAt(vaultLocked = false): string | null { return this.tasksRepo.getSoonestRetryAt(vaultLocked); }
   getTaskByClientRequestId(clientRequestId: string): TaskRecord | null { return this.tasksRepo.getTaskByClientRequestId(clientRequestId); }
   saveTaskCheckpoint(taskId: string, checkpoint: TaskCheckpoint): void { this.checkpointsRepo.saveTaskCheckpoint(taskId, checkpoint); }

@@ -192,6 +192,11 @@ When Milo runs tasks across both the local Cloud VM and federated workstations (
   - Tasks inside the **same session** always execute sequentially to protect conversation state, while **different sessions** execute in parallel.
   - The default maximum concurrency is **7 parallel sessions** (configurable from **1 to 16** in top-right **Settings -> Parallel Sessions** without restarting the daemon). Raising the limit immediately dispatches queued sessions.
   - Keep **Parallel Codex sessions** enabled in the same section to run Codex models across multiple projects simultaneously, or disable it if you want strict single-session OAuth token rotation.
+- **What happens when an AGY model (for example Gemini Neon) hits its quota?**
+  - The model you selected always runs first. On the first quota / usage-limit / 429 error, the same task is re-queued (never failed or skipped) on the next AGY candidate, by default `agy:claude-opus-5-5` then `agy:claude-sonnet-5-5`, and the task shows a short failover notice.
+  - The exhausted model is skipped until its reported reset time, or for `MILO_AGY_PRIMARY_COOLDOWN_MS` (default 10 minutes) when no reset is reported. After that, new tasks try it again.
+  - Set the candidate order with `MILO_AGY_FAILOVER_MODELS` (comma-separated, `none` disables failover). Network, 5xx, and stream-stall errors keep the normal same-model retry.
+  - When every candidate is at quota, the task stays queued with a `quota_exhausted` status and an automatic retry time.
 - **Can I keep using Milo with mTLS certificates only, without 2FA?**
   - Yes. 2FA is completely optional (`Off` by default) and can be enabled or disabled anytime from top-right Settings.
 - **How does the local MCP bridge authenticate when 2FA is enabled?**

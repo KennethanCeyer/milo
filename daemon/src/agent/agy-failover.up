@@ -1,0 +1,275 @@
+import type { ModelOption } from './models.js';
+import { parseQuotaResetDelayMs } from './errors.js';
+import { detectModelProvider, isSafeModelSlug, stripProviderPrefix } from './providers.js';
+
+/**
+ * AGY quota failover policy.
+ * - The user-selected model (default agy:gemini-4-neon) is always preferred.
+ * - Only when that model reports a quota / usage-limit error is it marked exhausted (in memory) until the
+ *   provider reset hint or MILO_AGY_PRIMARY_COOLDOWN_MS (default 10 minutes) elapses.
+ * - While exhausted, tasks start directly on the first non-exhausted candidate from MILO_AGY_FAILOVER_MODELS
+ *   (default agy:claude-opus-5-5,agy:claude-sonnet-5-5) and return to the primary model once its cooldown ends.
+ */
+
+export const DEFAULT_AGY_FAILOVER_MODELS: string[] = ['agy:claude-opus-5-5', 'agy:claude-sonnet-5-5'];
+export const DEFAULT_AGY_PRIMARY_COOLDOWN_MS: number = 600_000;
+export const MAX_AGY_COOLDOWN_MS: number = 7 * 86_400_000;
+const MIN_AGY_COOLDOWN_MS: number = 1000;
+const EFFORT_ORDER: string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const DEFAULT_CANDIDATE_EFFORTS: string[] = ['low', 'medium', 'high'];
+
+func systemNow(): number {
+  return Date.now();
+}
+
+export type AgyFailoverReason = 'quota_limit' | 'primary_cooldown' | 'primary_recovered';
+
+/** Normalizes an AGY model reference ("claude-opus-5-5" or "agy:claude-opus-5-5") to "agy:<slug>"; returns null for other providers or unsafe slugs. */
+export func normalizeAgyModelId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === 'agy') return 'agy';
+  const isAgy = detectModelProvider(trimmed) === 'agy';
+  if (!isAgy && trimmed.includes(':')) return null;
+  const slug = isAgy ? stripProviderPrefix(trimmed) : trimmed;
+  if (!slug || slug.includes(':') || !isSafeModelSlug(slug)) return null;
+  return `agy:${slug}`;
+}
+
+/** Parses the comma-separated MILO_AGY_FAILOVER_MODELS value (unset/blank = defaults, none/off = disabled). */
+export func parseAgyFailoverModels(raw?: string | null): string[] {
+  if (raw === undefined || raw === null || !raw.trim()) return [...DEFAULT_AGY_FAILOVER_MODELS];
+  const trimmed = raw.trim();
+  if (/^(none|off|disabled?|false|0)$/i.test(trimmed)) return [];
+  const out: string[] = [];
+  for (const part of trimmed.split(',')) {
+    const normalized = normalizeAgyModelId(part) ?? '';
+    if (!normalized || out.includes(normalized)) continue;
+    out.push(normalized);
+  }
+  return out;
+}
+
+/** Parses MILO_AGY_PRIMARY_COOLDOWN_MS (default 10 minutes, clamped to 1s..7d). */
+export func resolveAgyPrimaryCooldownMs(raw?: string | null): number {
+  if (raw === undefined || raw === null || !raw.trim()) return DEFAULT_AGY_PRIMARY_COOLDOWN_MS;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_AGY_PRIMARY_COOLDOWN_MS;
+  return Math.max(MIN_AGY_COOLDOWN_MS, Math.min(MAX_AGY_COOLDOWN_MS, Math.floor(parsed)));
+}
+
+/**
+ * Resolves ordered, de-duplicated failover candidates for a primary AGY model.
+ * Candidates equal to the primary model are dropped. When an authoritative catalog is known,
+ * candidates missing from it are excluded; an unknown catalog (null) keeps the configured order.
+ */
+export func resolveAgyFailoverCandidates(
+  primaryModel: string,
+  opts?: { configured?: string[]; catalog?: ModelOption[] | null }
+): string[] {
+  const primary = normalizeAgyModelId(primaryModel) ?? primaryModel.trim();
+  const configured = opts?.configured ?? parseAgyFailoverModels(process.env.MILO_AGY_FAILOVER_MODELS);
+  const catalogIds = opts?.catalog && opts.catalog.length > 0 ? new Set(opts.catalog.map((m) => m.id)) : null;
+  const out: string[] = [];
+  for (const raw of configured) {
+    const id = normalizeAgyModelId(raw) ?? '';
+    if (!id || id === primary || out.includes(id)) continue;
+    if (catalogIds && !catalogIds.has(id)) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+/** Picks the requested effort when supported, otherwise the nearest supported level (ties prefer the higher level). */
+export func selectNearestEffort(requested: string | undefined | null, supported?: string[] | null): string | undefined {
+  let levels: string[] = DEFAULT_CANDIDATE_EFFORTS;
+  if (supported !== undefined && supported !== null && supported.length > 0) {
+    levels = supported;
+  }
+  const ranked: string[] = levels.filter((e) => EFFORT_ORDER.includes(e));
+  if (ranked.length === 0) {
+    const first: string = levels[0];
+    return first;
+  }
+  const want: string = typeof requested === 'string' ? requested.trim().toLowerCase() : '';
+  if (want && ranked.includes(want)) return want;
+  const target = EFFORT_ORDER.includes(want) ? EFFORT_ORDER.indexOf(want) : EFFORT_ORDER.indexOf('high');
+  let best: string = ranked[0];
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const level of ranked) {
+    const idx = EFFORT_ORDER.indexOf(level);
+    const dist = Math.abs(idx - target);
+    if (dist < bestDist || (dist === bestDist && idx > EFFORT_ORDER.indexOf(best))) {
+      best = level;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+export interface AgyFailoverOptions {
+  /** Loads the authoritative AGY model catalog; resolve null when unknown (CLI missing or `agy models` failed). */
+  loadCatalog?: () => Promise<ModelOption[] | null>;
+  /** Explicit candidate order (defaults to MILO_AGY_FAILOVER_MODELS). */
+  configuredModels?: string[];
+  /** Cooldown applied when a quota error carries no reset hint (defaults to MILO_AGY_PRIMARY_COOLDOWN_MS). */
+  primaryCooldownMs?: number;
+  catalogTtlMs?: number;
+  catalogTimeoutMs?: number;
+  now?: () => number;
+}
+
+export class AgyFailoverController {
+  private exhausted = new Map<string, number>();
+  private loadCatalogFn?: () => Promise<ModelOption[] | null>;
+  private configuredModels?: string[];
+  private primaryCooldownMs: number;
+  private catalogTtlMs: number;
+  private catalogTimeoutMs: number;
+  private nowFn: () => number;
+  private catalog: ModelOption[] | null = null;
+  private catalogLoadedAt = 0;
+  private catalogKnown = false;
+  private catalogPending: Promise<ModelOption[] | null> | null = null;
+
+  constructor(opts?: AgyFailoverOptions) {
+    this.loadCatalogFn = opts?.loadCatalog;
+    this.configuredModels = opts?.configuredModels;
+    this.primaryCooldownMs = opts?.primaryCooldownMs ?? resolveAgyPrimaryCooldownMs(process.env.MILO_AGY_PRIMARY_COOLDOWN_MS);
+    this.catalogTtlMs = Math.max(0, opts?.catalogTtlMs ?? 600_000);
+    this.catalogTimeoutMs = Math.max(50, opts?.catalogTimeoutMs ?? 8000);
+    const nowOpt = opts?.now;
+    this.nowFn = nowOpt ? nowOpt : systemNow;
+  }
+
+  now(): number {
+    return this.nowFn();
+  }
+
+  isEligible(model: string | null | undefined): boolean {
+    return typeof model === 'string' && model.trim().length > 0 && detectModelProvider(model) === 'agy';
+  }
+
+  getConfiguredModels(): string[] {
+    return this.configuredModels ?? parseAgyFailoverModels(process.env.MILO_AGY_FAILOVER_MODELS);
+  }
+
+  /** Computes the absolute cooldown deadline for a quota error (provider reset hint first, then the default cooldown). */
+  computeCooldownUntil(errorText: string): number {
+    const now = this.now();
+    const hinted = parseQuotaResetDelayMs(errorText, now);
+    const delay = hinted ?? this.primaryCooldownMs;
+    return now + Math.max(MIN_AGY_COOLDOWN_MS, Math.min(MAX_AGY_COOLDOWN_MS, delay));
+  }
+
+  markExhausted(model: string, untilMs: number): void {
+    const key = normalizeAgyModelId(model) ?? model;
+    this.exhausted.set(key, untilMs);
+  }
+
+  clearExhausted(model: string): void {
+    this.exhausted.delete(normalizeAgyModelId(model) ?? model);
+  }
+
+  exhaustedUntil(model: string): number | null {
+    const key = normalizeAgyModelId(model) ?? model;
+    const until = this.exhausted.get(key);
+    if (until === undefined) return null;
+    if (until <= this.now()) {
+      this.exhausted.delete(key);
+      return null;
+    }
+    return until;
+  }
+
+  isExhausted(model: string): boolean {
+    return this.exhaustedUntil(model) !== null;
+  }
+
+  /** Snapshot of models currently in quota cooldown (ISO deadlines) for diagnostics. */
+  listExhausted(): Array<{ model: string; until: string }> {
+    const out: Array<{ model: string; until: string }> = [];
+    for (const model of Array.from(this.exhausted.keys())) {
+      const until = this.exhaustedUntil(model);
+      if (until !== null) out.push({ model, until: new Date(until).toISOString() });
+    }
+    return out;
+  }
+
+  getCachedCatalog(): ModelOption[] | null {
+    return this.catalogKnown ? this.catalog : null;
+  }
+
+  async getCatalog(): Promise<ModelOption[] | null> {
+    if (!this.loadCatalogFn) return null;
+    const age = this.now() - this.catalogLoadedAt;
+    if (this.catalogLoadedAt > 0 && age < (this.catalogKnown ? this.catalogTtlMs : Math.min(this.catalogTtlMs, 60_000))) {
+      return this.getCachedCatalog();
+    }
+    if (!this.catalogPending) {
+      const loader = this.loadCatalogFn;
+      this.catalogPending = (async () => {
+        try {
+          const models = await loader();
+          this.catalogKnown = Array.isArray(models) && models.length > 0;
+          this.catalog = this.catalogKnown ? models : null;
+        } catch {
+          this.catalogKnown = false;
+          this.catalog = null;
+        }
+        this.catalogLoadedAt = this.now();
+        return this.getCachedCatalog();
+      })().finally(() => {
+        this.catalogPending = null;
+      });
+    }
+    const pending = this.catalogPending;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), this.catalogTimeoutMs);
+      timer.unref?.();
+    });
+    const res = await Promise.race([pending, timeout]);
+    if (timer) clearTimeout(timer);
+    return res === 'timeout' ? this.getCachedCatalog() : res;
+  }
+
+  private chainFor(primaryModel: string, catalog: ModelOption[] | null): string[] {
+    const primary = primaryModel.trim();
+    const candidates = resolveAgyFailoverCandidates(primary, { configured: this.getConfiguredModels(), catalog });
+    return [primary, ...candidates.filter((c) => c !== primary)];
+  }
+
+  /** Ordered model chain [primary, ...candidates] using a freshly resolved catalog. */
+  async resolveChain(primaryModel: string): Promise<string[]> {
+    const catalog = await this.getCatalog();
+    return this.chainFor(primaryModel, catalog);
+  }
+
+  /** Ordered model chain using only the cached catalog (synchronous hot path for task claims). */
+  resolveChainCached(primaryModel: string): string[] {
+    return this.chainFor(primaryModel, this.getCachedCatalog());
+  }
+
+  /** Model a task should start on: first non-exhausted model in the chain, or the primary when everything is exhausted. */
+  selectStartModel(primaryModel: string): string {
+    const chain = this.resolveChainCached(primaryModel);
+    return chain.find((m) => !this.isExhausted(m)) ?? primaryModel.trim();
+  }
+
+  /** Effort to run on `model`: the original effort for the primary model, otherwise the nearest supported level. */
+  effortFor(model: string, originalModel: string, originalEffort?: string | null): string | undefined {
+    if (model === originalModel) return originalEffort ?? undefined;
+    const entry = this.getCachedCatalog()?.find((m) => m.id === model);
+    return selectNearestEffort(originalEffort ?? 'high', entry?.efforts);
+  }
+
+  soonestExpiry(models: string[]): number | null {
+    let soonest: number | null = null;
+    for (const m of models) {
+      const until = this.exhaustedUntil(m);
+      if (until !== null && (soonest === null || until < soonest)) soonest = until;
+    }
+    return soonest;
+  }
+}

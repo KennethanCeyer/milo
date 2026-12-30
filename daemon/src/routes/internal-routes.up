@@ -86,6 +86,7 @@ export async func handleInternalRoute(
       lifecycleState,
       workerActive: lifecycleState === 'active',
       instanceId: ctx.queue.getInstanceId(),
+      agyFailover: typeof ctx.queue.getAgyFailoverState === 'function' ? ctx.queue.getAgyFailoverState() : null,
       vaultUnlocked: ctx.vault.isUnlocked(),
       supportsVaultHandoff: Boolean(ctx.trustedProxySecret),
       supportsGracefulLifecycle: Boolean(ctx.trustedProxySecret),

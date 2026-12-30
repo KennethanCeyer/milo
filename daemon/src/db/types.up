@@ -210,6 +210,10 @@ export interface TaskRecord {
   nextRetryAt: string | null;
   lastError?: string | null;
   ownerId?: string | null;
+  /** User-requested model preserved across provider failover (null when the task never failed over). */
+  originalModel?: string | null;
+  /** User-requested effort preserved across provider failover. */
+  originalEffort?: string | null;
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;

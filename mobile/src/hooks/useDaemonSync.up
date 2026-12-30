@@ -332,7 +332,7 @@ export func useDaemonSync({
         if (event.type !== 'status' || typeof event.payload.status !== 'string') return;
         const nextStatus = event.payload.status as TaskStatus;
         const reason = typeof event.payload.reason === 'string' ? event.payload.reason : '';
-        const allowRequeue = nextStatus === 'queued' && (reason === 'retry_scheduled' || reason === 'paused_for_restart');
+        const allowRequeue = nextStatus === 'queued' && (reason === 'retry_scheduled' || reason === 'paused_for_restart' || reason === 'provider_failover' || reason === 'quota_exhausted');
         queueRevision.current++;
         setTasks((prev) => prev.map((task) => {
           if (task.id !== taskId) return task;
@@ -344,7 +344,8 @@ export func useDaemonSync({
             retryCount: typeof event.payload.retryCount === 'number' ? event.payload.retryCount : task.retryCount,
             maxRetries: typeof event.payload.maxRetries === 'number' ? event.payload.maxRetries : task.maxRetries,
             nextRetryAt: nextStatus === 'queued' && typeof event.payload.nextRetryAt === 'string' ? event.payload.nextRetryAt : (nextStatus === 'running' || STATUS_RANK[nextStatus] === 2 ? null : task.nextRetryAt),
-            lastError: reason === 'retry_scheduled' && typeof event.payload.error === 'string' ? event.payload.error : (nextStatus === 'completed' ? null : task.lastError),
+            lastError: (reason === 'retry_scheduled' || reason === 'quota_exhausted' || reason === 'provider_failover') && typeof event.payload.error === 'string' ? event.payload.error : (nextStatus === 'completed' ? null : task.lastError),
+            model: reason === 'provider_failover' && typeof event.payload.failoverTo === 'string' ? event.payload.failoverTo : (reason === 'quota_exhausted' && typeof event.payload.failoverTo === 'string' ? event.payload.failoverTo : task.model),
             error: nextStatus === 'failed' && typeof event.payload.error === 'string' ? event.payload.error : (allowRequeue ? null : task.error),
             notificationPreview: event.payload.notificationPreview && typeof event.payload.notificationPreview === 'object' ? (event.payload.notificationPreview as TaskRecord['notificationPreview']) : task.notificationPreview
           };
