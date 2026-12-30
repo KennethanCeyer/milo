@@ -5,6 +5,7 @@ import { App } from '../src/App';
 import { QueuePanel } from '../src/components/QueuePanel';
 import { SessionComposerDock } from '../src/components/SessionComposerDock';
 import { SessionsHomeView } from '../src/components/SessionsHomeView';
+import { SettingsSheet } from '../src/components/SettingsSheet';
 import { modelRequiresVault } from '../src/utils/formatError';
 
 function mkTask(
@@ -174,7 +175,7 @@ describe('RAM Vault locked visibility across QueuePanel, SessionComposerDock, Se
     fireEvent.click(screen.getByTestId('session-vault-unlock-btn'));
     expect(onUnlock).toHaveBeenCalledTimes(1);
 
-    // Only AGY queued tasks -> no blocked banner in composer dock
+    // Only AGY queued tasks and AGY model selected -> no blocked banner in composer dock
     rerender(
       <SessionComposerDock
         activeSession={activeSession}
@@ -221,6 +222,109 @@ describe('RAM Vault locked visibility across QueuePanel, SessionComposerDock, Se
     );
     expect(screen.queryByTestId('session-vault-locked-banner')).toBeNull();
 
+    // Selecting a vault-backed model with 0 queued tasks still warns before sending
+    rerender(
+      <SessionComposerDock
+        activeSession={activeSession}
+        activeTask={null}
+        queued={[]}
+        pendingTotal={0}
+        showJump={false}
+        connected={true}
+        sessionOutbox={[]}
+        steerMode={false}
+        stopping={false}
+        sending={false}
+        modelUnavailable={false}
+        modelsLoading={false}
+        sendError={null}
+        files={[]}
+        composerText=""
+        effortTrayOpen={false}
+        effort="high"
+        efforts={['low', 'high']}
+        model="codex:gpt-6.3-astra"
+        models={[
+          { id: 'codex:gpt-6.3-astra', label: 'GPT-6.3 Astra', provider: 'codex', efforts: ['low', 'high'], defaultEffort: 'high' },
+          { id: 'agy:gemini-4-neon', label: 'Gemini Neon', provider: 'agy', efforts: ['low', 'high'], defaultEffort: 'high' }
+        ]}
+        codexConfigured={true}
+        vaultUnlocked={false}
+        onUnlockVault={onUnlock}
+        pickerRef={{ current: null }}
+        inputRef={{ current: null }}
+        onJumpToLatest={vi.fn()}
+        onFlushOutbox={vi.fn()}
+        onDiscardOutboxFirst={vi.fn()}
+        onOpenQueueSheet={vi.fn()}
+        onToggleSteerMode={vi.fn()}
+        onStopTask={vi.fn()}
+        onUpdateFiles={vi.fn()}
+        onComposerChange={vi.fn()}
+        onComposerFocus={vi.fn()}
+        onChangeModel={vi.fn()}
+        onChangeEffort={vi.fn()}
+        onToggleEffortTray={vi.fn()}
+        onCloseEffortTray={vi.fn()}
+        onSubmit={vi.fn()}
+        onBranch={vi.fn()}
+      />
+    );
+    const modelBanner = screen.getByTestId('session-vault-locked-banner');
+    expect(modelBanner).toHaveTextContent('RAM Vault locked');
+    expect(modelBanner).toHaveTextContent('requires RAM Vault unlock');
+    expect(modelBanner).toHaveTextContent('agy:*');
+    fireEvent.click(screen.getByTestId('session-vault-unlock-btn'));
+    expect(onUnlock).toHaveBeenCalledTimes(2);
+
+    // Both queued vault-blocked tasks and a vault-backed model selected
+    rerender(
+      <SessionComposerDock
+        activeSession={activeSession}
+        activeTask={null}
+        queued={blockedTasks}
+        pendingTotal={2}
+        showJump={false}
+        connected={true}
+        sessionOutbox={[]}
+        steerMode={false}
+        stopping={false}
+        sending={false}
+        modelUnavailable={false}
+        modelsLoading={false}
+        sendError={null}
+        files={[]}
+        composerText=""
+        effortTrayOpen={false}
+        effort="high"
+        efforts={['low', 'high']}
+        model="codex:gpt-6.3-astra"
+        models={[{ id: 'codex:gpt-6.3-astra', label: 'GPT-6.3 Astra', provider: 'codex', efforts: ['low', 'high'], defaultEffort: 'high' }]}
+        codexConfigured={true}
+        vaultUnlocked={false}
+        onUnlockVault={onUnlock}
+        pickerRef={{ current: null }}
+        inputRef={{ current: null }}
+        onJumpToLatest={vi.fn()}
+        onFlushOutbox={vi.fn()}
+        onDiscardOutboxFirst={vi.fn()}
+        onOpenQueueSheet={vi.fn()}
+        onToggleSteerMode={vi.fn()}
+        onStopTask={vi.fn()}
+        onUpdateFiles={vi.fn()}
+        onComposerChange={vi.fn()}
+        onComposerFocus={vi.fn()}
+        onChangeModel={vi.fn()}
+        onChangeEffort={vi.fn()}
+        onToggleEffortTray={vi.fn()}
+        onCloseEffortTray={vi.fn()}
+        onSubmit={vi.fn()}
+        onBranch={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId('session-vault-locked-banner')).toHaveTextContent('2 queued tasks waiting for unlock');
+    expect(screen.getByTestId('session-vault-locked-banner')).toHaveTextContent('also requires unlock or switch to agy:*');
+
     // SessionsHomeView shows banner when vault is locked and blocked tasks exist
     const projects: ProjectRecord[] = [{ id: 'prj_1', name: 'Demo', directory: 'repos/demo', createdAt: '2026-12-26T10:00:00Z', updatedAt: '2026-12-26T10:00:00Z' }];
     render(
@@ -238,7 +342,7 @@ describe('RAM Vault locked visibility across QueuePanel, SessionComposerDock, Se
     );
     expect(screen.getByTestId('home-vault-locked-banner')).toHaveTextContent('2 queued tasks waiting for unlock');
     fireEvent.click(screen.getByTestId('home-vault-unlock-btn'));
-    expect(onUnlock).toHaveBeenCalledTimes(2);
+    expect(onUnlock).toHaveBeenCalledTimes(3);
   });
 
   it('opens VaultUnlockModal when hasPassphrase is true and SettingsSheet when hasPassphrase is false from App', async () => {
@@ -306,5 +410,154 @@ describe('RAM Vault locked visibility across QueuePanel, SessionComposerDock, Se
     const unlockBtnNoPass = await screen.findByTestId('home-vault-unlock-btn');
     fireEvent.click(unlockBtnNoPass);
     await waitFor(() => expect(screen.getByTestId('settings-sheet')).toBeInTheDocument());
+  });
+
+  it('syncs SettingsSheet draftKey when unlockKey prop updates and shows browser storage status + Client Certificate CN guidance', () => {
+    const api = {
+      pushInfo: vi.fn().mockResolvedValue({ supported: false, enabled: false }),
+      setPush: vi.fn(),
+      listPasskeys: vi.fn().mockResolvedValue({ credentials: [] }),
+      listDeviceTokens: vi.fn().mockResolvedValue({ tokens: [] }),
+      listToolPolicies: vi.fn().mockResolvedValue({ policies: [] })
+    } as unknown as DaemonApiClient;
+    const selection = {
+      model: 'codex:gpt-6.3-astra',
+      models: [{ id: 'codex:gpt-6.3-astra', label: 'GPT-6.3 Astra', provider: 'codex', efforts: ['high'], defaultEffort: 'high' }],
+      efforts: ['high'],
+      effort: 'high',
+      loading: false,
+      stale: [],
+      select: vi.fn(),
+      changeEffort: vi.fn(),
+      refresh: vi.fn().mockResolvedValue(undefined)
+    } as unknown as Parameters<typeof SettingsSheet>[0]['selection'];
+    const baseStatus = {
+      status: 'ok' as const,
+      startedAt: '2026-12-26T10:00:00Z',
+      client: { cn: 'macbook-pro', fingerprint: 'b'.repeat(64), principalType: 'mtls' as const },
+      vault: {
+        unlocked: false,
+        unlockedBy: null,
+        unlockedAt: null,
+        authorizedClients: 1,
+        hasPassphrase: false,
+        codexConfigured: true,
+        geminiConfigured: true
+      },
+      activeTaskId: null,
+      queueCount: 0
+    };
+
+    const { rerender } = render(
+      <SettingsSheet
+        open={true}
+        onClose={vi.fn()}
+        status={baseStatus}
+        unlockKey=""
+        api={api}
+        liveSearch={false}
+        onLiveSearch={vi.fn()}
+        selection={selection}
+        themePref="system"
+        onSaveUnlockKey={vi.fn().mockResolvedValue(undefined)}
+        onLockVault={vi.fn().mockResolvedValue(undefined)}
+        onChangeModel={vi.fn()}
+        onChangeTheme={vi.fn()}
+      />
+    );
+
+    const input = screen.getByLabelText('Certificate Unlock Key') as HTMLInputElement;
+    expect(input.value).toBe('');
+    expect(screen.getByTestId('unlock-key-storage-badge')).toHaveTextContent('Not saved in browser');
+    expect(screen.getByTestId('unlock-key-hint')).toHaveTextContent('Client Certificate CN "macbook-pro"');
+
+    // Prop update synchronizes draftKey and updates storage badge
+    rerender(
+      <SettingsSheet
+        open={true}
+        onClose={vi.fn()}
+        status={baseStatus}
+        unlockKey="synced-browser-unlock-key"
+        api={api}
+        liveSearch={false}
+        onLiveSearch={vi.fn()}
+        selection={selection}
+        themePref="system"
+        onSaveUnlockKey={vi.fn().mockResolvedValue(undefined)}
+        onLockVault={vi.fn().mockResolvedValue(undefined)}
+        onChangeModel={vi.fn()}
+        onChangeTheme={vi.fn()}
+      />
+    );
+
+    expect((screen.getByLabelText('Certificate Unlock Key') as HTMLInputElement).value).toBe('synced-browser-unlock-key');
+    expect(screen.getByTestId('unlock-key-storage-badge')).toHaveTextContent('Saved in browser');
+  });
+
+  it('shows pre-send composer vault-locked banner inside App session view when queue is empty and opens unlock sheet', async () => {
+    const api = new DaemonApiClient({ baseUrl: 'http://127.0.0.1:9999', unlockKey: '' });
+    vi.spyOn(api, 'getStatus').mockResolvedValue({
+      status: 'ok',
+      startedAt: '2026-12-26T10:00:00Z',
+      client: { cn: 'iphone', fingerprint: 'c'.repeat(64), principalType: 'mtls' },
+      vault: {
+        unlocked: false,
+        unlockedBy: null,
+        unlockedAt: null,
+        authorizedClients: 1,
+        hasPassphrase: false,
+        codexConfigured: true,
+        geminiConfigured: true
+      },
+      activeTaskId: null,
+      queueCount: 0
+    });
+    vi.spyOn(api, 'getAuthSession').mockResolvedValue({
+      authenticated: true,
+      passkeyEnabled: false,
+      enrolled: true,
+      vault: { unlocked: false, hasPassphrase: false }
+    });
+    vi.spyOn(api, 'listSessions').mockResolvedValue({
+      projects: [{ id: 'prj_1', name: 'Demo', directory: 'repos/demo', createdAt: '2026-12-26T10:00:00Z', updatedAt: '2026-12-26T10:00:00Z' }],
+      sessions: [{
+        id: 'ses_empty',
+        projectId: 'prj_1',
+        projectName: 'Demo',
+        projectDirectory: 'repos/demo',
+        title: 'Fresh Session',
+        taskCount: 0,
+        runningCount: 0,
+        queuedCount: 0,
+        createdAt: '2026-12-26T10:00:00Z',
+        updatedAt: '2026-12-26T10:00:00Z'
+      }]
+    });
+    vi.spyOn(api, 'listQueue').mockResolvedValue({ tasks: [], activeTaskId: null });
+    vi.spyOn(api, 'getModels').mockResolvedValue({
+      models: [
+        { id: 'codex:gpt-6.3-astra', label: 'GPT-6.3 Astra', provider: 'codex', efforts: ['high'], defaultEffort: 'high', isDefault: true },
+        { id: 'agy:gemini-4-neon', label: 'Gemini Neon', provider: 'agy', efforts: ['high'], defaultEffort: 'high' }
+      ],
+      stale: []
+    });
+    vi.spyOn(api, 'listHostActions').mockResolvedValue({ actions: [], pendingCount: 0 });
+    vi.spyOn(api, 'listJobWatches').mockResolvedValue({ watches: [], activeCount: 0 });
+    vi.spyOn(api, 'listToolApprovals').mockResolvedValue({ approvals: [] });
+    vi.spyOn(api, 'subscribeEvents').mockReturnValue(() => {});
+
+    window.history.replaceState(null, '', '/sessions/ses_empty');
+    render(<App apiClient={api} />);
+
+    const banner = await screen.findByTestId('session-vault-locked-banner');
+    expect(banner).toHaveTextContent('RAM Vault locked');
+    expect(banner).toHaveTextContent('requires RAM Vault unlock');
+
+    fireEvent.click(screen.getByTestId('session-vault-unlock-btn'));
+    await waitFor(() => expect(screen.getByTestId('settings-sheet')).toBeInTheDocument());
+    expect(screen.getByTestId('unlock-key-storage-badge')).toHaveTextContent('Not saved in browser');
+    expect(screen.getByTestId('unlock-key-hint')).toHaveTextContent('Client Certificate CN "iphone"');
+
+    window.history.replaceState(null, '', '/');
   });
 });

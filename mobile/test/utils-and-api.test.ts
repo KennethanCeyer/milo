@@ -9,7 +9,7 @@ import {
 } from '../src/api/client';
 import { formatBytes, formatDuration, looksLikeWorkspaceFile, parseInlineTokens, parseRichMessage } from '../src/utils/fileLinks';
 import { inferLanguageFromPath } from '../src/components/CodeEditorView';
-import { formatErrorMessage } from '../src/utils/formatError';
+import { formatErrorMessage, isClientCertificateError, isVaultLockedError, MILO_ERROR_MESSAGES } from '../src/utils/formatError';
 
 describe('formatErrorMessage', () => {
   it('unwraps nested JSON API errors into concise human-readable summaries', () => {
@@ -25,12 +25,52 @@ describe('formatErrorMessage', () => {
     expect(res1.summary).toContain('Invalid model request format');
     expect(res1.detail).toContain('thought_signature');
 
-    expect(formatErrorMessage('Vault is locked (403)').summary).toContain('Certificate or key unlock required');
+    expect(formatErrorMessage('Vault is locked (403)').summary).toBe(MILO_ERROR_MESSAGES.vaultLocked);
     expect(formatErrorMessage('Rate limit 429 exceeded').summary).toContain('Rate limit exceeded');
     expect(formatErrorMessage('Cancelled by user').summary).toContain('Task was cancelled');
     expect(formatErrorMessage('Failed to fetch').summary).toContain('Network connection interrupted');
     expect(formatErrorMessage('Short custom error').summary).toBe('Short custom error');
     expect(formatErrorMessage(JSON.stringify({ message: 'x'.repeat(120) })).summary).toContain('An error occurred');
+  });
+
+  it('distinguishes server RAM Vault lock errors from mTLS client certificate errors', () => {
+    const vaultCases = [
+      'Vault locked: unlock key or passphrase required to decrypt API key',
+      'Vault locked: X-Client-Unlock-Key required',
+      'X-Client-Unlock-Key header or passphrase required',
+      'Vault is locked: an authorized client certificate with unlock key is required',
+      'Certificate-bound key decryption failed',
+      JSON.stringify({ error: 'Vault locked: unlock key or passphrase required to decrypt API key' })
+    ];
+    for (const msg of vaultCases) {
+      const formatted = formatErrorMessage(msg);
+      expect(isVaultLockedError(msg)).toBe(true);
+      expect(isClientCertificateError(msg)).toBe(false);
+      expect(formatted.summary).toBe(MILO_ERROR_MESSAGES.vaultLocked);
+      expect(formatted.summary).toContain('RAM Vault is locked');
+      expect(formatted.summary).toContain('Settings');
+      expect(formatted.summary).toContain('Certificate Unlock Key');
+      expect(formatted.summary).toContain('Passphrase');
+      expect(formatted.summary).toContain('agy:*');
+      expect(formatted.detail).toBeTruthy();
+    }
+
+    const certCases = [
+      'Authorized client certificate required',
+      'Client certificate is not authorized',
+      JSON.stringify({ error: 'Authorized client certificate required' })
+    ];
+    for (const msg of certCases) {
+      const formatted = formatErrorMessage(msg);
+      expect(isVaultLockedError(msg)).toBe(false);
+      expect(isClientCertificateError(msg)).toBe(true);
+      expect(formatted.summary).toBe(MILO_ERROR_MESSAGES.certRequired);
+      expect(formatted.summary).not.toContain('RAM Vault');
+    }
+
+    // Generic 401/403 authentication errors do not falsely blame vault lock
+    const genericAuth = formatErrorMessage(JSON.stringify({ error: { code: 401, message: 'Authentication required' } }));
+    expect(genericAuth.summary).toBe(MILO_ERROR_MESSAGES.authRequired);
   });
 });
 

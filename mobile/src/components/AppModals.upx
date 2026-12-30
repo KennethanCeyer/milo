@@ -38,6 +38,7 @@ interface AppModalsProps {
   hostActions: HostActionRecord[];
   jobWatches: JobWatchSnapshot[];
   liveSearch: boolean;
+  unlockKey?: string;
   selection: ReturnType<typeof useModels>;
   themePref: ThemePreference;
   toast: string | null;
@@ -101,6 +102,7 @@ export func AppModals({
   hostActions,
   jobWatches,
   liveSearch,
+  unlockKey,
   selection,
   themePref,
   toast,
@@ -186,7 +188,7 @@ export func AppModals({
         open={settingsOpen}
         onClose={onCloseSettings}
         status={status}
-        unlockKey={api.getUnlockKey()}
+        unlockKey={unlockKey ?? api.getUnlockKey()}
         api={api}
         liveSearch={liveSearch}
         onLiveSearch={onLiveSearch}

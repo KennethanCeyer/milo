@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BottomSheet, SegmentedControl, StatusBadge } from 'wrapup';
 import { hapticSupport, pulse, setHaptics, setSwitch, useHaptics } from '../utils/haptics';
 import { isMiloNative, nativeOpenProfileImporter } from '../utils/nativeBridge';
@@ -72,8 +72,14 @@ export func SettingsSheet({
   const [savingConcurrency, setSavingConcurrency] = useState(false);
   const [savingInterSession, setSavingInterSession] = useState(false);
 
+  useEffect(() => {
+    setDraftKey(unlockKey);
+  }, [unlockKey, open]);
+
   if (!open) return null;
   const feedback = hapticSupport();
+  const hasStoredUnlockKey = Boolean(unlockKey.trim());
+  const clientCn = status?.client.cn?.trim() ?? '';
   const { model, models, efforts, effort, loading, stale, providers: catalogProviders, changeEffort, refresh } = selection;
   const providers = status?.providers ?? catalogProviders;
 
@@ -401,10 +407,18 @@ export func SettingsSheet({
         </div>
       </div>
 
-      <div className="field-group">
-        <label className="field-label" htmlFor="unlock-key-input">
-          Certificate Unlock Key
-        </label>
+      <div className="field-group" data-testid="unlock-key-section">
+        <div className="model-settings-head">
+          <label className="field-label" htmlFor="unlock-key-input">
+            Certificate Unlock Key
+          </label>
+          <span data-testid="unlock-key-storage-badge">
+            <StatusBadge
+              tone={hasStoredUnlockKey ? 'completed' : 'neutral'}
+              label={hasStoredUnlockKey ? 'Saved in browser' : 'Not saved in browser'}
+            />
+          </span>
+        </div>
         <input
           id="unlock-key-input"
           type="password"
@@ -413,6 +427,11 @@ export func SettingsSheet({
           onChange={(e) => setDraftKey(e.target.value)}
           placeholder="Paste device unlock key"
         />
+        <span className="agent-note" data-testid="unlock-key-hint">
+          {clientCn
+            ? `Stored only in this browser origin (localStorage). Enter the unlock key paired with Client Certificate CN "${clientCn}".`
+            : 'Stored only in this browser origin (localStorage). Enter the unlock key paired with your connected Client Certificate CN.'}
+        </span>
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 'var(--space-2)' }}>
           <button
             type="button"

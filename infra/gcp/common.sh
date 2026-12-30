@@ -132,6 +132,17 @@ milo_probe_slot_health() {
   printf "%s" "$body" | grep -q '"status":"ok"'
 }
 
+milo_parse_vault_unlocked() {
+  local health_json="${1:-}"
+  if printf "%s" "$health_json" | grep -qE '"vaultUnlocked"[[:space:]]*:[[:space:]]*true'; then
+    printf "true"
+  elif printf "%s" "$health_json" | grep -qE '"vaultUnlocked"[[:space:]]*:[[:space:]]*false'; then
+    printf "false"
+  else
+    printf "unknown"
+  fi
+}
+
 milo_wait_slot_healthy() {
   local port="$1"
   local attempts="${2:-30}"

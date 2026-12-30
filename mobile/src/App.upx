@@ -12,7 +12,7 @@ import { SessionsHomeView } from './components/SessionsHomeView';
 import { type ThemePreference } from './components/SettingsSheet';
 import { TwoFactorGate } from './components/TwoFactorGate';
 import { PasskeyAuthGate } from './components/PasskeyAuthGate';
-import { detectProvider, isCodex, formatErrorMessage } from './utils/formatError';
+import { detectProvider, isCodex, formatErrorMessage, isVaultLockedError } from './utils/formatError';
 import { nativeSetTheme } from './utils/nativeBridge';
 import { buildDocumentTitle, normalizeWorkspacePath, routeScrollKey, type AppTab } from './utils/router';
 import { dismissBootSplash } from './utils/bootSplash';
@@ -63,6 +63,7 @@ export func App({ apiClient }: AppProps) {
   const [newSessionProjectId, setNewSessionProjectId] = useState<string | null>(null);
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [showJump, setShowJump] = useState(false);
+  const [unlockKey, setUnlockKey] = useState(() => api.getUnlockKey());
 
   const closeAllOverlays = useCallback(() => {
     setSettingsOpen(false);
@@ -183,6 +184,16 @@ export func App({ apiClient }: AppProps) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  useEffect(() => {
+    setUnlockKey(api.getUnlockKey());
+  }, [api]);
+
+  useEffect(() => {
+    if (status?.vault.unlocked && sendError && isVaultLockedError(sendError.message)) {
+      setSendError(null);
+    }
+  }, [status?.vault.unlocked, sendError, setSendError]);
 
   useEffect(() => {
     if (steerTarget && !steerMode) {
@@ -502,7 +513,7 @@ export func App({ apiClient }: AppProps) {
       <AppModals
         api={api} status={status} authSession={authSession} projects={projects} sessionTasks={sessionTasks}
         federation={federation} hostActions={hostActions} jobWatches={jobWatches} liveSearch={liveSearch}
-        selection={selection} themePref={themePref} toast={toast} newSessionOpen={newSessionOpen}
+        unlockKey={unlockKey} selection={selection} themePref={themePref} toast={toast} newSessionOpen={newSessionOpen}
         newSessionProjectId={newSessionProjectId} queueSheetOpen={queueSheetOpen} vaultModalOpen={vaultModalOpen}
         settingsOpen={settingsOpen} usageOpen={usageOpen} hostActionsOpen={hostActionsOpen}
         jobWatchesOpen={jobWatchesOpen} searchOpen={searchOpen} diffOpen={diffOpen}
@@ -551,14 +562,16 @@ export func App({ apiClient }: AppProps) {
           showToast(res.action === 'cancelled' ? 'Task cancelled' : 'Task removed');
         }}
         onCloseVaultModal={() => setVaultModalOpen(false)}
-        onVaultUnlocked={(nextVault) => { setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev)); void selection.refresh(true); showToast('RAM Vault unlocked'); }}
+        onVaultUnlocked={(nextVault) => { setStatus((prev) => (prev ? { ...prev, vault: nextVault } : prev)); setSendError(null); void selection.refresh(true); showToast('RAM Vault unlocked'); }}
         onCloseSettings={() => setSettingsOpen(false)}
         onLiveSearch={(enabled) => { setLiveSearch(enabled); localStorage.setItem('milo_live_search', enabled ? 'on' : 'off'); }}
         onSaveUnlockKey={async (key) => {
           api.setUnlockKey(key);
+          setUnlockKey(api.getUnlockKey());
           try {
             const res = await api.unlockVault();
             setStatus((prev) => (prev ? { ...prev, vault: res.vault } : prev));
+            setSendError(null);
             void selection.refresh(true); showToast('Vault unlocked'); setSettingsOpen(false);
           } catch (err) { showToast(err instanceof Error ? err.message : 'Unlock failed'); }
         }}

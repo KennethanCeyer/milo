@@ -76,18 +76,56 @@ if ! milo_probe_slot_health "$ACTIVE_PORT" 4; then
   ACTIVE_PORT="$(milo_detect_active_port "$UPSTREAM_INC")"
   STANDBY_PORT="$(milo_other_port "$ACTIVE_PORT")"
   if ! milo_probe_slot_health "$ACTIVE_PORT" 4; then
+    HANDOFF_JSON=""
+    if [ -n "$PROXY_SECRET" ]; then
+      if HANDOFF_JSON="$(milo_export_vault_handoff "$ACTIVE_PORT" "$PROXY_SECRET")"; then
+        log "Captured AEAD-sealed RAM Vault handoff envelope from slot ${ACTIVE_PORT} before restart."
+      else
+        HANDOFF_JSON=""
+        log "WARNING: Could not export RAM Vault handoff from slot ${ACTIVE_PORT} before restart (slot unreachable or vault already locked)."
+      fi
+    fi
+
     log "WARNING: Active slot ${ACTIVE_PORT} failed health check twice; restarting agy-daemon@${ACTIVE_PORT}"
     "$MILO_SYSTEMCTL_CMD" restart "agy-daemon@${ACTIVE_PORT}.service" || true
     if milo_wait_slot_healthy "$ACTIVE_PORT" "$RECOVER_ATTEMPTS" "$POLL_SLEEP_SEC"; then
-      log "Active slot ${ACTIVE_PORT} recovered after restart."
       if [ -n "$PROXY_SECRET" ]; then
+        if [ -n "$HANDOFF_JSON" ]; then
+          if milo_import_vault_handoff "$ACTIVE_PORT" "$PROXY_SECRET" "$HANDOFF_JSON" "true"; then
+            log "Restored RAM Vault unlock state into recovered slot ${ACTIVE_PORT} via handoff."
+          else
+            log "WARNING: Failed to import RAM Vault handoff into recovered slot ${ACTIVE_PORT}."
+          fi
+        fi
         milo_activate_slot "$ACTIVE_PORT" "$PROXY_SECRET" 3000 "true" || true
+      fi
+      HANDOFF_JSON=""
+      RECOVERED_HEALTH="$(milo_fetch_slot_health "$ACTIVE_PORT" 3)"
+      RECOVERED_VAULT_STATE="$(milo_parse_vault_unlocked "$RECOVERED_HEALTH")"
+      if [ "$RECOVERED_VAULT_STATE" = "true" ]; then
+        log "Active slot ${ACTIVE_PORT} recovered after restart (vaultUnlocked=true)."
+      else
+        log "WARNING: Active slot ${ACTIVE_PORT} recovered after restart with RAM Vault locked (vaultUnlocked=${RECOVERED_VAULT_STATE}); manual unlock required for vault-backed models."
       fi
     else
       log "ERROR: Active slot ${ACTIVE_PORT} did not recover; failing over to standby slot ${STANDBY_PORT}"
+      if [ -z "$HANDOFF_JSON" ] && [ -n "$PROXY_SECRET" ]; then
+        if HANDOFF_JSON="$(milo_export_vault_handoff "$ACTIVE_PORT" "$PROXY_SECRET")"; then
+          log "Captured AEAD-sealed RAM Vault handoff envelope from slot ${ACTIVE_PORT} before failover."
+        else
+          HANDOFF_JSON=""
+        fi
+      fi
       "$MILO_SYSTEMCTL_CMD" enable --now "agy-daemon@${STANDBY_PORT}.service" || true
       "$MILO_SYSTEMCTL_CMD" restart "agy-daemon@${STANDBY_PORT}.service" || true
       if milo_wait_slot_healthy "$STANDBY_PORT" "$FAILOVER_ATTEMPTS" "$POLL_SLEEP_SEC"; then
+        FAILOVER_IMPORTED=0
+        if [ -n "$HANDOFF_JSON" ] && [ -n "$PROXY_SECRET" ]; then
+          if milo_import_vault_handoff "$STANDBY_PORT" "$PROXY_SECRET" "$HANDOFF_JSON" "false"; then
+            FAILOVER_IMPORTED=1
+            log "Pre-loaded RAM Vault unlock state into failover slot ${STANDBY_PORT} via handoff."
+          fi
+        fi
         milo_switch_nginx_upstream "$STANDBY_PORT" "$UPSTREAM_INC"
         if [ -n "$PROXY_SECRET" ]; then
           milo_drain_slot "$ACTIVE_PORT" "$PROXY_SECRET" 10000 || true
@@ -95,9 +133,25 @@ if ! milo_probe_slot_health "$ACTIVE_PORT" 4; then
         "$MILO_SYSTEMCTL_CMD" stop "agy-daemon@${ACTIVE_PORT}.service" || true
         "$MILO_SYSTEMCTL_CMD" disable "agy-daemon@${ACTIVE_PORT}.service" || true
         if [ -n "$PROXY_SECRET" ]; then
+          if [ -n "$HANDOFF_JSON" ] && [ "$FAILOVER_IMPORTED" != "1" ]; then
+            if milo_import_vault_handoff "$STANDBY_PORT" "$PROXY_SECRET" "$HANDOFF_JSON" "true"; then
+              log "Restored RAM Vault unlock state into failover slot ${STANDBY_PORT} via handoff."
+            else
+              log "WARNING: Failed to import RAM Vault handoff into failover slot ${STANDBY_PORT}."
+            fi
+          fi
           milo_activate_slot "$STANDBY_PORT" "$PROXY_SECRET" 5000 "true" || true
         fi
-        log "Failover complete: live slot is now ${STANDBY_PORT}."
+        HANDOFF_JSON=""
+        FAILOVER_HEALTH="$(milo_fetch_slot_health "$STANDBY_PORT" 3)"
+        FAILOVER_VAULT_STATE="$(milo_parse_vault_unlocked "$FAILOVER_HEALTH")"
+        if [ "$FAILOVER_VAULT_STATE" = "true" ]; then
+          log "Failover complete: live slot is now ${STANDBY_PORT} (vaultUnlocked=true)."
+        else
+          log "WARNING: Failover complete: live slot is now ${STANDBY_PORT} with RAM Vault locked (vaultUnlocked=${FAILOVER_VAULT_STATE}); manual unlock required for vault-backed models."
+        fi
+      else
+        HANDOFF_JSON=""
       fi
     fi
   fi

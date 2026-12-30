@@ -97,6 +97,8 @@ export func SessionComposerDock({
 }: SessionComposerDockProps) {
   const queuedCount = queued.length;
   const vaultBlockedCount = queued.filter((t) => modelRequiresVault(t.model)).length;
+  const selectedModelNeedsVault = !steerMode && modelRequiresVault(model);
+  const showVaultLockedBanner = !vaultUnlocked && (vaultBlockedCount > 0 || selectedModelNeedsVault);
   const bannerTask = activeTask ?? queued[0] ?? null;
 
   return (
@@ -142,14 +144,18 @@ export func SessionComposerDock({
           </div>
         </div>
       )}
-      {!vaultUnlocked && vaultBlockedCount > 0 && (
+      {showVaultLockedBanner && (
         <div className="vault-locked-banner compact" data-testid="session-vault-locked-banner" role="status">
           <div className="vault-locked-banner-body">
             <i className="ri-lock-2-line vault-locked-banner-icon" aria-hidden="true" />
             <div className="vault-locked-banner-copy">
               <span className="vault-locked-banner-title">RAM Vault locked</span>
               <span className="vault-locked-banner-sub">
-                {vaultBlockedCount} queued {vaultBlockedCount === 1 ? 'task' : 'tasks'} waiting for unlock
+                {vaultBlockedCount > 0
+                  ? selectedModelNeedsVault
+                    ? `${vaultBlockedCount} queued ${vaultBlockedCount === 1 ? 'task' : 'tasks'} waiting for unlock. ${modelLabel(model)} also requires unlock or switch to agy:*`
+                    : `${vaultBlockedCount} queued ${vaultBlockedCount === 1 ? 'task' : 'tasks'} waiting for unlock`
+                  : `${modelLabel(model)} requires RAM Vault unlock, or switch to an agy:* model`}
               </span>
             </div>
           </div>

@@ -684,4 +684,264 @@ if grep -qF "systemctl:restart:agy-daemon@9001.service" "$BG_EVENTS"; then
 fi
 echo "  PASS self-heal re-verifies active upstream before restarting"
 
+echo "=== 14. self-heal.sh vault handoff preservation on restart/failover and locked-state logging ==="
+SH_DIR="${TMP_ROOT}/self-heal-vault-test"
+mkdir -p "${SH_DIR}/state"
+SH_UPSTREAM="${SH_DIR}/agy-upstream.inc"
+SH_EVENTS="${SH_DIR}/events.log"
+SH_OUT="${SH_DIR}/out.log"
+
+MOCK_SH_SYS="${SH_DIR}/mock-systemctl.sh"
+cat > "$MOCK_SH_SYS" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="\${1:-}"
+unit="\${2:-}"
+case "\$cmd" in
+  enable)
+    unit="\${3:-\${2:-}}"
+    echo "systemctl:enable:\${unit}" >> "${SH_EVENTS}"
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    if [ -n "\$port" ]; then touch "${SH_DIR}/state/active-\${port}"; fi
+    ;;
+  restart)
+    echo "systemctl:restart:\${unit}" >> "${SH_EVENTS}"
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    if [ -n "\$port" ]; then
+      touch "${SH_DIR}/state/active-\${port}"
+      # Simulate fresh process restart losing RAM vault until handoff import succeeds
+      rm -f "${SH_DIR}/state/vault-unlocked-\${port}"
+      # Optional: clear transient health failure on restart unless persistent failure is flagged
+      if [ ! -f "${SH_DIR}/state/persist-fail-health-\${port}" ]; then
+        rm -f "${SH_DIR}/state/fail-health-\${port}"
+      fi
+    fi
+    ;;
+  stop)
+    echo "systemctl:stop:\${unit}" >> "${SH_EVENTS}"
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    if [ -n "\$port" ]; then
+      rm -f "${SH_DIR}/state/active-\${port}" "${SH_DIR}/state/vault-unlocked-\${port}"
+    fi
+    ;;
+  disable)
+    echo "systemctl:disable:\${unit}" >> "${SH_EVENTS}"
+    ;;
+  reload)
+    echo "systemctl:reload:\${unit}" >> "${SH_EVENTS}"
+    ;;
+  is-active)
+    unit="\${3:-\${2:-}}"
+    if [ "\$unit" = "nginx.service" ]; then exit 0; fi
+    port="\$(printf '%s' "\$unit" | grep -oE '900[12]' || true)"
+    [ -n "\$port" ] && [ -f "${SH_DIR}/state/active-\${port}" ]
+    ;;
+esac
+EOF
+chmod +x "$MOCK_SH_SYS"
+
+MOCK_SH_NGINX="${SH_DIR}/mock-nginx.sh"
+cat > "$MOCK_SH_NGINX" <<EOF
+#!/usr/bin/env bash
+echo "nginx:\$*" >> "${SH_EVENTS}"
+exit 0
+EOF
+chmod +x "$MOCK_SH_NGINX"
+
+MOCK_SH_CURL="${SH_DIR}/mock-curl.sh"
+cat > "$MOCK_SH_CURL" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+url=""
+body=""
+next_is_data=0
+for arg in "\$@"; do
+  if [ "\$next_is_data" -eq 1 ]; then
+    if [ "\$arg" = "@-" ]; then
+      body="\$(cat)"
+    else
+      body="\$arg"
+    fi
+    next_is_data=0
+  elif [ "\$arg" = "--data-binary" ]; then
+    next_is_data=1
+  elif [[ "\$arg" == http://* || "\$arg" == https://* ]]; then
+    url="\$arg"
+  fi
+done
+port="\$(printf '%s' "\$url" | sed -E 's|^https?://[^:]+:([0-9]+).*|\1|')"
+path="\$(printf '%s' "\$url" | sed -E 's|^https?://[^/]+||')"
+if [ ! -f "${SH_DIR}/state/active-\${port}" ]; then
+  exit 7
+fi
+if [ -f "${SH_DIR}/state/fail-health-\${port}" ] && [ "\$path" = "/internal/health" ]; then
+  exit 22
+fi
+case "\$path" in
+  /internal/health)
+    echo "http:health:\${port}" >> "${SH_EVENTS}"
+    vault_bool="false"
+    if [ -f "${SH_DIR}/state/vault-unlocked-\${port}" ]; then
+      vault_bool="true"
+    fi
+    printf '{"status":"ok","supportsVaultHandoff":true,"supportsGracefulLifecycle":true,"vaultUnlocked":%s,"activeTasks":0}' "\$vault_bool"
+    ;;
+  /internal/handoff/export)
+    echo "http:export:\${port}" >> "${SH_EVENTS}"
+    if [ -f "${SH_DIR}/state/vault-unlocked-\${port}" ]; then
+      printf '{"unlocked":true,"envelope":{"version":1,"ciphertext":"sealed-from-%s"}}' "\$port"
+    else
+      printf '{"unlocked":false,"envelope":null}'
+    fi
+    ;;
+  /internal/handoff/import)
+    touch "${SH_DIR}/state/vault-unlocked-\${port}"
+    if printf '%s' "\$body" | grep -q '"activate":false'; then
+      echo "http:import-standby:\${port}" >> "${SH_EVENTS}"
+      printf '{"imported":true,"activated":false,"lifecycleState":"standby"}'
+    else
+      echo "http:import-active:\${port}" >> "${SH_EVENTS}"
+      printf '{"imported":true,"activated":true,"lifecycleState":"active"}'
+    fi
+    ;;
+  /internal/lifecycle/drain)
+    echo "http:drain:\${port}" >> "${SH_EVENTS}"
+    printf '{"drained":true,"pausedTaskIds":[],"lifecycleState":"drained"}'
+    ;;
+  /internal/lifecycle/activate)
+    echo "http:activate:\${port}" >> "${SH_EVENTS}"
+    printf '{"activated":true,"state":"active"}'
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+EOF
+chmod +x "$MOCK_SH_CURL"
+
+sh_line_of() {
+  grep -nF "$1" "$SH_EVENTS" | head -n1 | cut -d: -f1
+}
+
+# Case 14A: Transient health failure on 9001, handoff export succeeds before restart -> vault preserved after restart
+rm -rf "${SH_DIR:?}/state" && mkdir -p "${SH_DIR}/state"
+: > "$SH_EVENTS"
+printf "server 127.0.0.1:9001;\n" > "$SH_UPSTREAM"
+touch "${SH_DIR}/state/active-9001" "${SH_DIR}/state/vault-unlocked-9001" "${SH_DIR}/state/fail-health-9001"
+
+MILO_OPT_DIR="$SH_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$SH_UPSTREAM" \
+MILO_DEPLOY_LOCK="${SH_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_SH_SYS" \
+MILO_NGINX_CMD="$MOCK_SH_NGINX" \
+MILO_CURL_CMD="$MOCK_SH_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0 \
+MILO_WATCHDOG_RECOVER_ATTEMPTS=3 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh" > "$SH_OUT"
+
+test -f "${SH_DIR}/state/vault-unlocked-9001"
+assert_contains "$SH_OUT" "Captured AEAD-sealed RAM Vault handoff envelope from slot 9001 before restart."
+assert_contains "$SH_OUT" "Restored RAM Vault unlock state into recovered slot 9001 via handoff."
+assert_contains "$SH_OUT" "Active slot 9001 recovered after restart (vaultUnlocked=true)."
+SH_L_EXPORT="$(sh_line_of 'http:export:9001')"
+SH_L_RESTART="$(sh_line_of 'systemctl:restart:agy-daemon@9001.service')"
+SH_L_IMPORT="$(sh_line_of 'http:import-active:9001')"
+test "$SH_L_EXPORT" -lt "$SH_L_RESTART"
+test "$SH_L_RESTART" -lt "$SH_L_IMPORT"
+echo "  PASS self-heal exports vault handoff before active-slot restart and restores vaultUnlocked=true"
+
+# Case 14B: Crashed/unresponsive 9001 cannot export handoff -> recovers healthy but logs vaultUnlocked=false
+rm -rf "${SH_DIR:?}/state" && mkdir -p "${SH_DIR}/state"
+: > "$SH_EVENTS"
+printf "server 127.0.0.1:9001;\n" > "$SH_UPSTREAM"
+
+MILO_OPT_DIR="$SH_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$SH_UPSTREAM" \
+MILO_DEPLOY_LOCK="${SH_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_SH_SYS" \
+MILO_NGINX_CMD="$MOCK_SH_NGINX" \
+MILO_CURL_CMD="$MOCK_SH_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0 \
+MILO_WATCHDOG_RECOVER_ATTEMPTS=3 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh" > "$SH_OUT"
+
+test -f "${SH_DIR}/state/active-9001"
+test ! -f "${SH_DIR}/state/vault-unlocked-9001"
+assert_contains "$SH_OUT" "Could not export RAM Vault handoff from slot 9001 before restart"
+assert_contains "$SH_OUT" "Active slot 9001 recovered after restart with RAM Vault locked (vaultUnlocked=false)"
+echo "  PASS self-heal logs vaultUnlocked=false when restarted slot recovers without handoff"
+
+# Case 14C: Persistent health failure on 9001 -> exports handoff, fails over to standby 9002, imports vault, logs vaultUnlocked=true
+rm -rf "${SH_DIR:?}/state" && mkdir -p "${SH_DIR}/state"
+: > "$SH_EVENTS"
+printf "server 127.0.0.1:9001;\n" > "$SH_UPSTREAM"
+touch "${SH_DIR}/state/active-9001" "${SH_DIR}/state/vault-unlocked-9001" "${SH_DIR}/state/fail-health-9001" "${SH_DIR}/state/persist-fail-health-9001"
+
+MILO_OPT_DIR="$SH_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$SH_UPSTREAM" \
+MILO_DEPLOY_LOCK="${SH_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_SH_SYS" \
+MILO_NGINX_CMD="$MOCK_SH_NGINX" \
+MILO_CURL_CMD="$MOCK_SH_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0 \
+MILO_WATCHDOG_RECOVER_ATTEMPTS=2 \
+MILO_WATCHDOG_FAILOVER_ATTEMPTS=3 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh" > "$SH_OUT"
+
+assert_contains "$SH_UPSTREAM" "server 127.0.0.1:9002;"
+test -f "${SH_DIR}/state/active-9002"
+test -f "${SH_DIR}/state/vault-unlocked-9002"
+test ! -f "${SH_DIR}/state/active-9001"
+assert_contains "$SH_EVENTS" "http:export:9001"
+assert_contains "$SH_EVENTS" "http:import-standby:9002"
+assert_contains "$SH_OUT" "Failover complete: live slot is now 9002 (vaultUnlocked=true)."
+echo "  PASS self-heal failover transfers RAM Vault handoff to standby slot 9002 (vaultUnlocked=true)"
+
+# Case 14D: Failover to standby 9002 when 9001 is dead/unexportable -> logs vaultUnlocked=false
+rm -rf "${SH_DIR:?}/state" && mkdir -p "${SH_DIR}/state"
+: > "$SH_EVENTS"
+printf "server 127.0.0.1:9001;\n" > "$SH_UPSTREAM"
+touch "${SH_DIR}/state/fail-health-9001" "${SH_DIR}/state/persist-fail-health-9001"
+
+MILO_OPT_DIR="$SH_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$SH_UPSTREAM" \
+MILO_DEPLOY_LOCK="${SH_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_SH_SYS" \
+MILO_NGINX_CMD="$MOCK_SH_NGINX" \
+MILO_CURL_CMD="$MOCK_SH_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0 \
+MILO_WATCHDOG_RECOVER_ATTEMPTS=2 \
+MILO_WATCHDOG_FAILOVER_ATTEMPTS=3 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh" > "$SH_OUT"
+
+assert_contains "$SH_UPSTREAM" "server 127.0.0.1:9002;"
+test -f "${SH_DIR}/state/active-9002"
+test ! -f "${SH_DIR}/state/vault-unlocked-9002"
+assert_contains "$SH_OUT" "Failover complete: live slot is now 9002 with RAM Vault locked (vaultUnlocked=false)"
+echo "  PASS self-heal failover logs vaultUnlocked=false when handoff was unavailable"
+
 echo "All infra/gcp deploy, zero-502 Blue-Green, and anti-split-brain tests passed!"

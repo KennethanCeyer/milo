@@ -132,7 +132,9 @@ export interface FormattedError {
 
 export const MILO_ERROR_MESSAGES = {
   invalidRequest: 'Invalid model request format.',
-  authRequired: 'Certificate or key unlock required.',
+  vaultLocked: 'Server RAM Vault is locked. Unlock it in Settings with your Certificate Unlock Key (or Passphrase), or use an agy:* model.',
+  certRequired: 'Authorized client certificate required.',
+  authRequired: 'Authentication required. Check your client certificate or sign in again.',
   rateLimited: 'Rate limit exceeded. Try again shortly.',
   cancelled: 'Task was cancelled.',
   network: 'Network connection interrupted. Try again.',
@@ -140,11 +142,81 @@ export const MILO_ERROR_MESSAGES = {
   generic: 'An error occurred while processing the task.'
 };
 
+func unwrapErrorMessage(raw: string): string {
+  let extracted = raw.trim();
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (!extracted.startsWith('{')) break;
+    try {
+      const parsed = JSON.parse(extracted) as Record<string, unknown>;
+      const nestedError = parsed.error;
+      if (typeof nestedError === 'string' && nestedError.trim()) {
+        extracted = nestedError.trim();
+        continue;
+      }
+      if (nestedError && typeof nestedError === 'object' && typeof (nestedError as Record<string, unknown>).message === 'string') {
+        extracted = ((nestedError as Record<string, unknown>).message as string).trim();
+        continue;
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        extracted = parsed.message.trim();
+        continue;
+      }
+      break;
+    } catch {
+      break;
+    }
+  }
+  return extracted.replace(/\s+/g, ' ').trim();
+}
+
+export func isVaultLockedError(raw: string): boolean {
+  const lower = unwrapErrorMessage(raw).toLowerCase();
+  return (
+    lower.includes('vault locked') ||
+    lower.includes('vault is locked') ||
+    lower.includes('x-client-unlock-key') ||
+    lower.includes('unlock key or passphrase required') ||
+    lower.includes('unlock key required') ||
+    lower.includes('missing client unlock key') ||
+    lower.includes('invalid client unlock key') ||
+    lower.includes('invalid unlock key') ||
+    lower.includes('invalid vault passphrase') ||
+    lower.includes('certificate-bound key decryption failed') ||
+    lower.includes('unlock the vault')
+  );
+}
+
+export func isClientCertificateError(raw: string): boolean {
+  const lower = unwrapErrorMessage(raw).toLowerCase();
+  if (isVaultLockedError(lower)) return false;
+  return (
+    lower.includes('authorized client certificate') ||
+    lower.includes('client certificate is not authorized') ||
+    lower.includes('client certificate required') ||
+    lower.includes('certificate is not authorized') ||
+    lower.includes('client certificate') ||
+    lower.includes('mtls')
+  );
+}
+
 /**
- * Delegates nested JSON / HTTP error unwrapping to wrapup's generalized
- * formatErrorMessage with Milo's error messages.
+ * Unwraps nested JSON / HTTP errors, separating server RAM Vault lock errors
+ * from mTLS client certificate failures before delegating to wrapup.
  */
 export func formatErrorMessage(raw: string): FormattedError {
+  const normalized = unwrapErrorMessage(raw);
+  if (isVaultLockedError(normalized)) {
+    return {
+      summary: MILO_ERROR_MESSAGES.vaultLocked,
+      detail: normalized && normalized !== MILO_ERROR_MESSAGES.vaultLocked ? normalized : null
+    };
+  }
+  if (isClientCertificateError(normalized)) {
+    return {
+      summary: MILO_ERROR_MESSAGES.certRequired,
+      detail: normalized && normalized !== MILO_ERROR_MESSAGES.certRequired ? normalized : null
+    };
+  }
   const res = formatWrapupError(raw, { messages: MILO_ERROR_MESSAGES });
   return { summary: res.summary, detail: res.detail };
 }
