@@ -5,7 +5,7 @@ import json
 import os
 import time
 import Context from uplift.app.context
-import probeMiloUpstreamHealth, forwardToMiloDaemon from proxy
+import fetchMiloUpstreamHealth, forwardToMiloDaemon from proxy
 
 ## Health check response schema for `/internal/health`.
 @apiSchema(description = "Milo daemon and uplift web server health snapshot")
@@ -109,7 +109,8 @@ class MiloInternalRoutes {
         }
         uHost = c.config("upstreamHost", "127.0.0.1")
         uPort = c.config("upstreamPort", "9101").toInt()
-        upstreamOk = probeMiloUpstreamHealth(uHost, uPort)
+        upstreamHealthRaw = fetchMiloUpstreamHealth(uHost, uPort)
+        upstreamOk = upstreamHealthRaw != ""
         healthy = staticOk && upstreamOk
         stCode = 200
         stLabel = "ok"
@@ -130,6 +131,17 @@ class MiloInternalRoutes {
         _ = ho.setBool("upstreamOk", upstreamOk)
         _ = ho.setBool("supportsVaultHandoff", supportsHandoff)
         _ = ho.setBool("supportsGracefulLifecycle", supportsHandoff)
+        if upstreamHealthRaw.startsWith("{") {
+            upJson = json.parse(upstreamHealthRaw)
+            if upJson.isValid() && upJson.kind() == "object" {
+                if upJson.has("vaultUnlocked") {
+                    _ = ho.setBool("vaultUnlocked", upJson.get("vaultUnlocked").asBool())
+                }
+                if upJson.has("activeTasks") {
+                    _ = ho.setInt("activeTasks", upJson.get("activeTasks").asInt())
+                }
+            }
+        }
         _ = ho.setInt("rssMb", rssMb)
         c.status(stCode).json(ho.stringify())
     }

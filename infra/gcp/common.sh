@@ -143,6 +143,34 @@ milo_parse_vault_unlocked() {
   fi
 }
 
+milo_fetch_lifecycle_status() {
+  local port="$1"
+  local proxy_secret="$2"
+  local timeout_sec="${3:-3}"
+  if [ -z "$proxy_secret" ]; then
+    return 0
+  fi
+  local url
+  url="$(milo_slot_url "$port" "/internal/lifecycle/status")"
+  "$MILO_CURL_CMD" -sf --max-time "$timeout_sec" \
+    -H "x-proxy-secret: ${proxy_secret}" \
+    "$url" 2>/dev/null || true
+}
+
+milo_resolve_vault_unlocked() {
+  local port="$1"
+  local proxy_secret="${2:-}"
+  local health_json="${3:-}"
+  local state
+  state="$(milo_parse_vault_unlocked "$health_json")"
+  if [ "$state" = "unknown" ] && [ -n "$proxy_secret" ]; then
+    local lc_json
+    lc_json="$(milo_fetch_lifecycle_status "$port" "$proxy_secret" 3)"
+    state="$(milo_parse_vault_unlocked "$lc_json")"
+  fi
+  printf "%s" "$state"
+}
+
 milo_wait_slot_healthy() {
   local port="$1"
   local attempts="${2:-30}"

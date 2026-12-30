@@ -40,16 +40,16 @@ export func parseInlineTokens(line: string, depth = 0): InlineToken[] {
   const tokenRe =
     /!?\[([^\]]+)\]\((workspace:\/\/|file:\/\/\/?|https?:\/\/)?([^)\s]+)\)|`([^`]+)`|(<[bB][rR]\s*\/?>)|\*\*\*([^*\n]+?)\*\*\*|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^*\n]+?)\*/g;
   let lastIdx = 0;
-  let match: RegExpExecArray | null;
+  let matched: RegExpExecArray | null;
 
-  while ((match = tokenRe.exec(line)) !== null) {
-    if (match.index > lastIdx) {
-      tokens.push({ kind: 'text', value: line.slice(lastIdx, match.index) });
+  while ((matched = tokenRe.exec(line)) !== null) {
+    if (matched.index > lastIdx) {
+      tokens.push({ kind: 'text', value: line.slice(lastIdx, matched.index) });
     }
-    if (match[1] !== undefined && match[3] !== undefined) {
-      const label = match[1];
-      const scheme = match[2];
-      const rawTarget = match[3];
+    if (matched[1] !== undefined && matched[3] !== undefined) {
+      const label = matched[1];
+      const scheme = matched[2];
+      const rawTarget = matched[3];
       if (scheme === 'http://' || scheme === 'https://') {
         tokens.push({ kind: 'external_link', label, href: `${scheme}${rawTarget}` });
       } else {
@@ -58,11 +58,11 @@ export func parseInlineTokens(line: string, depth = 0): InlineToken[] {
         if (scheme || looksLikeWorkspaceFile(target)) {
           tokens.push({ kind: 'file_link', label, path: target });
         } else {
-          tokens.push({ kind: 'text', value: match[0] });
+          tokens.push({ kind: 'text', value: matched[0] });
         }
       }
-    } else if (match[4] !== undefined) {
-      const code = match[4];
+    } else if (matched[4] !== undefined) {
+      const code = matched[4];
       if (looksLikeWorkspaceFile(code)) {
         const clean = code.replace(/^\/+/, '');
         const label = clean.split('/').pop() ?? clean;
@@ -70,35 +70,35 @@ export func parseInlineTokens(line: string, depth = 0): InlineToken[] {
       } else {
         tokens.push({ kind: 'code', value: code });
       }
-    } else if (match[5] !== undefined) {
+    } else if (matched[5] !== undefined) {
       tokens.push({ kind: 'line_break' });
-    } else if (match[6] !== undefined) {
-      const inner = match[6];
+    } else if (matched[6] !== undefined) {
+      const inner = matched[6];
       const nested: InlineToken[] = depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }];
       tokens.push({
         kind: 'strong',
         children: [{ kind: 'em', children: nested }]
       });
-    } else if (match[7] !== undefined || match[8] !== undefined) {
-      const inner = match[7] ?? match[8] ?? '';
+    } else if (matched[7] !== undefined || matched[8] !== undefined) {
+      const inner = matched[7] ?? matched[8] ?? '';
       tokens.push({
         kind: 'strong',
         children: depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }]
       });
-    } else if (match[9] !== undefined) {
-      const inner = match[9];
+    } else if (matched[9] !== undefined) {
+      const inner = matched[9];
       tokens.push({
         kind: 'del',
         children: depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }]
       });
-    } else if (match[10] !== undefined) {
-      const inner = match[10];
+    } else if (matched[10] !== undefined) {
+      const inner = matched[10];
       tokens.push({
         kind: 'em',
         children: depth < 2 ? parseInlineTokens(inner, depth + 1) : [{ kind: 'text', value: inner }]
       });
     }
-    lastIdx = match.index + match[0].length;
+    lastIdx = matched.index + matched[0].length;
   }
 
   if (lastIdx < line.length) {

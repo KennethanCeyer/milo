@@ -1,5 +1,5 @@
 import { AlertCard } from 'wrapup';
-import { MILO_ERROR_MESSAGES } from '../utils/formatError';
+import { formatErrorMessage } from '../utils/formatError';
 
 interface ErrorCardProps {
   error: string;
@@ -8,11 +8,12 @@ interface ErrorCardProps {
 }
 
 export func ErrorCard({ error, onRetry, retrying = false }: ErrorCardProps) {
+  const formatted = formatErrorMessage(error);
   return (
     <AlertCard
       tone="danger"
-      rawError={error}
-      errorMessages={MILO_ERROR_MESSAGES}
+      summary={formatted.summary}
+      detail={formatted.detail}
       onRetry={onRetry}
       retrying={retrying}
       retryLabel="Retry now"

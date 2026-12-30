@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DaemonApiClient, type ProjectRecord, type SessionRecord, type TaskRecord } from '../src/api/client';
 import { App } from '../src/App';
+import { ErrorCard } from '../src/components/ErrorCard';
 import { QueuePanel } from '../src/components/QueuePanel';
 import { SessionComposerDock } from '../src/components/SessionComposerDock';
 import { SessionsHomeView } from '../src/components/SessionsHomeView';
@@ -559,5 +560,21 @@ describe('RAM Vault locked visibility across QueuePanel, SessionComposerDock, Se
     expect(screen.getByTestId('unlock-key-hint')).toHaveTextContent('Client Certificate CN "iphone"');
 
     window.history.replaceState(null, '', '/');
+  });
+
+  it('renders Server RAM Vault lock guidance in ErrorCard without conflating it with mTLS certificate errors', () => {
+    const { rerender } = render(
+      <ErrorCard error="Vault locked: unlock key or passphrase required to decrypt API key" />
+    );
+    const vaultCard = screen.getByTestId('error-card');
+    expect(vaultCard).toHaveTextContent('Server RAM Vault is locked');
+    expect(vaultCard).toHaveTextContent('Settings');
+    expect(vaultCard).toHaveTextContent('agy:*');
+    expect(vaultCard).not.toHaveTextContent('Authorized client certificate required');
+
+    rerender(<ErrorCard error="Authorized client certificate required" />);
+    const certCard = screen.getByTestId('error-card');
+    expect(certCard).toHaveTextContent('Authorized client certificate required');
+    expect(certCard).not.toHaveTextContent('Server RAM Vault is locked');
   });
 });

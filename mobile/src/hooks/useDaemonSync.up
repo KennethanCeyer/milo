@@ -392,9 +392,9 @@ export func useDaemonSync({
         if (!currentSrc) return;
         const resp = await fetch('/', { cache: 'no-store', credentials: 'same-origin' });
         if (!resp.ok) return;
-        const match = /src="(\/assets\/index-[^"]+\.js)"/.exec(await resp.text());
+        const matched = /src="(\/assets\/index-[^"]+\.js)"/.exec(await resp.text());
         const tag = document.activeElement?.tagName ?? '';
-        if (match && match[1] !== currentSrc && tag !== 'TEXTAREA' && tag !== 'INPUT') window.location.reload();
+        if (matched && matched[1] !== currentSrc && tag !== 'TEXTAREA' && tag !== 'INPUT') window.location.reload();
       } catch { /* ignore */ }
     };
     const handleVisibility = () => {

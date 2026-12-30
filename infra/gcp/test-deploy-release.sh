@@ -784,7 +784,19 @@ case "\$path" in
     if [ -f "${SH_DIR}/state/vault-unlocked-\${port}" ]; then
       vault_bool="true"
     fi
-    printf '{"status":"ok","supportsVaultHandoff":true,"supportsGracefulLifecycle":true,"vaultUnlocked":%s,"activeTasks":0}' "\$vault_bool"
+    if [ -f "${SH_DIR}/state/omit-vault-health-\${port}" ]; then
+      printf '{"status":"ok","supportsVaultHandoff":true,"supportsGracefulLifecycle":true}'
+    else
+      printf '{"status":"ok","supportsVaultHandoff":true,"supportsGracefulLifecycle":true,"vaultUnlocked":%s,"activeTasks":0}' "\$vault_bool"
+    fi
+    ;;
+  /internal/lifecycle/status)
+    echo "http:lifecycle-status:\${port}" >> "${SH_EVENTS}"
+    vault_bool="false"
+    if [ -f "${SH_DIR}/state/vault-unlocked-\${port}" ]; then
+      vault_bool="true"
+    fi
+    printf '{"state":"active","vaultUnlocked":%s}' "\$vault_bool"
     ;;
   /internal/handoff/export)
     echo "http:export:\${port}" >> "${SH_EVENTS}"
@@ -943,5 +955,31 @@ test -f "${SH_DIR}/state/active-9002"
 test ! -f "${SH_DIR}/state/vault-unlocked-9002"
 assert_contains "$SH_OUT" "Failover complete: live slot is now 9002 with RAM Vault locked (vaultUnlocked=false)"
 echo "  PASS self-heal failover logs vaultUnlocked=false when handoff was unavailable"
+
+# Case 14E: Health endpoint omitting vaultUnlocked falls back to /internal/lifecycle/status
+rm -rf "${SH_DIR:?}/state" && mkdir -p "${SH_DIR}/state"
+: > "$SH_EVENTS"
+printf "server 127.0.0.1:9001;\n" > "$SH_UPSTREAM"
+touch "${SH_DIR}/state/active-9001" "${SH_DIR}/state/vault-unlocked-9001" "${SH_DIR}/state/fail-health-9001" "${SH_DIR}/state/omit-vault-health-9001"
+
+MILO_OPT_DIR="$SH_DIR" \
+MILO_STATIC_DIR="$STATIC_DIR" \
+MILO_FALLBACK_DIR="$FALLBACK_DIR" \
+MILO_UPSTREAM_INC="$SH_UPSTREAM" \
+MILO_DEPLOY_LOCK="${SH_DIR}/.deploy.lock" \
+MILO_PROXY_SECRET="test-secret-0123456789abcdef" \
+MILO_SYSTEMCTL_CMD="$MOCK_SH_SYS" \
+MILO_NGINX_CMD="$MOCK_SH_NGINX" \
+MILO_CURL_CMD="$MOCK_SH_CURL" \
+MILO_WATCHDOG_RETRY_SLEEP_SEC=0 \
+MILO_WATCHDOG_RECOVER_ATTEMPTS=3 \
+MILO_WATCHDOG_POLL_SLEEP_SEC=0.05 \
+MILO_SKIP_CHOWN=1 \
+MILO_SKIP_DISK_CHECK=1 \
+  bash "${SCRIPT_DIR}/self-heal.sh" > "$SH_OUT"
+
+assert_contains "$SH_EVENTS" "http:lifecycle-status:9001"
+assert_contains "$SH_OUT" "Active slot 9001 recovered after restart (vaultUnlocked=true)."
+echo "  PASS self-heal resolves vaultUnlocked via /internal/lifecycle/status when /internal/health omits it"
 
 echo "All infra/gcp deploy, zero-502 Blue-Green, and anti-split-brain tests passed!"

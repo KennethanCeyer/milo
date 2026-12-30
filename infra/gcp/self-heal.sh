@@ -101,7 +101,7 @@ if ! milo_probe_slot_health "$ACTIVE_PORT" 4; then
       fi
       HANDOFF_JSON=""
       RECOVERED_HEALTH="$(milo_fetch_slot_health "$ACTIVE_PORT" 3)"
-      RECOVERED_VAULT_STATE="$(milo_parse_vault_unlocked "$RECOVERED_HEALTH")"
+      RECOVERED_VAULT_STATE="$(milo_resolve_vault_unlocked "$ACTIVE_PORT" "$PROXY_SECRET" "$RECOVERED_HEALTH")"
       if [ "$RECOVERED_VAULT_STATE" = "true" ]; then
         log "Active slot ${ACTIVE_PORT} recovered after restart (vaultUnlocked=true)."
       else
@@ -144,7 +144,7 @@ if ! milo_probe_slot_health "$ACTIVE_PORT" 4; then
         fi
         HANDOFF_JSON=""
         FAILOVER_HEALTH="$(milo_fetch_slot_health "$STANDBY_PORT" 3)"
-        FAILOVER_VAULT_STATE="$(milo_parse_vault_unlocked "$FAILOVER_HEALTH")"
+        FAILOVER_VAULT_STATE="$(milo_resolve_vault_unlocked "$STANDBY_PORT" "$PROXY_SECRET" "$FAILOVER_HEALTH")"
         if [ "$FAILOVER_VAULT_STATE" = "true" ]; then
           log "Failover complete: live slot is now ${STANDBY_PORT} (vaultUnlocked=true)."
         else
@@ -180,7 +180,7 @@ if "$MILO_SYSTEMCTL_CMD" is-active --quiet "agy-daemon@${STANDBY_PORT}.service" 
     CAN_STOP_STANDBY=0
     if [ -n "$PROXY_SECRET" ]; then
       # If active slot vault is locked while standby holds an unlocked vault, rescue vault state before draining standby
-      if printf "%s" "$ACTIVE_HEALTH" | grep -q '"vaultUnlocked":false'; then
+      if [ "$(milo_resolve_vault_unlocked "$ACTIVE_PORT" "$PROXY_SECRET" "$ACTIVE_HEALTH")" = "false" ]; then
         if RESCUE_HANDOFF="$(milo_export_vault_handoff "$STANDBY_PORT" "$PROXY_SECRET")"; then
           milo_import_vault_handoff "$ACTIVE_PORT" "$PROXY_SECRET" "$RESCUE_HANDOFF" "false" || true
           RESCUE_HANDOFF=""

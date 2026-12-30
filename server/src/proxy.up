@@ -4,28 +4,50 @@ import net
 import mock
 import Context from uplift.app.context
 
+## Probes backend daemon `/internal/health` and returns its body (or `"ok"` when stubbed/empty) on HTTP `200`, or `""` on failure.
+## Honors `mock` stub `"milo.health.upstream"` in tests.
+## @param host Backend daemon host.
+## @param port Backend daemon port.
+## @returns Non-empty body/sentinel on HTTP `200`, or `""` when unhealthy.
+func fetchMiloUpstreamHealth(host: str, port: int) -> str {
+    target = host + ":" + str(port)
+    if mock.hasStub("milo.health.upstream") {
+        verdict = mock.call("milo.health.upstream", target)
+        if verdict == "ok" || verdict == "200" { return "ok" }
+        if verdict.startsWith("{") { return verdict }
+        return ""
+    }
+    mock.record("milo.health.upstream", target)
+    if port <= 0 { return "" }
+    fd = net.connect(host, port)
+    if fd < 0 { return "" }
+    req = "GET /internal/health HTTP/1.1\r\nHost: " + target + "\r\nConnection: close\r\n\r\n"
+    if net.writeAllFd(fd, req) < 0 {
+        net.closeFd(fd)
+        return ""
+    }
+    resp = net.readFd(fd, 4096)
+    net.closeFd(fd)
+    if !resp.startsWith("HTTP/1.1 200") && !resp.startsWith("HTTP/1.0 200") {
+        return ""
+    }
+    sep = resp.indexOf("\r\n\r\n")
+    if sep >= 0 {
+        bodyStart = sep + 4
+        if bodyStart < len(resp) {
+            body = resp.readN(bodyStart, len(resp) - bodyStart).toStr().trim()
+            if body != "" { return body }
+        }
+    }
+    return "ok"
+}
+
 ## Probes backend daemon `/internal/health` readiness (honoring `mock` stub `"milo.health.upstream"` in tests).
 ## @param host Backend daemon host.
 ## @param port Backend daemon port.
 ## @returns True when upstream daemon responds with HTTP `200`.
 func probeMiloUpstreamHealth(host: str, port: int) -> bool {
-    target = host + ":" + str(port)
-    if mock.hasStub("milo.health.upstream") {
-        verdict = mock.call("milo.health.upstream", target)
-        return verdict == "ok" || verdict == "200"
-    }
-    mock.record("milo.health.upstream", target)
-    if port <= 0 { return false }
-    fd = net.connect(host, port)
-    if fd < 0 { return false }
-    req = "GET /internal/health HTTP/1.1\r\nHost: " + target + "\r\nConnection: close\r\n\r\n"
-    if net.writeAllFd(fd, req) < 0 {
-        net.closeFd(fd)
-        return false
-    }
-    resp = net.readFd(fd, 4096)
-    net.closeFd(fd)
-    return resp.startsWith("HTTP/1.1 200") || resp.startsWith("HTTP/1.0 200")
+    return fetchMiloUpstreamHealth(host, port) != ""
 }
 
 ## Strips CR and LF bytes from forwarded HTTP header or request-target values to prevent header injection.

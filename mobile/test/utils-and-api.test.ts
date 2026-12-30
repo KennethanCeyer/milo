@@ -39,6 +39,8 @@ describe('formatErrorMessage', () => {
       'Vault locked: X-Client-Unlock-Key required',
       'X-Client-Unlock-Key header or passphrase required',
       'Vault is locked: an authorized client certificate with unlock key is required',
+      'Vault must be unlocked before setting or rotating the Vault Passphrase',
+      'Vault key decryption failed',
       'Certificate-bound key decryption failed',
       JSON.stringify({ error: 'Vault locked: unlock key or passphrase required to decrypt API key' })
     ];

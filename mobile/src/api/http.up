@@ -27,9 +27,9 @@ export func setStoredTwoFactorToken(token: string): void {
 
 export func bootstrapPairFromHash(loc: Location = window.location): string | null {
   if (!loc.hash) return null;
-  const match = /pair=([^&]+)/.exec(loc.hash);
-  if (!match) return null;
-  const key = decodeURIComponent(match[1]).trim();
+  const matched = /pair=([^&]+)/.exec(loc.hash);
+  if (!matched) return null;
+  const key = decodeURIComponent(matched[1]).trim();
   if (key) {
     localStorage.setItem(STORAGE_UNLOCK_KEY, key);
     try {

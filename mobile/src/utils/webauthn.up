@@ -34,9 +34,9 @@ func textToBytes(text: string): Uint8Array {
 
 export func extractEnrollInviteCodeFromHash(loc: Location = window.location): string | null {
   if (!loc.hash) return null;
-  const match = /code=([^&]+)/.exec(loc.hash);
-  if (!match) return null;
-  const code = decodeURIComponent(match[1]).trim();
+  const matched = /code=([^&]+)/.exec(loc.hash);
+  if (!matched) return null;
+  const code = decodeURIComponent(matched[1]).trim();
   if (!code) return null;
   try {
     window.history.replaceState(null, '', loc.pathname + loc.search);
